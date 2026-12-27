@@ -14,8 +14,10 @@ start it with `natemu-run NAME`. To boot an existing UEFI disk image, run `tools
 - UEFI firmware: an OVMF image (`OVMF.fd`, or `OVMF_CODE.fd` and `OVMF_VARS.fd`). natemu does not ship one. Build it as
   [configuration](configuration.md#booting-through-uefi) shows, or let the tests build it
   (`tools/natemu-test prepare tests/boot -k fw-shell-natemu`). The quickest source is Homebrew's QEMU:
-  `brew install qemu` installs `/opt/homebrew/share/qemu/edk2-x86_64-code.fd` and `edk2-i386-vars.fd`, which boot
-  as the pair `code` and `vars` below. That build was not made for natemu's timer, so the firmware's own timed waits
+  `brew install qemu` installs `/opt/homebrew/share/qemu/edk2-x86_64-code.fd` and, in some versions, its variables file
+  `edk2-i386-vars.fd`, which boot as the pair `code` and `vars` below. `tools/workspace vm` finds them by itself and
+  writes the variables file, which starts out empty, when it is missing; to use your own firmware, choose a single file or code and variables under
+  UEFI firmware, or pass `--uefi OVMF.fd` or `--uefi CODE,VARS`. That build was not made for natemu's timer, so the firmware's own timed waits
   take about 42 times as long (a 2-second wait for a key takes over a minute): press Enter at a menu rather than wait.
   Its `edk2-x86_64-secure-code.fd` is a Secure Boot build and does not work.
 - The `fexc` compiler build, as for any natemu boot, and 2 GiB of RAM or more.

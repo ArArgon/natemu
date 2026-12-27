@@ -25,55 +25,26 @@ if str(TOOLS_DIR) not in sys.path:
 
 import setup_lib
 
-BUS_OPTIONS_KERNEL: List[Tuple[str, str]] = [
-    ("virtio (fast)", "virtio"),
-    ("virtio without PCI (for tests)", "mmio"),
-    ("SATA (as in a PC)", "sata"),
-]
-BUS_OPTIONS_UEFI: List[Tuple[str, str]] = [
-    ("virtio (fast; the system needs a driver for it)", "virtio"),
-    ("SATA (as in a PC; needs no extra driver)", "sata"),
-]
-FORMAT_OPTIONS_DEBIAN: List[Tuple[str, str]] = [
-    ("raw: a copy of Debian's disk that shares its space", "raw"),
-    ("qcow2: a file with only what changes", "qcow2"),
-]
-FORMAT_OPTIONS_ISO: List[Tuple[str, str]] = [
-    ("qcow2: the file grows as the disk fills", "qcow2"),
-    ("raw: also takes only what is used, on a Mac disk", "raw"),
-]
-DISK_MODE_OPTIONS: List[Tuple[str, str]] = [
-    ("Use the file itself: the VM changes it", "use"),
-    ("Leave the file as it is, keep changes in the VM's folder", "overlay"),
-    ("Copy the file into the VM's folder", "copy"),
-]
-COMPRESSION_OPTIONS: List[Tuple[str, str]] = [
-    ("None (copied at once, takes no extra room at first)", "none"),
-    ("zstd (smaller; faster to read than zlib)", "zstd"),
-    ("zlib (smaller; for older tools)", "zlib"),
-]
-ISO_MEDIA_OPTIONS: List[Tuple[str, str]] = [
-    ("As a CD", "cdrom"),
-    ("As a disk (if the installer does not find the CD)", "disk"),
-]
-DISPLAY_OPTIONS: List[Tuple[str, str]] = [
-    ("A window you can resize (virtio-gpu)", "virtio-gpu"),
-    ("A window of 1024x768 (bochs; if the other stays black)", "bochs"),
-    ("None: text in the terminal", "none"),
-]
+# Labels and options are the terms VM software uses (VMware, virt-manager), never sentences; explanations go in the docs.
+BUS_OPTIONS_KERNEL: List[Tuple[str, str]] = [("virtio", "virtio"), ("virtio-mmio", "mmio"), ("SATA", "sata")]
+BUS_OPTIONS_UEFI: List[Tuple[str, str]] = [("virtio", "virtio"), ("SATA", "sata")]
+FORMAT_OPTIONS_DEBIAN: List[Tuple[str, str]] = [("raw (full clone)", "raw"), ("qcow2 (linked clone)", "qcow2")]
+FORMAT_OPTIONS_ISO: List[Tuple[str, str]] = [("qcow2", "qcow2"), ("raw", "raw")]
+DISK_MODE_OPTIONS: List[Tuple[str, str]] = [("Use in place", "use"), ("Linked clone (overlay)", "overlay"), ("Full clone", "copy")]
+COMPRESSION_OPTIONS: List[Tuple[str, str]] = [("None", "none"), ("zstd", "zstd"), ("zlib", "zlib")]
+ISO_MEDIA_OPTIONS: List[Tuple[str, str]] = [("CD-ROM", "cdrom"), ("Disk", "disk")]
+DISPLAY_OPTIONS: List[Tuple[str, str]] = [("virtio-gpu (resizable)", "virtio-gpu"), ("bochs (1024x768)", "bochs"), ("None (serial console)", "none")]
+UEFI_OPTIONS: List[Tuple[str, str]] = [("Automatic", "auto"), ("Single file (OVMF.fd)", "image"), ("Code + variables", "pair")]
 SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows 10", "windows"), ("Windows 7, 64-bit", "windows7")]
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
 THREE_D_OPTIONS = [("None", setup_lib.NO_ROUTE),
-                   *(({"kosmickrisp": "Linux, KosmicKrisp", "moltenvk": "Linux, MoltenVK (fewer features)"}[name], name) for name in setup_lib.linux_drivers()),
-                   *(({"dxmt": "Windows, DXMT (Direct3D 10 and 11)", "d3dmetal": "Windows, D3DMetal (Direct3D 9 to 12)"}[name], name) for name in OFFERED)]
+                   *(({"kosmickrisp": "Vulkan: KosmicKrisp", "moltenvk": "Vulkan: MoltenVK"}[name], name) for name in setup_lib.linux_drivers()),
+                   *(({"dxmt": "Direct3D 10-11: DXMT", "d3dmetal": "Direct3D 9-12: D3DMetal"}[name], name) for name in OFFERED)]
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
          "files.apple_toolkit": "Game Porting Toolkit"}
 ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
          "files.apple_toolkit": "Game_Porting_Toolkit_3.0.dmg, as downloaded"}
-FP_OPTIONS: List[Tuple[str, str]] = [
-    ("Fast", "fast"),
-    ("Exact (slower; if a program gets wrong numbers)", "accurate"),
-]
+FP_OPTIONS: List[Tuple[str, str]] = [("Fast", "fast"), ("Accurate (slower)", "accurate")]
 KEYS = "Tab next field | Space tick, open a list | Page Up/Down scroll | Esc cancel"
 
 
@@ -179,10 +150,6 @@ class SetupApp(App):
         margin: 0 0 1 22;
         height: auto;
     }
-    .half {
-        width: 1fr;
-        margin-right: 1;
-    }
     .checks {
         width: 1fr;
         height: auto;
@@ -217,7 +184,7 @@ class SetupApp(App):
 
     def __init__(self, mode: str, workspace: Path, result_file: Path) -> None:
         super().__init__()
-        self.title = {"init": "natemu: set up a workspace", "config": "natemu: settings", "vm": "natemu: a new VM"}[mode]
+        self.title = {"init": "natemu: Workspace Setup", "config": "natemu: Workspace Settings", "vm": "natemu: New Virtual Machine"}[mode]
         self.mode = mode
         self.initial_workspace = workspace
         self.result_file = result_file
@@ -301,19 +268,19 @@ class SetupApp(App):
             name = key.replace(".", "-")
             with Horizontal(classes="file"):
                 yield Label(FILES[key], classes="field-label")
-                yield Input(value=self.settings[key], placeholder=f"path of {ASKED[key]}; may stay empty for now", id=name, classes="field-input")
+                yield Input(value=self.settings[key], placeholder=f"path of {ASKED[key]}; optional", id=name, classes="field-input")
             yield Static("", id=f"state-{name}", classes="file-state", markup=False)
 
         yield Label("Windows", classes="section-title section")
-        yield Checkbox("I want to run Windows in a VM", value=self.settings["windows.enabled"], id="set-windows")
+        yield Checkbox("Enable Windows guests", value=self.settings["windows.enabled"], id="set-windows")
         with Vertical(id="group-windows"):
             yield from file("files.virtio_iso")
-            yield Static("Windows programs can use Direct3D on the Mac's GPU too. For that, turn 3D graphics on above.", id="no-direct3d", classes="hint")
+            yield Static("Direct3D requires 3D graphics.", id="no-direct3d", classes="hint")
             with Vertical(id="group-direct3d"):
-                yield Label("Direct3D in Windows: one or more, or none", classes="group-title")
+                yield Label("Direct3D backends", classes="group-title")
                 yield Static(setup_lib.ROUTES_NOTE, classes="hint")
                 with Grid(id="routes"):
-                    for text in ("Draws with", "Direct3D versions", "You supply"):
+                    for text in ("Backend", "Direct3D versions", "Required files"):
                         yield Static(text, classes="head")
                     for name, route in OFFERED.items():
                         with Vertical():
@@ -325,22 +292,22 @@ class SetupApp(App):
                     yield from file("files.microsoft_sdk")
                 with Vertical(id="group-d3dmetal"):
                     yield from file("files.apple_toolkit")
-                    yield Checkbox("Proceed at my own risk", value=False, id="set-risk")
+                    yield Checkbox("Use unsupported version at my own risk", value=False, id="set-risk")
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
         with Body(id="body"):
             if self.mode == "init":
                 yield Label("Workspace folder", classes="section-title section")
-                yield Static("The built natemu and your VMs go in here.", classes="hint")
+                yield Static("Location of the natemu build and virtual machines.", classes="hint")
                 yield Input(value=str(self.initial_workspace), id="ws-input")
                 yield Static("", id="ws-state", classes="hint", markup=False)
             if self.mode != "vm":
                 yield Label("3D graphics", classes="section-title section")
-                yield Static("Programs in the VMs draw on the Mac's GPU. It adds several minutes to the build. You can turn it on later too.", classes="hint")
-                yield Checkbox("I want 3D graphics", value=self.settings["graphics.enabled"], id="set-3d")
+                yield Static("GPU acceleration for guests. Adds several minutes to the build.", classes="hint")
+                yield Checkbox("Enable 3D graphics", value=self.settings["graphics.enabled"], id="set-3d")
                 yield from self._compose_windows()
-                yield Label("What this Mac has", classes="section-title section")
+                yield Label("Requirements", classes="section-title section")
                 yield Static("", id="prereq", markup=False)
             else:
                 yield from self._compose_vm()
@@ -351,81 +318,89 @@ class SetupApp(App):
                 yield Button("Cancel", id="btn-cancel")
                 if self.mode != "vm":
                     yield Button("Check again", id="btn-check")
-                yield Button({"init": "Build", "config": "Save", "vm": "Create VM"}[self.mode], variant="primary", id="btn-ok")
+                yield Button({"init": "Build", "config": "Save", "vm": "Create"}[self.mode], variant="primary", id="btn-ok")
             yield Static(KEYS, id="keys", markup=False)
 
     def _compose_vm(self) -> ComposeResult:
         def row(name: str, label: str) -> Horizontal:
             return Horizontal(Label(label, classes="field-label"), classes="row", id=f"row-{name}")
 
-        yield Label("What should the VM be?", classes="section-title section")
+        yield Label("Installation source", classes="section-title section")
         with RadioSet(id="kind-select"):
-            yield RadioButton("Debian 13, ready to start (downloaded for you)", value=True, id="kind-debian")
-            yield RadioButton("Linux or Windows, installed from an ISO file", id="kind-iso")
-            yield RadioButton("A disk file that already has a system on it", id="kind-disk")
-            yield RadioButton("An example vm.toml that you fill in yourself", id="kind-template")
+            yield RadioButton("Debian 13 cloud image", value=True, id="kind-debian")
+            yield RadioButton("Install from ISO", id="kind-iso")
+            yield RadioButton("Import existing disk image", id="kind-disk")
+            yield RadioButton("Blank configuration (vm.toml)", id="kind-template")
 
         with Vertical(id="vm-fields"):
             with row("name", "Name"):
                 yield Input(value="debian", id="vm-name", classes="field-input")
             with Vertical(id="vm-main"):
                 with row("system", "Template"):
-                    with Vertical(classes="checks"):
-                        yield Select(SYSTEM_OPTIONS, value="linux", allow_blank=False, id="vm-system")
-                        yield Static("Fills in the fields below to suit it; you can change them.", classes="hint")
-                with row("iso", "Installer ISO"):
-                    yield Input(value="", placeholder="path of the .iso file you downloaded", id="vm-iso", classes="field-input")
-                with row("existing-disk", "Disk file"):
-                    yield Input(value="", placeholder="path of a .qcow2 or raw disk file", id="vm-existing-disk", classes="field-input")
-                with row("disk-mode", "How to use it"):
+                    yield Select(SYSTEM_OPTIONS, value="linux", allow_blank=False, id="vm-system", classes="field-input")
+                with row("iso", "ISO image"):
+                    yield Input(value="", placeholder="path of .iso", id="vm-iso", classes="field-input")
+                with row("existing-disk", "Disk image"):
+                    yield Input(value="", placeholder="path of .qcow2 or .raw", id="vm-existing-disk", classes="field-input")
+                with row("disk-mode", "Import mode"):
                     yield Select(DISK_MODE_OPTIONS, value="use", allow_blank=False, id="vm-disk-mode", classes="field-input")
                 with row("compress", "Compression"):
                     with Vertical(classes="checks"):
                         yield Select(COMPRESSION_OPTIONS, value="none", allow_blank=False, id="vm-compress")
-                        yield Static("The copy is made as a compressed qcow2, which takes minutes for a large disk. What the VM writes later is not compressed.", id="compress-note", classes="hint")
-                with row("driver-iso", "Disc with drivers"):
+                        yield Static("Compressed qcow2. New writes are uncompressed.", id="compress-note", classes="hint")
+                with row("driver-iso", "Driver ISO"):
                     with Vertical(classes="checks"):
-                        yield Input(value="", placeholder="path of an ISO with drivers, such as virtio-win.iso; may stay empty", id="vm-driver-iso")
+                        yield Input(value="", placeholder="optional; for example virtio-win.iso", id="vm-driver-iso")
                         yield Static("", id="no-network", classes="hint", markup=False)
                 with row("3d", "3D graphics"):
                     with Vertical(classes="checks"):
                         yield Select(THREE_D_OPTIONS, value=setup_lib.NO_ROUTE, allow_blank=False, id="vm-3d")
                         yield Static("", id="no-3d", classes="hint", markup=False)
-                with row("compute", "Memory, processors"):
-                    yield Input(value="4G", placeholder="4G", id="vm-ram", classes="half")
-                    yield Input(value="4", placeholder="4", id="vm-vcpus", classes="half")
+                with row("ram", "Memory"):
+                    yield Input(value="4G", placeholder="4G", id="vm-ram", classes="field-input")
+                with row("vcpus", "vCPUs"):
+                    yield Input(value="4", placeholder="4", id="vm-vcpus", classes="field-input")
                 with row("disk-size", "Disk size"):
                     yield Input(value="16G", placeholder="16G", id="vm-disk-size", classes="field-input")
 
             with Vertical(id="vm-advanced"):
-                yield Label("The rest can stay as it is", classes="group-title")
-                with row("display", "Screen"):
+                yield Label("Advanced", classes="group-title")
+                with row("display", "Display"):
                     yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
-                with row("desktop-opts", "With a screen"):
-                    with Vertical(classes="checks"):
-                        yield Checkbox("Open the VM's window when it starts", value=False, id="vm-viewer")
-                        yield Checkbox("The mouse moves in and out of the window freely", value=False, id="vm-tablet")
-                        yield Checkbox("Sound", value=False, id="vm-audio")
-                with row("net", "Network"):
-                    yield Checkbox("The VM can reach the internet", value=True, id="vm-net")
-                with row("forwards", "Ports, Mac:VM"):
+                with row("viewer", "Viewer"):
+                    yield Checkbox("Open at start", value=False, id="vm-viewer")
+                with row("tablet", "Pointing device"):
+                    yield Checkbox("Tablet (absolute)", value=False, id="vm-tablet")
+                with row("audio", "Sound card"):
+                    yield Checkbox("Intel HD Audio", value=False, id="vm-audio")
+                with row("net", "Network adapter"):
+                    yield Checkbox("Connected (NAT)", value=True, id="vm-net")
+                with row("forwards", "Port forwarding"):
                     with Vertical(classes="checks"):
                         yield Input(value="2222:22", placeholder="none; for example 2222:22, 8080:80", id="vm-forwards")
-                        yield Static("How the Mac reaches the VM: 2222:22 is for ssh -p 2222 NAME@127.0.0.1", classes="hint")
-                with row("snapshot", "Throwaway"):
-                    yield Checkbox("Forget all changes to the disk when the VM stops", value=False, id="vm-snapshot")
-                with row("disk-format", "Disk file format"):
+                        yield Static("Host port:guest port", classes="hint")
+                with row("snapshot", "Nonpersistent disk"):
+                    yield Checkbox("Discard changes on power off", value=False, id="vm-snapshot")
+                with row("disk-format", "Disk format"):
                     yield Select(FORMAT_OPTIONS_DEBIAN, value="raw", allow_blank=False, id="vm-disk-format", classes="field-input")
-                with row("disk-bus", "Disk connection"):
+                with row("disk-bus", "Disk bus"):
                     yield Select(BUS_OPTIONS_KERNEL, value="virtio", allow_blank=False, id="vm-disk-bus", classes="field-input")
-                with row("iso-media", "Installer attached"):
+                with row("iso-media", "Attach ISO as"):
                     yield Select(ISO_MEDIA_OPTIONS, value="cdrom", allow_blank=False, id="vm-iso-media", classes="field-input")
-                with row("uefi", "Firmware (UEFI)"):
-                    yield Input(value="", placeholder="found by itself; or the path of an OVMF.fd", id="vm-uefi", classes="field-input")
+                with row("uefi", "UEFI firmware"):
+                    with Vertical(classes="checks"):
+                        yield Select(UEFI_OPTIONS, value="auto", allow_blank=False, id="vm-uefi")
+                        yield Static("", id="uefi-found", classes="hint", markup=False)
+                with row("uefi-image", "Firmware file"):
+                    yield Input(value="", placeholder="path of OVMF.fd", id="vm-uefi-image", classes="field-input")
+                with row("uefi-code", "Code file"):
+                    yield Input(value="", placeholder="path of OVMF_CODE.fd", id="vm-uefi-code", classes="field-input")
+                with row("uefi-vars", "Variables file"):
+                    yield Input(value="", placeholder="path of OVMF_VARS.fd", id="vm-uefi-vars", classes="field-input")
                 with row("legacy-video", "Legacy video"):
-                    yield Checkbox("Old-style video BIOS under UEFI", value=False, id="vm-legacy-video")
-                with row("hyperv", "Hyper-V"):
-                    yield Checkbox("Tell the system it runs in a VM", value=True, id="vm-hyperv")
+                    yield Checkbox("Enabled", value=False, id="vm-legacy-video")
+                with row("hyperv", "Hyper-V features"):
+                    yield Checkbox("Enabled", value=True, id="vm-hyperv")
                 with row("fp", "Floating point"):
                     yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
 
@@ -435,7 +410,15 @@ class SetupApp(App):
             if self.mode == "init":
                 self._show_folder(str(self.initial_workspace))
         else:
+            self.query_one("#uefi-found", Static).update(self._found_uefi())
             self._sync_visibility()
+
+    def _found_uefi(self) -> str:
+        try:
+            found = setup_lib.find_ovmf(self.initial_workspace)
+            return f"Found: {found.get('image') or found.get('code')}"
+        except setup_lib.SetupError:
+            return "Not found. Run brew install qemu, or choose your own files."
 
     def _system(self) -> str:
         return str(self.query_one("#vm-system", Select).value) if self.selected_kind in ("iso", "disk") else "linux"
@@ -545,7 +528,7 @@ class SetupApp(App):
         elif sid == "vm-system":
             self._apply_system()
             self._sync_visibility()
-        elif sid in ("vm-disk-format", "vm-disk-mode", "vm-compress"):
+        elif sid in ("vm-disk-format", "vm-disk-mode", "vm-compress", "vm-uefi"):
             self._sync_visibility()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -634,6 +617,10 @@ class SetupApp(App):
         why = self._virtio_iso()[1]
         for name in ("system", "driver-iso", "uefi", "legacy-video"):
             self.query_one(f"#row-{name}").display = kind in ("iso", "disk")
+        firmware = str(self.query_one("#vm-uefi", Select).value) if kind in ("iso", "disk") else ""
+        self.query_one("#uefi-found").display = firmware == "auto"
+        self.query_one("#row-uefi-image").display = firmware == "image"
+        self.query_one("#row-uefi-code").display = self.query_one("#row-uefi-vars").display = firmware == "pair"
         self.query_one("#row-iso-media").display = kind == "iso"
         note = self.query_one("#no-network", Static)
         note.display = self._system() != "linux" and net_on and bool(why) and not self.query_one("#vm-driver-iso", Input).value.strip()
@@ -769,11 +756,13 @@ class SetupApp(App):
                 )
 
         if kind in ("iso", "disk"):
-            uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
-            setup_lib.find_ovmf(ws, uefi_raw)
+            firmware = str(self.query_one("#vm-uefi", Select).value)
+            uefi = ([self._file("#vm-uefi-image", "firmware file")] if firmware == "image" else
+                    [self._file("#vm-uefi-code", "UEFI code file"), self._file("#vm-uefi-vars", "UEFI variables file")] if firmware == "pair" else None)
+            setup_lib.find_ovmf(ws, uefi)
             vm_payload.update({
-                "uefi": uefi_raw,
-                "driver_iso": self._file("#vm-driver-iso", "disc with drivers", optional=True) or "none",
+                "uefi": uefi,
+                "driver_iso": self._file("#vm-driver-iso", "driver ISO", optional=True) or "none",
                 "system": self._system(),
             })
             vm_payload["direct3d"] = self._three_d() if self._three_d() in OFFERED else setup_lib.NO_ROUTE
@@ -792,7 +781,7 @@ class SetupApp(App):
             if compress != "none" and not self.has_qemu_img:
                 raise setup_lib.SetupError("A compressed copy needs qemu-img: brew install qemu")
             vm_payload.update({
-                "disk": self._file("#vm-existing-disk", "disk file"),
+                "disk": self._file("#vm-existing-disk", "disk image"),
                 "disk_mode": disk_mode,
                 "compress": compress,
             })
