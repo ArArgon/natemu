@@ -58,7 +58,7 @@ need Microsoft's packages until then.
 For a new VM, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` writes one with the driver's disc and Direct3D turned on
 ([installing from an ISO](uefi-and-installers.md#windows)). `--direct3d` chooses between the two when you have both.
 
-A VM that you have gets these lines in its `vm.toml`:
+For a VM that you have, open it in `tools/workspace vm`: under 3D graphics turn on "Direct3D (Neptune)" and choose "Attach driver CD". Or write these lines in its `vm.toml`:
 
 ```toml
 [[disk]]

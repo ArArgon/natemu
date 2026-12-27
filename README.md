@@ -85,13 +85,15 @@ self-contained and does not depend on the source checkout:
 
 To answer no questions and build into a folder directly, without 3D graphics: `tools/workspace init ~/natemu-workspace --no-guide`.
 
-Then create a VM. `tools/workspace vm` asks what it should be: a Debian 13 cloud image, a system installed from an ISO, or a
-disk you already have. Choose Debian 13 for a first try, then start it:
+Then create a VM. `tools/workspace vm` first asks what kind: a system installed from an ISO, a disk you already have, or a
+Debian 13 cloud image. Then a window lists the VM's devices on the left and the settings of the chosen one on the right.
+For a first try choose the Debian 13 cloud image, change nothing and choose "Save and start":
 
 ```sh
 tools/workspace vm
-~/natemu-workspace/bin/natemu-run debian
 ```
+
+Later, `~/natemu-workspace/bin/natemu-run debian` starts it again.
 
 You see Linux's start-up
 messages, then Debian's first-boot setup wizard on the console (language, time zone, keyboard, root password). The
@@ -135,7 +137,8 @@ until you delete it, because a VM may still use it.
 another one for a single command, add `--path DIR`. `tools/workspace --help` lists every command. (Until December 2026 the tool was called
 `tools/natemu-setup`; the old name still works.)
 
-Create more VMs anytime with `tools/workspace vm` (guided), or directly:
+`tools/workspace vm` also changes a VM you have: choose it from the list. It writes only what you changed into the VM's
+`vm.toml`; comments and everything else in the file stay. To create VMs without the window:
 
 ```sh
 tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
@@ -144,7 +147,7 @@ tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows|wind
 tools/workspace vm template [NAME]
 ```
 
-Both the guided wizard (`tools/workspace vm`) and CLI let you pick storage buses (`virtio`, `mmio` on Linux kernel
+The window has every setting. The commands let you pick storage buses (`virtio`, `mmio` on Linux kernel
 boots, or `sata`), disk formats (`qcow2` or `raw`, plus throwaway `--snapshot`), installer CD-ROMs and a second driver
 ISO, display (`virtio-gpu`, `bochs`, or headless `none`), [3D graphics](docs/guide/graphics.md) for Linux guests (`--3d`), optional viewer/control socket (`--viewer` / `--no-viewer`),
 [tablet](docs/guide/configuration.md#a-tablet), [HD Audio](docs/guide/configuration.md#sound), port forwards, and

@@ -49,7 +49,7 @@ def setup_page(mode, folder):
     sys.modules.pop("setup_ui", None)
     with patch.object(setup_lib, "check", return_value=check_setup.CheckResult()):
         app = setup_ui.SetupApp(mode, Path(folder), Path(folder) / "result")
-    app._syncing, app.OFFERED, boxes = False, setup_ui.OFFERED, {}
+    app.OFFERED, boxes = setup_ui.OFFERED, {}
     app.query_one = lambda name, *_: boxes.setdefault(name, MagicMock())
     ticks = {"set-3d": app.settings["graphics.enabled"], "set-windows": app.settings["windows.enabled"], "set-risk": False,
              **{f"route-{name}": name in app._routes_for(app.settings) for name in app.OFFERED}}
@@ -57,7 +57,6 @@ def setup_page(mode, folder):
         boxes["#" + name] = SimpleNamespace(id=name, value=value)
     for key in setup_ui.FILES:
         boxes["#" + key.replace(".", "-")] = SimpleNamespace(value=app.settings[key])
-    boxes["#vm-display"] = SimpleNamespace(value="virtio-gpu")
     return app, boxes
 
 

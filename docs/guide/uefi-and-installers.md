@@ -90,7 +90,7 @@ An install takes minutes, not hours: on a rented M4 the offline Debian netinst i
 ## Windows
 
 Windows guests are experimental, and Windows 11 has not been tried. For Windows 10, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
-the guided `tools/workspace vm` asks for the system too:
+the template "Windows 10" in the window of `tools/workspace vm` fills in the same:
 
 - A SATA disk of 64 GB, which Windows installs to without a driver. Give another size with `--disk-size`.
 - `virtio-win.iso` as a second CD-ROM. Without its drivers Windows has no network, because natemu's only network card is a virtio one. Download it
@@ -110,18 +110,18 @@ Installing Windows 10, with the VM made and started as the tool says:
 3. Windows asks for a network, which it does not have yet. Choose "I don't have internet", at the bottom left, then "Continue with limited setup".
 4. On the desktop, run `virtio-win-guest-tools.exe` on the virtio-win disc and keep its choices. The network then works without a restart.
 
-Windows starts from its disk from then on, also with the ISO still attached. Before you move or delete the ISO file, remove its `[[disk]]` block
-from `vm.toml`: without the file the VM does not start. This was done once from start to finish, with Windows 10 Enterprise LTSC 2021 on an M2 Max.
+Windows starts from its disk from then on, also with the ISO still attached. Before you move or delete the ISO file, remove its CD from the VM
+(`tools/workspace vm`, or its `[[disk]]` block in `vm.toml`): without the file the VM does not start. This was done once from start to finish, with Windows 10 Enterprise LTSC 2021 on an M2 Max.
 Windows 11 was not tried.
 
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
 
 ### Windows 7
 
-64-bit Windows 7 starts from a disk it is installed on: `tools/workspace vm disk NAME --disk PATH --os windows7`, or choose Windows 7 in the
-guided `tools/workspace vm`. The disk needs no change: `legacy_video = true` in the VM's `vm.toml` gives the firmware the old video BIOS call that Windows 7
-expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also needs Hyper-V off. To a VM you already have, add
-`legacy_video = true` under `[boot.uefi]` and `hyperv = false` under `[machine]`. If you once put UefiSeven on
+64-bit Windows 7 starts from a disk it is installed on: `tools/workspace vm disk NAME --disk PATH --os windows7`, or the template "Windows 7" in
+`tools/workspace vm`. The disk needs no change: `legacy_video = true` in the VM's `vm.toml` gives the firmware the old video BIOS call that Windows 7
+expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also needs Hyper-V off. For a VM you already have, turn "Legacy video" on under
+Boot and "Hyper-V features" off under System in `tools/workspace vm`, or write `legacy_video = true` under `[boot.uefi]` and `hyperv = false` under `[machine]`. If you once put UefiSeven on
 the disk by hand, it can stay.
 
 - With Direct3D in the workspace, the VM has it turned on, and the disc with natemu's driver. Direct3D 10 and 11 then use the Mac's GPU, as an experiment: [3D graphics in Windows](windows-3d.md#windows-7).

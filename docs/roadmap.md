@@ -62,7 +62,7 @@ without repeating setup. Verify input, display and audio together during browsin
 | Feature or fix | Priority | Status | Delivered or still needed |
 | --- | --- | --- | --- |
 | [Workspace and VM configuration](../README.md#setup-and-first-boot) | P1† | Built | Build, sign and update natemu, launch from per-VM TOML and open the viewer for a configured display and control socket. |
-| [Guided desktop setup](../tools/setup_ui.py) | P1† | Built | Wizard, CLI and templates offer virtio-gpu, Bochs or headless display, optional viewer/control socket, virtio tablet, HD Audio, storage bus (`virtio`/`mmio`/`sata`) and `qcow2`/`raw` disks. |
+| [Guided desktop setup](../tools/setup_vm.py) | P1† | Built | A window creates and changes VMs with every setting; CLI and templates offer virtio-gpu, Bochs or headless display, optional viewer/control socket, virtio tablet, HD Audio, storage bus (`virtio`/`mmio`/`sata`) and `qcow2`/`raw` disks. |
 | [Mac viewer](guide/viewer.md) and basic display | P1 | Built | Bochs firmware and desktop display, window, zoom, input capture and audio playback. |
 | [Control API](guide/control-api.md) | P2† | Built | The viewer depends on this socket for display access and input. It also supports VM status, screenshots and shutdown. |
 | [Resizable 2D display](design/devices.md#display-display) | P3 | Built | Virtio-gpu supports guest resize, cursor images and 4K with suitable guest drivers. |

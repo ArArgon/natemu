@@ -283,6 +283,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        if path.exists():
+            shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -1219,7 +1221,19 @@ def _cdrom(name: str, path: str) -> List[str]:
     return ["[[disk]]", f'id = "{name}"', f"path = {json.dumps(path)}", 'media = "cdrom"', "readonly = true"]
 
 
-DRIVER_DISC = _cdrom("natemu3d", f"../../lib/{PARTS['driver'].path}")
+def from_vm(workspace: Path, path: Path) -> str:
+    """The path as a VM's file names it: from the VM's folder when it is in the workspace."""
+    path = path.resolve()
+    return f"../../{path.relative_to(workspace.resolve())}" if workspace.resolve() in path.parents else str(path)
+
+
+DISC_PATH = f"../../lib/{PARTS['driver'].path}"     # from a VM's folder
+DRIVER_DISC = _cdrom("natemu3d", DISC_PATH)
+DISC_NOTES = {     # the line above each disc
+    "iso": "# The installer's disc. Once the system is installed, remove this block: the VM does not start when the ISO file is gone, and some systems start the installer again.",
+    "virtio": "# Optional driver ISO (remove once guest drivers are installed).",
+    "3d": "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it.",
+}
 # What windows_parts writes for a part that is not built yet, and _tell_windows_vms looks for once it is.
 DISC_WAITS = "# It is not built yet. Once it is, take the # off these lines:"
 ROUTE_WAITS = "enabled = false     # not built yet"
@@ -1566,7 +1580,7 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
         if route == "dxmt":
             steps.append("  With DXMT, Direct3D 9 programs do not work in this Windows once the 3D driver is installed.")
     if driver_disc if driver_disc is not None else route != NO_ROUTE:
-        discs = ["", "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it.",
+        discs = ["", DISC_NOTES["3d"],
                  *(DRIVER_DISC if there else [DISC_WAITS, *(f"# {line}" for line in DRIVER_DISC)])]
         if not there:
             notes.append(f"The disc with natemu's 3D driver for Windows is not built yet. Run {build_first}")
@@ -1809,7 +1823,7 @@ def _write_uefi_vm(
     if iso is not None:
         lines.extend([
             "",
-            "# The installer's disc. Once the system is installed, remove this block: the VM does not start when the ISO file is gone, and some systems start the installer again.",
+            DISC_NOTES["iso"],
             "[[disk]]",
             'id = "iso"',
             f"path = {json.dumps(str(iso))}",
@@ -1821,8 +1835,8 @@ def _write_uefi_vm(
     if driver_iso is not None:
         lines.extend([
             "",
-            "# Optional driver ISO (remove once guest drivers are installed).",
-            *_cdrom("drivers", os.path.relpath(driver_iso, vm_dir.resolve()) if workspace.resolve() in driver_iso.parents else str(driver_iso)),
+            DISC_NOTES["virtio"],
+            *_cdrom("drivers", from_vm(workspace, driver_iso)),
         ])
 
     lines.extend([*discs, "", "[[disk]]", 'id = "root"'])
@@ -1909,6 +1923,25 @@ def _driver_iso(workspace: Path, given: Optional[str], windows: bool, net: bool)
     if not iso.is_file():
         raise SetupError(f"Driver ISO file not found: {iso}")
     return iso, []
+
+
+def installer_notes(system: str, *, net: bool, drivers: bool) -> List[str]:
+    """What to know while a system is installed from its ISO."""
+    out = []
+    if preset(system).virtio_disc:
+        out.append('Press a key when the screen says "Press any key to boot from CD or DVD": that is about 2 seconds after the start, for 3 seconds.\n'
+                   'If it says "Start PXE" instead, press Ctrl-A, then x in the terminal and start the VM again.')
+    if system == "windows":
+        if net:
+            out.append('Windows asks for a network before it has the driver for one: choose "I don\'t have internet", then "Continue with limited setup".')
+        out.append("Windows then starts from its disk, also with the ISO still attached. Before you move or delete the ISO file, remove its CD\n"
+                   'from the VM (id = "iso" in vm.toml, or tools/workspace vm): without the file the VM does not start.')
+    elif preset(system).virtio_disc:
+        out.append('Once Windows is installed, remove the [[disk]] id = "iso" block from vm.toml' + (', and id = "drivers" after its drivers are in.' if drivers else "."))
+    else:
+        out.append("During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
+                   'then remove the [[disk]] id = "iso"' + (' (and id = "drivers")' if drivers else "") + " block from vm.toml when finished.")
+    return out
 
 
 def create_iso_vm(
@@ -2015,22 +2048,7 @@ def create_iso_vm(
     print(f"Start it with:\n  {shlex.quote(str(workspace / 'bin' / 'natemu-run'))} {clean}")
     if display_dev != "none" and use_control:
         print("  (add --no-viewer to run without opening natemu-viewer)")
-    extra_hint = ' (and id = "drivers")' if drv is not None else ""
-    if filled.virtio_disc:
-        print('Press a key when the screen says "Press any key to boot from CD or DVD": that is about 2 seconds after the start, for 3 seconds.\n'
-              'If it says "Start PXE" instead, press Ctrl-A, then x in the terminal and start the VM again.')
-    if system == "windows":
-        if net:
-            print('Windows asks for a network before it has the driver for one: choose "I don\'t have internet", then "Continue with limited setup".')
-        print("Windows then starts from its disk, also with the ISO still attached. Before you move or delete the ISO file, remove the\n"
-              '[[disk]] id = "iso" block from vm.toml: without the file the VM does not start.')
-    elif filled.virtio_disc:
-        print('Once Windows is installed, remove the [[disk]] id = "iso" block from vm.toml' + (', and id = "drivers" after its drivers are in.' if drv else "."))
-    else:
-        print(
-            "During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
-            f'then remove the [[disk]] id = "iso"{extra_hint} block from vm.toml when finished.'
-        )
+    print("\n".join(installer_notes(system, net=net, drivers=drv is not None)))
     if no_drivers or extra.next_steps:
         print("\n".join([*no_drivers, *extra.next_steps]))
     return vm_toml
