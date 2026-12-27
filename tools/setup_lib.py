@@ -584,6 +584,13 @@ def user_file(key: str, text: str) -> str:
     if not text.strip():
         return ""
     path = Path(text.strip()).expanduser().resolve()
+    if not path.exists():     # dragged into the terminal, or copied from one: a\\ b or 'a b'
+        try:
+            pieces = shlex.split(text)
+        except ValueError:     # one quote so far
+            pieces = []
+        if len(pieces) == 1:
+            path = Path(pieces[0]).expanduser().resolve()
     inside = path / "D3DMetal.framework"     # the folder that holds it, as Apple's disk image shows it
     return str(inside if key == "files.apple_toolkit" and os.path.isdir(inside) else path)
 

@@ -64,6 +64,8 @@ SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows", "window
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
          "files.apple_toolkit": "D3DMetal.framework"}
+ASKED = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
+         "files.apple_toolkit": "the D3DMetal.framework folder, or the folder it is in"}
 FP_OPTIONS: List[Tuple[str, str]] = [
     ("Fast (default)", "fast"),
     ("Accurate (strict x87/SSE)", "accurate"),
@@ -272,7 +274,7 @@ class SetupApp(App):
             name = key.replace(".", "-")
             with Horizontal(classes="file"):
                 yield Label(FILES[key], classes="field-label")
-                yield Input(value=self.settings[key], placeholder="its path; may stay empty for now", id=name, classes="field-input")
+                yield Input(value=self.settings[key], placeholder=f"path of {ASKED[key]}; may stay empty for now", id=name, classes="field-input")
             yield Static("", id=f"state-{name}", classes="file-state", markup=False)
 
         yield Label("Windows guests", classes="section-title section")

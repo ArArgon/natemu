@@ -126,6 +126,14 @@ class WindowsTests(unittest.TestCase):
         self.macos = "15.7"
         self.assertEqual([i.group for i in setup_lib.check_windows(self.repo, None, {**setup_lib.read_settings(self.ws), **self.settings()}) if i.label == "macOS 26"][-1:], ["d3dmetal"])
 
+    def test_a_path_may_be_dragged_in(self):
+        file = self.file("a b.nupkg", b"x").resolve()
+        for text in (str(file), f" {file} ", str(file).replace(" ", "\\ "), f"'{file}'", f'"{file}"'):
+            self.assertEqual(setup_lib.user_file("files.microsoft_wdk", text), str(file), text)
+        odd = self.file("it's.nupkg", b"x").resolve()
+        self.assertEqual(setup_lib.user_file("files.microsoft_wdk", str(odd)), str(odd), "a name with a quote in it")
+        self.assertTrue(setup_lib.user_file("files.microsoft_wdk", f"'{file}").endswith("a b.nupkg"), "half typed")
+
     def test_the_wrong_file_is_told_apart(self):
         other = self.file("other.iso", bytes(0x8001) + b"CD001" + bytes(34) + b"WINDOWS" + bytes(40))
         self.assertIn("not virtio-win's", self.items(files__virtio_iso=str(other))["virtio drivers (virtio-win.iso)"].detail)
