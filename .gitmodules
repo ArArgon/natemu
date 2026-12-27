@@ -7,7 +7,7 @@
 [submodule "third_party/virglrenderer"]
 	path = third_party/virglrenderer
 	url = https://github.com/ArArgon/natemu-virglrenderer.git
-	branch = natemu
+	branch = natemu-neptune
 	shallow = true
 	update = none
 [submodule "third_party/mesa"]

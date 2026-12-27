@@ -1,6 +1,10 @@
 //! 3D for the virtio-gpu display (`display.acceleration`): Vulkan programs in the guest draw on the Mac's GPU
-//! through Mesa's Venus driver, virglrenderer's render server and a Vulkan driver for the Mac. `engine.renderer` names the folder that
-//! holds them: `lib/libvirglrenderer.dylib` (loaded here, never linked), `libexec/virgl_render_server` and the driver.
+//! through Mesa's Venus driver, virglrenderer's render server and a Vulkan driver for the Mac; Direct3D programs in Windows through
+//! the Neptune driver, the same server and DXMT or D3DMetal. `engine.renderer` names the folder that holds the Mac's half:
+//! `lib/libvirglrenderer.dylib` (loaded here, never linked), `libexec/virgl_render_server` and the drivers.
+//!
+//! **What the guest may use.** Venus and Neptune are a capability set each. The guest is told of those the launch enables and of no
+//! other; one that is off gets no answer to GET_CAPSET and no context, before the library is asked ([`Venus::capsets`]).
 //!
 //! **Threads.** The virtio owner thread parses and checks a 3D command ([`parse`]) and queues it ([`Venus::submit`]); the
 //! thread in [`Venus::run`] alone calls the library and alone maps and unmaps the memory window, and answers through the
@@ -8,7 +12,7 @@
 //! So commands run in the queue's order, and only a fence, a slow library call or an unmap's pause delays a reply.
 //!
 //! **Fences.** A fenced command on a ring (`FLAG_INFO_RING_IDX`) is answered when the library says that ring reached it. One
-//! without a ring is on the device's own timeline, which holds no GPU work here (only Venus contexts exist), so it is answered
+//! without a ring is on the device's own timeline, which holds no GPU work here (every context has rings of its own), so it is answered
 //! once the command, and with the queue's order every one before it, was carried out. A fenced 2D command waits for the
 //! 3D commands before it the same way ([`Venus::after_queued`]).
 //!
@@ -31,6 +35,7 @@
 //! library and a server anew before it takes a later command. The end of a run ([`Venus::stop`]) kills the server too. A process of
 //! the renderer's that the kill does not end (one that left the server's group, or hangs in the kernel) can keep a call waiting: the
 //! run then ends with an error, and the process without that call ([`or_exit`]).
+use super::renderer::Direct3d;
 use super::virtio_gpu::{CURSOR_BYTES, FLAG_RING, HDR, Screen, Show, cmd, reply, u32_at, u64_at};
 use crate::execution::io::{Drops, Revoked};
 use crate::pci::live::{LiveMemory, MapError, Vm, Window};
@@ -38,13 +43,14 @@ use natemu_abi::execution::cache::MAX_LIVE;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The Venus capability set (virtio 1.2 §5.7.6.8's numbering goes on in Linux's `virtio_gpu.h`): the only one offered.
-pub const CAPSET: u32 = 4;
+/// The capability sets of Venus (virtio 1.2 §5.7.6.8's numbering goes on in Linux's `virtio_gpu.h`) and Neptune (virglrenderer's).
+pub const VENUS: u32 = 4;
+pub const NEPTUNE: u32 = 7;
 /// Command and reply types beside the 2D ones, and their limits.
 mod kind {
     pub const GET_CAPSET_INFO: u32 = 0x0108;
@@ -107,7 +113,7 @@ pub enum Command {
     DestroyContext,
     Attach { resource: u32 },
     Detach { resource: u32 },
-    /// `len` bytes of Venus commands, in 8-byte words (the library wants them aligned).
+    /// `len` bytes of the context's commands, in 8-byte words (the library wants them aligned).
     Submit { words: Vec<u64>, len: usize },
     CreateBlob { resource: u32, flags: u32, id: u64, size: u64 },
     Map { resource: u32, offset: u64 },
@@ -293,7 +299,7 @@ macro_rules! library {
                         let e = libc::dlerror();
                         if e.is_null() { "no reason given".into() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
                     };
-                    format!("engine.renderer: {what} {}: {text}: build it again with tools/natemu-setup renderer, or remove engine.renderer", path.display())
+                    format!("engine.renderer: {what} {}: {text}: build it again with tools/workspace config graphics.enabled=true, or remove engine.renderer", path.display())
                 };
                 let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
                 // SAFETY: loads the library the user named; each symbol has the type its header gives it.
@@ -331,9 +337,11 @@ library! {
     map_info: fn(u32, *mut u32) -> c_int = "virgl_renderer_resource_get_map_info";
     unref: fn(u32) = "virgl_renderer_resource_unref";
 }
-/// `virgl_renderer_init`'s flags: fences told from a thread of the library's (THREAD_SYNC, ASYNC_FENCE_CB), Venus and no
-/// OpenGL (VENUS, NO_VIRGL), in the render server (RENDER_SERVER).
-const INIT_FLAGS: c_int = 1 << 1 | 1 << 8 | 1 << 6 | 1 << 7 | 1 << 9;
+/// `virgl_renderer_init`'s flags: fences told from a thread of the library's (THREAD_SYNC, ASYNC_FENCE_CB), no OpenGL (NO_VIRGL), in
+/// the render server (RENDER_SERVER); and one for each capability set the launch enables.
+const INIT_FLAGS: c_int = 1 << 1 | 1 << 8 | 1 << 7 | 1 << 9;
+const INIT_VENUS: c_int = 1 << 6;
+const INIT_NEPTUNE: c_int = 1 << 15;
 /// `VIRGL_RENDERER_BLOB_FD_TYPE_SHM`.
 const FD_SHM: u32 = 3;
 
@@ -377,9 +385,9 @@ struct Call {
 /// The 3D half of a virtio-gpu display.
 pub struct Venus {
     library: Library,
-    folder: PathBuf,
-    /// A folder of `drivers/` ([`super::renderer::Renderer`]).
-    driver: String,
+    found: super::renderer::Renderer,
+    /// The capability sets the guest may use, in the order it is told of them.
+    capsets: Vec<u32>,
     /// The memory window's length.
     window: u64,
     /// `debug.display.venus_log`: a line for each command.
@@ -399,16 +407,24 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Venus {
     /// Loads the library of the renderer that [`super::renderer::find`] found, for a window of `window` bytes.
-    pub fn new(super::renderer::Renderer { folder, driver }: super::renderer::Renderer, window: u64, log: bool) -> crate::Result<Arc<Venus>> {
-        let library = Library::load(&folder.join("lib/libvirglrenderer.dylib"))?;
+    pub fn new(found: super::renderer::Renderer, window: u64, log: bool) -> crate::Result<Arc<Venus>> {
+        let library = Library::load(&found.folder.join("lib/libvirglrenderer.dylib"))?;
         raise_descriptors()?;
-        Ok(Arc::new(Self::with(library, folder, &driver, window, log)))
+        let venus = Self::with(library, found, window, log);
+        // The library fills in Neptune's capability set in this process, from the variables its workers get: ours, and no others.
+        // SAFETY: the C library's lock is over every getenv and setenv of the process, and natemu keeps no pointer to a value.
+        unsafe {
+            std::env::vars_os().filter(|(k, _)| k.as_encoded_bytes().starts_with(b"NPT_")).for_each(|(k, _)| std::env::remove_var(k));
+            venus.variables().into_iter().filter(|(k, _)| k.starts_with("NPT_")).for_each(|(k, v)| std::env::set_var(k, v));
+        }
+        Ok(Arc::new(venus))
     }
-    fn with(library: Library, folder: PathBuf, driver: &str, window: u64, log: bool) -> Venus {
+    fn with(library: Library, found: super::renderer::Renderer, window: u64, log: bool) -> Venus {
+        let capsets = found.driver.map(|_| VENUS).into_iter().chain(found.direct3d.map(|_| NEPTUNE)).collect();
         Venus {
             library,
-            folder,
-            driver: driver.into(),
+            found,
+            capsets,
             window,
             log,
             queue: Mutex::default(),
@@ -421,6 +437,9 @@ impl Venus {
     }
     pub fn window(&self) -> u64 {
         self.window
+    }
+    pub fn capsets(&self) -> &[u32] {
+        &self.capsets
     }
     /// Whether `resource` is a blob, as the queued commands leave it.
     pub fn is_blob(&self, resource: u32) -> bool {
@@ -533,6 +552,30 @@ impl Venus {
             }
         }
     }
+    /// What the render server and its workers read from their environment. An inherited variable never takes the place of one of these.
+    fn variables(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let mut own = vec![("RENDER_SERVER_EXEC_PATH", self.found.server().into())];
+        if let Some(driver) = self.found.driver {
+            let driver = self.found.folder.join("drivers").join(driver);
+            own.extend([
+                ("VK_DRIVER_FILES", driver.join("icd.json").into()),
+                ("DYLD_LIBRARY_PATH", driver.into()),
+                ("DYLD_FRAMEWORK_PATH", self.found.folder.join("frameworks").into()),
+            ]);
+        }
+        if let Some(direct3d) = self.found.direct3d {
+            let library = self.found.folder.join(direct3d.library());
+            own.push(("NPT_BACKEND", direct3d.name().into()));
+            own.extend(["NPT_D3D11_LIBRARY_PATH", "NPT_DXGI_LIBRARY_PATH", "NPT_D3D12_LIBRARY_PATH"].map(|k| (k, library.clone().into())));
+            own.extend(match direct3d {
+                // DXMT has no Direct3D 12, and would write a log file into the current folder.
+                Direct3d::Dxmt => [("NPT_CAPSET_D3D12", "0".into()), ("DXMT_LOG_PATH", "none".into())],
+                // (Metal 3: D3DMetal passed more of its connector's tests with it than with Metal 4.)
+                Direct3d::D3dMetal => [("NPT_CAPSET_D3D12", "1".into()), ("D3DM_MTL4", "0".into())],
+            });
+        }
+        own
+    }
     /// Starts the render server on one end of a socket pair; the other end. Only the child gets the variables it and its workers
     /// read, and of our descriptors only its socket and standard error (standard output may be the guest's console).
     fn start_server(&self) -> crate::Result<OwnedFd> {
@@ -540,18 +583,12 @@ impl Venus {
             fn posix_spawn_file_actions_addinherit_np(actions: *mut libc::posix_spawn_file_actions_t, fd: c_int) -> c_int;
         }
         let text = |s: &std::ffi::OsStr| CString::new(s.as_encoded_bytes()).map_err(|e| e.to_string());
-        let program = self.folder.join("libexec/virgl_render_server");
-        let driver = self.folder.join("drivers").join(&self.driver);
-        let own = [
-            ("RENDER_SERVER_EXEC_PATH", program.clone()),
-            ("DYLD_LIBRARY_PATH", driver.clone()),
-            ("DYLD_FRAMEWORK_PATH", self.folder.join("frameworks")),
-            ("VK_DRIVER_FILES", driver.join("icd.json")),
-        ];
+        let program = self.found.server();
+        let own = self.variables();
         let mut env = Vec::new();
         // (VIRGL_DISABLE_MT turns the fence callbacks off.)
         let inherited = std::env::vars_os().filter(|(k, _)| k != "VIRGL_DISABLE_MT" && own.iter().all(|o| k != o.0));
-        for (k, v) in inherited.chain(own.iter().map(|(k, v)| (k.into(), v.clone().into_os_string()))) {
+        for (k, v) in inherited.chain(own.iter().map(|(k, v)| (k.into(), v.clone()))) {
             let mut pair = k;
             pair.push("=");
             pair.push(v);
@@ -672,7 +709,8 @@ impl Renderer<'_> {
         let started = unsafe {
             let log = if venus.log { cookie } else { std::ptr::null_mut() };
             (venus.library.set_log)(library_log, log, std::ptr::null());
-            (venus.library.init)(cookie, INIT_FLAGS, &CALLBACKS)
+            let sets = venus.capsets.iter().fold(0, |flags, &set| flags | if set == VENUS { INIT_VENUS } else { INIT_NEPTUNE });
+            (venus.library.init)(cookie, INIT_FLAGS | sets, &CALLBACKS)
         };
         if started == 0 { Ok(renderer) } else { Err(format!("display.acceleration: virgl_renderer_init: {started}")) }
     }
@@ -791,7 +829,7 @@ struct Fence {
 /// program that opens a 2D buffer, which the library refuses).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Context {
-    Venus,
+    Works,
     Dead,
     Ours,
 }
@@ -864,7 +902,7 @@ impl Thread<'_> {
             if lock(&self.venus.call).failed {
                 eprintln!("natemu: venus: the renderer starts anew: every 3D context there was is lost");
                 // The guest still has what it had, to give back: its contexts, dead, and its blobs, whose memory is ours too.
-                self.contexts.values_mut().filter(|c| **c == Context::Venus).for_each(|c| *c = Context::Dead);
+                self.contexts.values_mut().filter(|c| **c == Context::Works).for_each(|c| *c = Context::Dead);
                 for n in self.fences.keys().copied().collect::<Vec<_>>() {
                     self.give_up(n, "the renderer failed");
                 }
@@ -948,7 +986,7 @@ impl Thread<'_> {
             self.last += 1;
             let fence = self.last;
             let mut ready = true;
-            if self.contexts.get(&context) == Some(&Context::Venus) {
+            if self.contexts.get(&context) == Some(&Context::Works) {
                 // SAFETY: plain numbers, the ring one the library has.
                 let made = if ring < MAX_RINGS { self.call(|l| unsafe { (l.create_fence)(context, 0, ring, fence) }) } else { None };
                 ready = made != Some(0);
@@ -982,20 +1020,22 @@ impl Thread<'_> {
         let ok = Ok(Ok((cmd::OK_NODATA, Vec::new())));
         let known = self.contexts.get(&context).copied();
         let no_context = || {
-            Ok(refuse(kind::ERR_INVALID_CONTEXT_ID, if known == Some(Context::Dead) { "its process died" } else { "no such Venus context" }))
+            Ok(refuse(kind::ERR_INVALID_CONTEXT_ID, if known == Some(Context::Dead) { "its process died" } else { "no such 3D context" }))
         };
         // SAFETY of the library calls below: this is the thread that initialized it, every pointer is to a live local of the
         // type the header gives, and contexts and resources are ones it made and still has.
         match command {
             Command::Done(_) => unreachable!("above"),
             Command::CapsetInfo { index } => {
-                let Some(ours) = self.call(capset) else { return off() };
-                let (id, version, size) = if index == 0 { ours } else { (0, 0, 0) };
+                let id = self.venus.capsets.get(index as usize).copied();
+                let Some((version, size)) = self.call(|l| id.map_or((0, 0), |id| capset(l, id))) else { return off() };
+                let id = id.unwrap_or(0);
                 Ok(Ok((kind::OK_CAPSET_INFO, [id, version, size, 0].iter().flat_map(|w| w.to_le_bytes()).collect())))
             }
             Command::Capset { id, version } => {
-                let Some((ours, max, size)) = self.call(capset) else { return off() };
-                if id != ours || version > max || size == 0 {
+                let on = self.venus.capsets.contains(&id);
+                let Some((max, size)) = self.call(|l| if on { capset(l, id) } else { (0, 0) }) else { return off() };
+                if version > max || size == 0 {
                     return Ok(parameter(format!("capability set {id} version {version}")));
                 }
                 let mut words = vec![0u64; size.div_ceil(8) as usize];
@@ -1011,10 +1051,10 @@ impl Thread<'_> {
                 if self.contexts.len() >= MAX_CONTEXTS {
                     return Ok(refuse(cmd::ERR_OUT_OF_MEMORY, format!("{MAX_CONTEXTS} contexts already")));
                 }
-                if capset != 0 && capset != CAPSET {
+                if capset != 0 && !self.venus.capsets.contains(&capset) {
                     return Ok(parameter(format!("capability set {capset}")));
                 }
-                if capset == CAPSET {
+                if capset != 0 {
                     let made = self.call(|l| unsafe { (l.create_context)(context, capset, name.len() as u32, name.as_ptr().cast()) });
                     let Some(made) = made else { return off() };
                     if made != 0 {
@@ -1023,7 +1063,7 @@ impl Thread<'_> {
                         return Ok(refuse(cmd::ERR_UNSPEC, format!("the library made no context: {made}")));
                     }
                 }
-                self.contexts.insert(context, if capset == CAPSET { Context::Venus } else { Context::Ours });
+                self.contexts.insert(context, if capset != 0 { Context::Works } else { Context::Ours });
                 ok
             }
             Command::DestroyContext => {
@@ -1047,14 +1087,14 @@ impl Thread<'_> {
                 if let Err(e) = self.blob(resource) {
                     return Ok(Err(e));
                 }
-                if known == Context::Venus {
+                if known == Context::Works {
                     let attach = matches!(command, Command::Attach { .. });
                     self.call(|l| unsafe { (if attach { l.attach } else { l.detach })(context as c_int, resource as c_int) });
                 }
                 ok
             }
             Command::Submit { words, len } => {
-                if known != Some(Context::Venus) {
+                if known != Some(Context::Works) {
                     return no_context();
                 }
                 let send = |l: &Library| if len == 0 { 0 } else { unsafe { (l.submit)(words.as_ptr().cast(), context as c_int, (len / 4) as c_int) } };
@@ -1066,7 +1106,7 @@ impl Thread<'_> {
                 ok
             }
             Command::CreateBlob { resource, flags, id, size } => {
-                if known != Some(Context::Venus) {
+                if known != Some(Context::Works) {
                     return no_context();
                 }
                 let args = BlobArgs { resource, context, mem: HOST3D, flags, id, size, iovecs: std::ptr::null(), num_iovs: 0 };
@@ -1184,12 +1224,12 @@ fn memory(library: &Library, resource: u32, size: u64) -> Outcome<LiveMemory> {
     // (The object is as long as the blob, up to the Mac's next page: checked there.)
     LiveMemory::from_fd(fd, size).map_err(|e| Refusal(cmd::ERR_UNSPEC, e))
 }
-/// The Venus capability set's number, greatest version and size; no size if the library has none (or one too large).
-fn capset(library: &Library) -> (u32, u32, u32) {
+/// A capability set's greatest version and its size; no size if the library has none (or one too large).
+fn capset(library: &Library, id: u32) -> (u32, u32) {
     let (mut version, mut size) = (0, 0);
     // SAFETY: as `Thread::command`.
-    unsafe { (library.capset_info)(CAPSET, &mut version, &mut size) };
-    (CAPSET, version, if size > MAX_CAPSET { 0 } else { size })
+    unsafe { (library.capset_info)(id, &mut version, &mut size) };
+    (version, if size > MAX_CAPSET { 0 } else { size })
 }
 
 #[cfg(test)]
@@ -1299,7 +1339,11 @@ mod tests {
         pub const NO_SUCH_MEMORY: u32 = 99;
         pub const NO_SUCH_CONTEXT: u32 = 98;
         extern "C" fn set_log(_: extern "C" fn(c_int, *const c_char, *mut c_void), _: *mut c_void, _: *const c_void) {}
-        extern "C" fn init(cookie: *mut c_void, _: c_int, calls: *const Callbacks) -> c_int {
+        /// The flags the library was started with, and the capability sets it was asked for since the test cleared them.
+        pub static FLAGS: Mutex<c_int> = Mutex::new(0);
+        pub static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        extern "C" fn init(cookie: *mut c_void, flags: c_int, calls: *const Callbacks) -> c_int {
+            *lock(&FLAGS) = flags;
             let socket = unsafe { ((*calls).get_server_fd)(cookie, 0) };
             *lock(&STATE) = Some(State { cookie: cookie as usize, socket });
             if socket < 0 { -1 } else { 0 }
@@ -1310,11 +1354,15 @@ mod tests {
             }
             lock(&FENCES).clear();
         }
-        extern "C" fn capset_info(_: u32, version: *mut u32, size: *mut u32) {
+        extern "C" fn capset_info(id: u32, version: *mut u32, size: *mut u32) {
+            lock(&ASKED).push(id);
             unsafe { (*version, *size) = (0, 160) };
         }
-        extern "C" fn capset(_: u32, _: u32, _: *mut c_void) {}
-        extern "C" fn create_context(context: u32, _: u32, _: u32, _: *const c_char) -> c_int {
+        extern "C" fn capset(id: u32, _: u32, _: *mut c_void) {
+            lock(&ASKED).push(id);
+        }
+        extern "C" fn create_context(context: u32, id: u32, _: u32, _: *const c_char) -> c_int {
+            lock(&ASKED).push(id);
             if context == NO_SUCH_CONTEXT { 12 } else { 0 }
         }
         extern "C" fn one(_: u32) {}
@@ -1365,6 +1413,9 @@ mod tests {
         }
         /// Its render server is the shell script `script`, its socket descriptor `$2`.
         pub fn with_server(limits: (Duration, Duration, Duration), script: &str) -> Arc<Venus> {
+            with_routes(limits, script, Some("none"), None)
+        }
+        pub fn with_routes(limits: (Duration, Duration, Duration), script: &str, driver: Option<&'static str>, direct3d: Option<Direct3d>) -> Arc<Venus> {
             use std::os::unix::fs::PermissionsExt;
             let folder = std::env::temp_dir().join(format!("natemu-venus-{}", std::process::id()));
             std::fs::create_dir_all(folder.join("libexec")).unwrap();
@@ -1376,7 +1427,7 @@ mod tests {
                 set_log, init, cleanup, capset_info, capset, create_context, destroy_context: one, attach: two, detach: two,
                 submit, create_fence, create_blob, export_blob, map_info, unref: one,
             };
-            let mut venus = Venus::with(library, folder, "none", WINDOW, false);
+            let mut venus = Venus::with(library, crate::display::renderer::Renderer { folder, driver, direct3d }, WINDOW, false);
             venus.limits = limits;
             Arc::new(venus)
         }
@@ -1397,7 +1448,7 @@ mod tests {
         venus.stop();
         until("the thread's end", || thread.is_finished());
         thread.join().unwrap().unwrap();
-        let _ = std::fs::remove_dir_all(&venus.folder);
+        let _ = std::fs::remove_dir_all(&venus.found.folder);
     }
     /// Sends requests as the owner thread does; each answer comes with its request's label.
     struct Guest(Arc<Venus>, std::sync::mpsc::Sender<(&'static str, u32)>, Receiver<(&'static str, u32)>);
@@ -1423,7 +1474,7 @@ mod tests {
             assert!(self.2.recv_timeout(Duration::from_millis(300)).is_err());
         }
         fn context(&self, context: u32) {
-            let mut body = vec![4, CAPSET];
+            let mut body = vec![4, VENUS];
             body.extend([0x6161_6161; 16]);
             self.send("context", request(kind::CTX_CREATE, context, &body));
         }
@@ -1495,7 +1546,7 @@ mod tests {
             let venus = fake::venus((HOUR, HOUR));
             let gpu = VirtioGpu::new((64, 64), max, Some(venus.clone()), Box::new(|_| ())).unwrap();
             let s = Screened { gpu, venus, words };
-            let mut context = vec![4, CAPSET];
+            let mut context = vec![4, VENUS];
             context.extend([0x6161_6161; 16]);
             assert_eq!(s.send(request(kind::CTX_CREATE, 1, &context)), None);
             s
@@ -1552,6 +1603,67 @@ mod tests {
     }
     const ALL: [u32; 4] = [0, 0, 100, 50];
 
+    /// The guest finds the capability sets that are on, in order, and reaches no other: not by its number, not with a context.
+    #[test]
+    fn only_the_capability_sets_that_are_on_are_offered() {
+        let _one = lock(&fake::ONE);
+        for (driver, direct3d, on, flags) in [
+            (Some("none"), None, vec![VENUS], INIT_VENUS),
+            (None, Some(Direct3d::Dxmt), vec![NEPTUNE], INIT_NEPTUNE),
+            (Some("none"), Some(Direct3d::Dxmt), vec![VENUS, NEPTUNE], INIT_VENUS | INIT_NEPTUNE),
+        ] {
+            let venus = fake::with_routes((HOUR, HOUR, KILL_LIMIT), "exec cat <&$2 >/dev/null", driver, direct3d);
+            let gpu = VirtioGpu::new((64, 64), (128, 128), Some(venus.clone()), Box::new(|_| ())).unwrap();
+            assert_eq!(gpu.config()[12] as usize, on.len());
+            let thread = start(&venus);
+            let ask = |b: Vec<u8>| {
+                let (tx, rx) = channel();
+                let command = parse(&b, WINDOW).unwrap().unwrap();
+                venus.submit(&b, command, Box::new(move |r| tx.send(r).unwrap()));
+                rx.recv_timeout(Duration::from_secs(20)).expect("an answer")
+            };
+            lock(&fake::ASKED).clear();
+            let told: Vec<u32> = (0..4).map(|i| u32_at(&ask(request(kind::GET_CAPSET_INFO, 0, &[i, 0])), HDR)).collect();
+            assert_eq!(told, on.iter().copied().chain([0; 4]).take(4).collect::<Vec<_>>());
+            for set in 0..256 {
+                let there = u32_at(&ask(request(kind::GET_CAPSET, 0, &[set, 0])), 0) == kind::OK_CAPSET;
+                let mut body = vec![4, set];
+                body.extend([0x6161_6161; 16]);
+                let made = u32_at(&ask(request(kind::CTX_CREATE, 1, &body)), 0) == OK;
+                assert_eq!((there, made), (on.contains(&set), set == 0 || on.contains(&set)), "set {set} with {on:?}");
+                if made {
+                    // (Linux's context of no set is ours alone: it takes no commands.)
+                    assert_eq!(u32_at(&ask(commands(1, 0)), 0) == OK, set != 0);
+                    assert_eq!(u32_at(&ask(request(kind::CTX_DESTROY, 1, &[])), 0), OK);
+                }
+            }
+            assert!(lock(&fake::ASKED).iter().all(|set| on.contains(set)), "the library heard of a set that is off");
+            assert_eq!(*lock(&fake::FLAGS), INIT_FLAGS | flags);
+            finish(&venus, thread);
+        }
+    }
+    /// The server gets the chosen backend's library, and nothing of a route that is off.
+    #[test]
+    fn the_server_s_variables_go_by_the_routes() {
+        let _one = lock(&fake::ONE);
+        let variables = |driver, direct3d| {
+            let venus = fake::with_routes((HOUR, HOUR, KILL_LIMIT), "env > \"${0%/*}/../left\"; exec cat <&$2 >/dev/null", driver, direct3d);
+            let thread = start(&venus);
+            let left = venus.found.folder.join("left");
+            until("the server's variables", || std::fs::read_to_string(&left).is_ok_and(|t| t.contains("RENDER_SERVER_EXEC_PATH=")));
+            let text = std::fs::read_to_string(&left).unwrap();
+            let folder = format!("{}/", venus.found.folder.display());
+            finish(&venus, thread);
+            move |k: &str| text.lines().find_map(|l| Some(l.strip_prefix(k)?.strip_prefix('=')?.replace(&folder, "")))
+        };
+        let v = variables(Some("none"), None);
+        assert_eq!((v("VK_DRIVER_FILES").as_deref(), v("NPT_BACKEND")), (Some("drivers/none/icd.json"), None));
+        let v = variables(None, Some(Direct3d::Dxmt));
+        assert_eq!((v("NPT_BACKEND").as_deref(), v("NPT_CAPSET_D3D12").as_deref(), v("VK_DRIVER_FILES")), (Some("dxmt"), Some("0"), None));
+        for k in ["NPT_D3D11_LIBRARY_PATH", "NPT_DXGI_LIBRARY_PATH", "NPT_D3D12_LIBRARY_PATH"] {
+            assert_eq!(v(k).as_deref(), Some("neptune/dxmt/libdxmt-native.dylib"));
+        }
+    }
     #[test]
     fn a_blob_s_picture_must_lie_inside_it() {
         let _one = lock(&fake::ONE);
@@ -1565,7 +1677,7 @@ mod tests {
         for (at, value, right) in [
             (11, end, true), (11, end + 4, false), (11, 13, false), (11, u32::MAX - 3, false),
             (10, 400, true), (10, 396, false), (10, 442, false), (10, u32::MAX - 3, false),
-            (8, 4, true), (8, 67, false), (8, 0, false), (4, 1, false),
+            (8, 4, true), (8, 67, true), (8, 134, true), (8, 68, false), (8, 0, false), (4, 1, false),
             (6, 0, false), (6, 16385, false), (7, 0, false), (7, u32::MAX, false),
             (0, 1, false), (0, u32::MAX, false), (2, 0, false), (3, 51, false),
         ] {
@@ -1610,6 +1722,22 @@ mod tests {
         s.settle();
         assert_eq!((s.header(field::ENABLED), s.pixel(80, 39)), (1, word(80, 39)));
         assert_ne!(s.flush(7, ALL), None, "no such resource");
+        s.finish(thread);
+    }
+    #[test]
+    fn a_red_first_blob_is_shown_with_its_colours() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        for i in 0..Screened::LEN / 8 {
+            s.words.word(i).store(0x4433_2211_4433_2211, Relaxed);
+        }
+        assert_eq!(s.send(blob(1, 7, 1 << 20)), None);
+        let thread = s.start();
+        for (format, pixel) in [(67, 0x4411_2233), (2, 0x4433_2211), (134, 0x4411_2233)] {
+            assert_eq!((s.set([0, 0, 100, 50, 0, 7, 100, 50, format, 0, 440, 12]), s.flush(7, ALL)), (Some(OK), None));
+            s.settle();
+            assert_eq!([s.pixel(0, 0), s.pixel(99, 49)], [pixel; 2], "format {format}");
+        }
         s.finish(thread);
     }
     #[test]
@@ -1905,7 +2033,7 @@ mod tests {
     /// A command of the server's script: a process that goes to the process group `GROUP`, says so and holds the socket.
     const LEAVES: &str = r#"/usr/bin/perl -e 'setpgrp(0, GROUP); open(F, ">$ARGV[0]"); close(F); exec "cat"' "${0%/*}/../left" <&$2 >/dev/null"#;
     fn left(venus: &Venus) {
-        until("it left", || venus.folder.join("left").exists());
+        until("it left", || venus.found.folder.join("left").exists());
     }
     #[test]
     fn a_server_that_left_its_group_is_killed() {
@@ -1952,7 +2080,7 @@ mod tests {
         left(&venus);
         guest.send("stuck", commands(1, fake::STUCK));
         until("the run is told to end", || cancel.load(SeqCst));
-        let _ = std::fs::remove_dir_all(&venus.folder);
+        let _ = std::fs::remove_dir_all(&venus.found.folder);
         venus.stop();
         or_exit(Some(limit), || thread.is_finished());
         unsafe { libc::_exit(4) };
@@ -2046,12 +2174,47 @@ mod tests {
         *lock(&fake::MEMORY) = None;
     }
 
+    fn real(driver: Option<&'static str>, direct3d: Option<Direct3d>) -> crate::display::renderer::Renderer {
+        let folder = std::env::var_os("NATEMU_TEST_RENDERER").expect("run by the suite rust-renderer").into();
+        crate::display::renderer::Renderer { folder, driver, direct3d }
+    }
+    /// The real library and render server with Venus and Neptune both on: each has its set and a working context with memory, side by
+    /// side. (Neptune's process starts without its backend's library too; only Direct3D calls need that.)
+    #[test]
+    #[ignore = "needs the renderer: the suite rust-renderer of tests/unit names its folder in NATEMU_TEST_RENDERER"]
+    fn the_real_library_answers_for_neptune_beside_venus() {
+        // SAFETY: nothing else in this process reads or writes the environment now.
+        unsafe { std::env::set_var("NPT_CAPSET_CAPS", "0x1") };
+        let venus = Venus::new(real(Some("moltenvk"), Some(Direct3d::Dxmt)), WINDOW, true).unwrap();
+        let thread = start(&venus);
+        let ask = |b: Vec<u8>| {
+            let (tx, rx) = channel();
+            venus.submit(&b, parse(&b, WINDOW).unwrap().unwrap(), Box::new(move |r| tx.send(r).unwrap()));
+            rx.recv_timeout(Duration::from_secs(20)).expect("an answer")
+        };
+        for (index, set, size) in [(0, VENUS, 160), (1, NEPTUNE, 60), (2, 0, 0)] {
+            let info = ask(request(kind::GET_CAPSET_INFO, 0, &[index, 0]));
+            assert_eq!([24, 28, 32].map(|at| u32_at(&info, at)), [set, 0, size]);
+        }
+        // Wire version 2; DXMT's abilities, and no Direct3D 12 (bit 0), whatever the environment asks for.
+        let caps = ask(request(kind::GET_CAPSET, 0, &[NEPTUNE, 0]));
+        assert_eq!((u32_at(&caps, 0), u32_at(&caps, 24)), (kind::OK_CAPSET, 2));
+        assert!(u32_at(&caps, 28) != 0 && u32_at(&caps, 28) & 1 == 0, "{:#x}", u32_at(&caps, 28));
+        for (context, set) in [(1, VENUS), (2, NEPTUNE)] {
+            let mut create = vec![4, set];
+            create.extend([0x7473_6574; 16]);
+            assert_eq!(u32_at(&ask(request(kind::CTX_CREATE, context, &create)), 0), OK, "set {set}");
+            assert_eq!(u32_at(&ask(blob(context, 6 + context, 0x21000)), 0), OK, "set {set}");
+            assert_eq!(u32_at(&ask(request(kind::MAP_BLOB, 0, &[6 + context, 0, context << 20, 0])), 0), kind::OK_MAP_INFO, "set {set}");
+        }
+        venus.stop();
+        thread.join().unwrap().unwrap();
+    }
     /// The real library and render server, without a VM.
     #[test]
     #[ignore = "needs the renderer: the suite rust-renderer of tests/unit names its folder in NATEMU_TEST_RENDERER"]
     fn the_real_library_answers() {
-        let folder = PathBuf::from(std::env::var_os("NATEMU_TEST_RENDERER").expect("run by the suite rust-renderer"));
-        let venus = Venus::new(super::super::renderer::Renderer { folder: folder.clone(), driver: "moltenvk".into() }, WINDOW, true).unwrap();
+        let venus = Venus::new(real(Some("moltenvk"), None), WINDOW, true).unwrap();
         let v = venus.clone();
         let thread = std::thread::spawn(move || v.serve(&Kept::default(), &AtomicBool::new(false)));
         let send = |b: Vec<u8>| -> Receiver<Vec<u8>> {
@@ -2065,13 +2228,13 @@ mod tests {
         };
         let wait = |rx: &Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(20)).expect("an answer");
         let kind = |b: Vec<u8>| u32_at(&wait(&send(b)), 0);
-        let mut create = vec![4, CAPSET];
+        let mut create = vec![4, VENUS];
         create.extend([0x7473_6574; 16]);
         let submit = || request(super::kind::SUBMIT, 1, &[0, 0]);
         for round in 0..3 {
             let info = wait(&send(request(super::kind::GET_CAPSET_INFO, 0, &[0, 0])));
-            assert_eq!([0, 24, 28, 32].map(|at| u32_at(&info, at)), [super::kind::OK_CAPSET_INFO, CAPSET, 0, 160]);
-            let capset = wait(&send(request(super::kind::GET_CAPSET, 0, &[CAPSET, 0])));
+            assert_eq!([0, 24, 28, 32].map(|at| u32_at(&info, at)), [super::kind::OK_CAPSET_INFO, VENUS, 0, 160]);
+            let capset = wait(&send(request(super::kind::GET_CAPSET, 0, &[VENUS, 0])));
             assert_eq!((u32_at(&capset, 0), capset.len(), u32_at(&capset, 24)), (super::kind::OK_CAPSET, 184, 1), "wire format 1");
             assert_eq!(kind(request(super::kind::CTX_CREATE, 1, &create)), cmd::OK_NODATA);
             // A blob first, so the worker has its driver.

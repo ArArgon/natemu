@@ -3813,7 +3813,7 @@ impl InProcessFexc {
             let alt = fexc.canonicalize().ok().map(|p| p.with_file_name("libfexc.dylib"));
             alt.filter(|p| p.is_file()).ok_or_else(|| {
                 format!(
-                    "libfexc.dylib not found beside {}: build/install libfexc.dylib (e.g. natemu-setup build) or pass --set debug.translation.fexc_subprocess=true",
+                    "libfexc.dylib not found beside {}: build/install libfexc.dylib (e.g. tools/workspace build) or pass --set debug.translation.fexc_subprocess=true",
                     fexc.display()
                 )
             })?

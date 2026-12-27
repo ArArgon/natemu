@@ -8,9 +8,10 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [guide/floating-point.md](guide/floating-point.md): fast vs accurate floating-point mode, M1/M2 vs M4.
 - [guide/graphics.md](guide/graphics.md): 3D on the Mac's GPU: turning it on, setting up a Linux guest, what works.
 - [guide/performance.md](guide/performance.md): what speed to expect, Meltdown mitigations.
-- [guide/uefi-and-installers.md](guide/uefi-and-installers.md): boot a disk through UEFI, install Debian or Fedora from an ISO.
+- [guide/uefi-and-installers.md](guide/uefi-and-installers.md): boot a disk through UEFI, install Debian or Fedora from an ISO, Windows guests.
 - [guide/running.md](guide/running.md): what natemu prints, exit statuses, a stuck guest (Ctrl-T, watchdog), port forwarding to the guest.
 - [guide/viewer.md](guide/viewer.md): the display viewer.
+- [guide/windows-3d.md](guide/windows-3d.md): 3D in Windows 10 and Windows 7: choosing and building the parts, the VM, installing and updating the driver.
 
 ## Design
 - [design/arm64-execution-abi.md](design/arm64-execution-abi.md): the September ABI draft the execution mode grew from (historical; the code is the contract).
@@ -23,6 +24,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [design/memory.md](design/memory.md): shadow paging, page currency, PCID, mapped and live device memory, open items.
 - [design/overview.md](design/overview.md): the whole system in a page, with a link per subsystem.
 - [design/translation.md](design/translation.md): how x86 code becomes ARM64 blocks: fexc, admission, the unified code store, dispatch, 32-bit code, EL1 Tier-0, promotion and Variant C regions.
+- [design/windows-3d-driver.md](design/windows-3d-driver.md): the Windows driver for Neptune: how the disc is built, versions, the installer.
 
 ## Development
 - [dev/benchmarks.md](dev/benchmarks.md): the latest benchmark numbers.

@@ -255,12 +255,35 @@ display = { device = "bochs" }
 # console (port 402H) and the control socket: the debug log reaches BDS without an ASSERT, the shell prompt appears on COM1
 # and on the display (a snapshot), and the shell answers commands typed on the PS/2 keyboard through the control API
 # (tests/boot/run_fw_shell.py). It ends with the shell's `reset -s` (plan P7: the firmware's power-off ends the run as a
-# power-off).
+# power-off). Without the legacy video helper, nothing of it is in low memory (`low_memory`).
 [suite.cases."fw-shell-natemu"]
 uses = ["ovmf-24mhz"]
-params = { end = "poweroff" }
+params = { end = "poweroff", low_memory = true }
 needs = { cores = 1, perf = true }
 timeout = 420
+
+# The legacy video helper (`boot.uefi.legacy_video`, crates/host/src/boot/legacy_video.c) without Windows: the firmware runs it at each start, the
+# first and the one after the shell's `reset`, and still reaches its boot options; the shell then shows the interrupt 10h
+# vector, the handler at C0000H, whose answers tests/boot/int10.py works out from its bytes, and page 0 taken in the memory map.
+[suite.cases."fw-shell-natemu-legacy-video"]
+uses = ["ovmf-24mhz"]
+params = { end = "reset", low_memory = true }
+needs = { cores = 1, perf = true }
+timeout = 600
+
+[suite.cases."fw-shell-natemu-legacy-video".launch]
+boot = { uefi = { legacy_video = true } }
+display = { device = "virtio-gpu" }
+
+# The same with QEMU's build of the firmware and the Bochs display.
+[suite.cases."fw-shell-natemu-legacy-video-qemu-edk2"]
+uses = ["qemu-system"]
+params = { end = "poweroff", image = "qemu-edk2", low_memory = true }
+needs = { cores = 1, perf = true }
+timeout = 420
+
+[suite.cases."fw-shell-natemu-legacy-video-qemu-edk2".launch]
+boot = { uefi = { legacy_video = true } }
 
 # A 4K display and the 64-bit PCI window under OVMF. `vram_mib` 128 (and 256) at 3840 x 2160: a firmware boot keeps the
 # display's BAR0 32-bit at any size (OVMF's console driver finds its registers only behind a 32-bit BAR0), so OVMF

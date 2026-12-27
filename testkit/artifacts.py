@@ -390,35 +390,100 @@ def pinned_source(name: str) -> tuple[str, str]:
     return _git('config', '-f', '.gitmodules', f'submodule.third_party/{name}.url').strip(), _git('rev-parse', f'HEAD:third_party/{name}').strip()
 
 
-def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.Path | None = None) -> pathlib.Path:
+def _compilers_and_sdk() -> list[str]:
+    return [_run([c, '--version']).stdout.splitlines()[0] for c in ('cc', 'clang')] + \
+        [_run(['xcrun', '--sdk', 'macosx', f'--show-sdk-{w}']).stdout.strip() for w in ('version', 'build-version')]      # meson takes clang for Objective-C
+
+
+def homebrew_version(formula: str, program: str = '') -> str:
+    """The version Homebrew has installed, with its own revision, or the folder `program` on PATH is from; `-` for none."""
+    if exe := shutil.which(program): return pathlib.Path(exe).resolve().parent.parent.name
+    links = (pathlib.Path(root, 'opt', formula) for root in ('/opt/homebrew', '/usr/local'))
+    return next((p.resolve().name for p in links if p.is_dir()), '-')
+
+
+RENDERER_PINS = 'crates/host/src/display/renderer.pins'
+
+
+def _pins(file: str, *names: str) -> list[str]:
+    """Only these lines of a pins file: another part's new version is no change to this one."""
+    return [l for l in (paths.repo_root() / file).read_text().splitlines() if l.split(' ')[0] in names]
+
+
+def _part_key(scripts: list[str], *extra: str) -> str:
+    """The key of a part of the 3D renderer that these scripts of tools/renderer build."""
+    return source_key([f'tools/renderer/{f}' for f in (*scripts, 'common.sh', 'requirements.lock')], *_compilers_and_sdk(), *extra)
+
+
+def _virglrenderer_key(macos: str) -> str:
+    return _part_key(['build.sh', 'virglrenderer.sh'], macos, *_pins(RENDERER_PINS, 'virglrenderer', 'libepoxy'))
+
+
+def _kosmickrisp_key() -> str:
+    from testkit import inputs
+    return _part_key(['kosmickrisp.sh'], *_pins(RENDERER_PINS, 'mesa', 'vulkan-headers', 'vulkan-loader'), inputs.mesa_opencl_key())
+
+
+def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
+    """The key of what draws Direct3D for Windows guests: `dxmt`, `d3dmetal` (with Apple's framework from the user, `toolkit`) or `driver`, the disc.
+    The one list of what each is built from, as renderer_key is; tools/workspace builds them. After the key come Homebrew's tools as NAME=VERSION, with
+    `-` for one that is not installed: a finished part does not need it any more. The driver's ends with its revision: Windows takes no other change."""
+    brew = lambda *formulas: [f'{f}={homebrew_version(f)}' for f in formulas]
+    if part == 'driver':          # Microsoft's packages are in it by their hashes, which its pins.toml has
+        revision = _pins('tools/windows-driver/pins.toml', 'revision')[0].split()[2]
+        return ' '.join([source_key(['tools/windows-driver'], part), f'llvm={homebrew_version("llvm", "clang-cl")}', f'lld={homebrew_version("lld", "lld-link")}', f'revision={revision}'])
+    if part == 'dxmt':
+        return ' '.join([_part_key(['dxmt.sh'], *_pins('tools/renderer/neptune.pins', 'dxmt')), *brew('llvm@15')])
+    files = [f'{p.relative_to(toolkit)} {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in sorted(toolkit.rglob('*')) if p.is_file() and not p.is_symlink()]
+    # (Half of its render server is the renderer's own, and the Intel half has the same source and recipe.)
+    return _part_key(['d3dmetal.sh'], *_pins('tools/renderer/neptune.pins', 'd3dmetal-native'), _virglrenderer_key('26.0'), *files)
+
+
+def renderer_key(kind: str) -> str:
+    """The key of `renderer` or `renderer-moltenvk`: the keys of the parts it is put together from. This is the one list of that: tools/workspace compares
+    the key with the one it noted beside a workspace's renderer and asks for the renderer again when they differ. Only a part whose own key changed is
+    then compiled; the others come from the cache."""
+    parts = [_virglrenderer_key('26.0'), _kosmickrisp_key()] if kind == 'renderer' else [_virglrenderer_key('15.0')]
+    return cache.key(kind, *parts, paths.repo_root() / RENDERER_PINS, resources.declarations()['moltenvk']['sha256'])
+
+
+def _renderer_part(name: str, k: str, script: str, *args) -> pathlib.Path:
+    def build(out: pathlib.Path):
+        print(f'testkit: building {name}', file=sys.stderr, flush=True)
+        scratch = paths.cache_root() / 'build-tmp' / f'{name}-{k[:16]}-{os.getpid()}'
+        shutil.rmtree(scratch, ignore_errors=True)
+        try: _run(['sh', paths.repo_root() / 'tools/renderer' / script, scratch, out, *args])
+        finally: shutil.rmtree(scratch, ignore_errors=True)
+    return cache.get_or_build(name, k, build)
+
+
+def _renderer(kind: str) -> pathlib.Path:
     if p := _pinned(kind): return pathlib.Path(p)
-    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'], kind, *(e.name for e in (opencl, moltenvk and moltenvk.parent) if e))
 
     def build(out: pathlib.Path):
-        scratch = paths.cache_root() / 'build-tmp' / f'{kind}-{k[:16]}-{os.getpid()}'
-        shutil.rmtree(scratch, ignore_errors=True)
-        try: _run(['sh', paths.repo_root() / 'tools/renderer/build.sh', scratch, out, *([opencl] if opencl else [])])
-        finally: shutil.rmtree(scratch, ignore_errors=True)
-        if moltenvk:
-            (d := out / 'drivers' / 'moltenvk').mkdir(parents=True)
-            shutil.copy(moltenvk, d / 'libvulkan.dylib')
-            (d / 'icd.json').write_text('{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan.dylib", "api_version": "1.4.0", "is_portability_driver": true}}\n')
+        from testkit import inputs
+        moltenvk, macos = _moltenvk(), '26.0' if kind == 'renderer' else '15.0'
+        parts = [_renderer_part('virglrenderer', _virglrenderer_key(macos), 'build.sh', macos)]
+        if kind == 'renderer': parts.append(_renderer_part('kosmickrisp', _kosmickrisp_key(), 'kosmickrisp.sh', inputs.mesa_opencl()))
+        for p in parts: shutil.copytree(p, out, dirs_exist_ok=True)
+        shutil.copy(paths.repo_root() / RENDERER_PINS, out / 'pins')
+        (d := out / 'drivers' / 'moltenvk').mkdir(parents=True)
+        shutil.copy(moltenvk, d / 'libvulkan.dylib')
+        (d / 'icd.json').write_text('{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan.dylib", "api_version": "1.4.0", "is_portability_driver": true}}\n')
 
-    e = cache.get_or_build(kind, k, build)
+    e = cache.get_or_build(kind, renderer_key(kind), build)
     pin_for_run(kind, str(e))
     return e
 
 
 def renderer() -> pathlib.Path:
-    """The 3D renderer's folder (`engine.renderer`) with both drivers, KosmicKrisp and MoltenVK's release, built by tools/renderer/build.sh from the
-    pinned forks and Mesa's shader library from the amd64 builder (testkit.inputs.mesa_opencl, whose key has Mesa's commit)."""
-    from testkit import inputs
-    return _renderer('renderer', opencl=inputs.mesa_opencl(), moltenvk=_moltenvk())
+    """The 3D renderer's folder (`engine.renderer`) with both drivers, KosmicKrisp and MoltenVK's release. tools/renderer's build.sh and
+    kosmickrisp.sh build it from the pinned forks and Mesa's shader library from the amd64 builder (testkit.inputs.mesa_opencl, whose key has Mesa's commit)."""
+    return _renderer('renderer')
 
 
 def _moltenvk() -> pathlib.Path:
-    from testkit import resources
-    pins = (paths.repo_root() / 'crates/host/src/display/renderer.pins').read_text()
+    pins = (paths.repo_root() / RENDERER_PINS).read_text()
     if not any(f'moltenvk {u.split("/")[-2].removeprefix("v")}\n' in pins for u in resources.declarations()['moltenvk']['urls']):
         raise BuildFailure('moltenvk', 'renderer.pins has another release of MoltenVK than tests/resources.toml: change both together')
     return resources.fetch('moltenvk')
@@ -426,7 +491,7 @@ def _moltenvk() -> pathlib.Path:
 
 def renderer_moltenvk() -> pathlib.Path:
     """The same renderer with MoltenVK's release as its only driver: what a Mac before macOS 26 can build and run."""
-    return _renderer('renderer-moltenvk', moltenvk=_moltenvk())
+    return _renderer('renderer-moltenvk')
 
 
 def nextest() -> pathlib.Path:

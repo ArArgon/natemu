@@ -73,6 +73,10 @@ def fetch(name: str, decl: dict | None = None) -> pathlib.Path:
     return files[0]
 
 
+def derived_key(name: str, recipe: Callable[[pathlib.Path, list], None], inputs: list) -> str:
+    return cache.key(name, inspect.getsource(recipe), *inputs)
+
+
 def derived(name: str, recipe: Callable[[pathlib.Path, list], None], inputs: list) -> pathlib.Path:
     """A resource built by `recipe(out_dir, inputs)`; keyed by the recipe's source and its inputs (files or strings).
     Pinned for the run, as artifacts are (artifacts.pin_for_run): a worker gets the entry its run prepared, even if the
@@ -82,7 +86,7 @@ def derived(name: str, recipe: Callable[[pathlib.Path, list], None], inputs: lis
     in_run = bool(os.environ.get('TESTKIT_RUN_DIR'))        # `natemu-test run`: the controller and its workers
     pin = f'derived:{name}:{inputs[0] if inputs else ""}'
     if in_run and (p := artifacts._pinned(pin)): return pathlib.Path(p)
-    k = cache.key(name, inspect.getsource(recipe), *inputs)
+    k = derived_key(name, recipe, inputs)
     entry = cache.get_or_build('derived', k, lambda out: recipe(out, inputs))
     if in_run: artifacts.pin_for_run(pin, str(entry))
     return entry

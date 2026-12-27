@@ -1,0 +1,33 @@
+// std::wstring as far as the two helper programs use it: the C++ library belongs to Visual Studio, not to the SDK package.
+#pragma once
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+namespace std {
+class wstring {
+    wchar_t *p = nullptr; size_t n = 0;
+  public:
+    wstring() { append(L""); }
+    wstring(const wchar_t *s) { append(s); }
+    wstring(const wstring &o) { append(o.p); }
+    ~wstring() { free(p); }
+    wstring &operator=(const wstring &o) { if (this != &o) { clear(); append(o.p); } return *this; }
+    wstring &append(const wchar_t *s) {
+        size_t m = wcslen(s); wchar_t *q = (wchar_t *)malloc((n + m + 1) * sizeof(wchar_t));
+        if (!q) abort();
+        if (n) memcpy(q, p, n * sizeof(wchar_t));
+        memcpy(q + n, s, (m + 1) * sizeof(wchar_t)); free(p); p = q; n += m;
+        return *this;
+    }
+    wstring &operator+=(const wstring &o) { return append(o.p); }
+    void clear() { n = 0; *p = 0; }
+    const wchar_t *c_str() const { return p; }
+    size_t size() const { return n; }
+    size_t length() const { return n; }
+    bool empty() const { return !n; }
+    static const size_t npos = (size_t)-1;
+    size_t find(const wstring &s) const { const wchar_t *f = wcsstr(p, s.p); return f ? f - p : npos; }
+};
+inline wstring operator+(const wstring &a, const wstring &b) { wstring r(a); r += b; return r; }
+inline wstring to_wstring(unsigned long v) { wchar_t b[12], *e = b + 11; *e = 0; do *--e = L'0' + v % 10; while (v /= 10); return wstring(e); }
+}

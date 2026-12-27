@@ -35,6 +35,7 @@
 //!   `etc/acpi/tables`, `etc/acpi/rsdp` and the loader script `etc/table-loader` ([`crate::boot::table_loader`]).
 //! - [`FwCfg::add_smbios`]`(&Smbios)`: the SMBIOS tables of a firmware boot ([`crate::boot::smbios::for_firmware`]) as
 //!   `etc/smbios/smbios-tables` and `etc/smbios/smbios-anchor`.
+//! - [`FwCfg::set_first`]`(program)`: an EFI program the firmware runs before its boot options (items 0008H and 0011H).
 //! - [`FwCfg::install`]`(self, &mut Devices)`: registers ports 510H-511H.
 //!
 //! **`etc/e820`** is QEMU's map, not the kernel boot's ([`crate::boot::Layout::e820`]): one RAM entry `[0, low_end)`
@@ -56,6 +57,9 @@ pub const SIGNATURE: u16 = 0x0000;
 pub const ID: u16 = 0x0001;
 pub const NB_CPUS: u16 = 0x0005;
 pub const MAX_CPUS: u16 = 0x000f;
+/// The program the firmware runs before its boot options ([`FwCfg::set_first`]): size and bytes.
+pub const KERNEL_SIZE: u16 = 0x0008;
+pub const KERNEL_DATA: u16 = 0x0011;
 pub const FILE_DIR: u16 = 0x0019;
 pub const FILE_FIRST: u16 = 0x0020;
 /// QEMU's write bit in a selector: not part of the item's name.
@@ -115,6 +119,14 @@ impl FwCfg {
         self.items.insert(select, bytes);
         self.files.push((name.to_owned(), select));
         Ok(select)
+    }
+
+    /// Gives the firmware `program`, an EFI application, as QEMU's "kernel" item: OVMF loads it at every start of the
+    /// machine before it looks at a boot option (`TryRunningQemuKernel` in its `PlatformBootManagerLib`), and goes on
+    /// with its boot options when the program returns. No setup part, initrd or command line: those items read 0.
+    pub fn set_first(&mut self, program: &[u8]) {
+        self.items.insert(KERNEL_SIZE, (program.len() as u32).to_le_bytes().to_vec());
+        self.items.insert(KERNEL_DATA, program.to_vec());
     }
 
     /// Adds the ACPI tables `t` (built by [`crate::boot::acpi::build_firmware`]) as QEMU's table loader serves them:
@@ -271,6 +283,22 @@ mod tests {
         ] {
             select(&devices, item);
             assert_eq!(read(&devices, 8), [0; 8], "{item:#x}");
+        }
+    }
+
+    /// The program for the firmware: its size and bytes, no setup part, initrd or command line, and no file.
+    #[test]
+    fn first_program() {
+        let mut fw = FwCfg::new(1);
+        fw.set_first(b"MZab");
+        let devices = board(fw);
+        select(&devices, KERNEL_SIZE);
+        assert_eq!(read(&devices, 5), [4, 0, 0, 0, 0]);
+        select(&devices, KERNEL_DATA);
+        assert_eq!(read(&devices, 5), b"MZab\0");
+        for item in [0x000b, 0x0014, 0x0017, FILE_DIR] {
+            select(&devices, item);
+            assert_eq!(read(&devices, 4), [0; 4], "{item:#x}");
         }
     }
 

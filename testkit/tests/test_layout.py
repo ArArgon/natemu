@@ -310,7 +310,7 @@ def test_natemu_is_started_from_a_launch_file():
 # --- natemu-host and natemu start at one place each ---
 
 STARTERS = ('testkit/program_harness.py', 'testkit/launch.py')
-NOT_A_TEST = {'tools/natemu_run.py': "starts the user's own VMs (natemu-setup), for no test"}
+NOT_A_TEST = {'tools/natemu_run.py': "starts the user's own VMs (tools/workspace), for no test"}
 PROCESS = re.compile(r'(subprocess|sp)\.(run|Popen|call|check_call|check_output)|os\.(exec\w+|spawn\w+|posix_spawnp?)|Popen')
 NATEMU = re.compile(STARTS.pattern + r'|\b(a|args|o)\.(host|stub)\b|\bprogram_harness\.command\(|\bnatemu_bin\b|\bNatemu\(|\.argv\b(?<!sys\.argv)')
 WORDS = ('run-program', 'boot-linux', 'admit-corpus')

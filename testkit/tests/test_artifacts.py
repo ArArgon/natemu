@@ -198,3 +198,103 @@ def test_a_harness_error_is_reported_without_frame_arguments(pytester):
     out = r.stdout.str() + r.stderr.str()
     assert r.ret == 1 and 'FileNotFoundError' in out, out
     assert SECRET not in out and SECRET not in (pytester.path / 'j.xml').read_text()
+
+
+
+def test_each_part_of_the_3d_renderer_is_built_again_exactly_when_something_it_is_made_from_changed(tmp_path, monkeypatch):
+    """tools/workspace asks for a part again when its key changes. RENDERER and OLDER, the renderer before macOS 26, are only put together again: what is
+    compiled for them is VIRGL and KRISP."""
+    KRISP, VIRGL, RENDERER, OLDER, DXMT, METAL, DRIVER = every = 'kosmickrisp', 'virglrenderer', 'renderer', 'renderer-moltenvk', 'dxmt', 'd3dmetal', 'driver'
+    WITH_KRISP, WITH_VIRGL, WHOLE = {KRISP, RENDERER}, {VIRGL, RENDERER, OLDER, METAL}, {RENDERER, OLDER}
+    files = {'tools/renderer/kosmickrisp.sh': WITH_KRISP, 'tools/renderer/opencl/container.sh': WITH_KRISP, 'tools/renderer/build.sh': WITH_VIRGL,
+             'tools/renderer/virglrenderer.sh': WITH_VIRGL, 'tools/renderer/dxmt.sh': {DXMT}, 'tools/renderer/d3dmetal.sh': {METAL},
+             'tools/renderer/common.sh': {*every} - {DRIVER}, 'tools/renderer/requirements.lock': {*every} - {DRIVER},
+             'tools/windows-driver/pins.toml': {DRIVER}, 'tools/windows-driver/include/new.h': {DRIVER}, 'README.md': set()}
+    # (The renderer's folder has the whole of renderer.pins, which natemu compares.)
+    pins = {'tools/renderer/neptune.pins': {'dxmt': {DXMT}, 'd3dmetal-native': {METAL}},
+            'crates/host/src/display/renderer.pins': {'virglrenderer': WITH_VIRGL, 'libepoxy': WITH_VIRGL, 'mesa': WITH_KRISP | WHOLE,
+                                                      'vulkan-headers': WITH_KRISP | WHOLE, 'vulkan-loader': WITH_KRISP | WHOLE, 'moltenvk': WHOLE, 'build': WHOLE}}
+    text = {**dict.fromkeys(files, 'a\nrevision = 1   # x\n'), **{f: ''.join(f'{n} a\n' for n in names) for f, names in pins.items()},
+            '.gitmodules': '[submodule "third_party/mesa"]\n\tpath = third_party/mesa\n\turl = https://example.org/mesa\n',
+            'tests/resources.toml': '[resource.moltenvk]\nurls = ["https://example.org/v1/a.tar"]\nsha256 = "a"\n'}
+    for f, t in text.items(): (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text(t)
+    g = lambda *a: subprocess.run(['git', '-C', str(tmp_path), *a], check=True, capture_output=True)
+
+    def mesa(commit):
+        g('update-index', '--add', '--cacheinfo', f'160000,{commit * 40},third_party/mesa')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'x')
+    g('init', '-q'); g('add', '.'); mesa('1')
+    monkeypatch.setattr(paths, 'repo_root', lambda: tmp_path)
+    monkeypatch.delenv('NATEMU_CONTAINER_BUILDER', raising=False)
+    toolkit, brew = tmp_path / 'toolkit', {'llvm@15': '1', 'llvm': '1', 'lld': '1'}
+    (toolkit / 'Resources').mkdir(parents=True); (toolkit / 'Resources/Info.plist').write_text('3.0')
+    monkeypatch.setattr(artifacts, 'homebrew_version', lambda f, program='': brew[f])
+    said, run = {'cc': 'clang 1\nTarget: t', 'clang': 'clang 1', '--show-sdk-version': '26.0', '--show-sdk-build-version': 'A1'}, artifacts._run
+    tool = lambda cmd: said.get(cmd[0]) or said.get(cmd[-1])
+    monkeypatch.setattr(artifacts, '_run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, t, '') if (t := tool(cmd)) else run(cmd, **kw))
+    keys = lambda: {KRISP: artifacts._kosmickrisp_key(), VIRGL: artifacts._virglrenderer_key('26.0'), **{k: artifacts.renderer_key(k) for k in (RENDERER, OLDER)},
+                    **{p: artifacts.windows_3d_key(p, toolkit) for p in (DXMT, METAL, DRIVER)}}
+    before = keys()
+    assert len(set(before.values())) == len(every) and artifacts._virglrenderer_key('15.0') != before[VIRGL]
+
+    def rebuilt():
+        nonlocal before
+        old, before = before, keys()
+        return {p for p in every if old[p] != before[p]}
+    assert rebuilt() == set()
+    for f, parts in files.items():
+        (tmp_path / f).write_text('b\nrevision = 1   # x\n')
+        assert rebuilt() == parts, f
+    (tmp_path / 'tools/windows-driver/pins.toml').write_text('b\nrevision = 2   # x\n')
+    assert rebuilt() == {DRIVER} and before[DRIVER].endswith(' revision=2')
+    for f, names in pins.items():
+        for n, parts in names.items():
+            (tmp_path / f).write_text((tmp_path / f).read_text().replace(f'{n} a\n', f'{n} b\n'))
+            assert rebuilt() == parts, n
+    (tmp_path / 'tests/resources.toml').write_text(text['tests/resources.toml'].replace('"a"', '"b"'))
+    assert rebuilt() == WHOLE, "MoltenVK's release"
+    mesa('2')
+    assert rebuilt() == WITH_KRISP, "Mesa's commit"
+    for name, value in (('cc', 'clang 2\nTarget: t'), ('clang', 'clang 2'), ('--show-sdk-version', '26.1'), ('--show-sdk-build-version', 'A2')):
+        said[name] = value
+        assert rebuilt() == {*every} - {DRIVER}, name
+    said['cc'] = 'clang 2\nTarget: another macOS'
+    assert rebuilt() == set(), 'only the compiler\'s own version counts'
+    (toolkit / 'Resources/Info.plist').write_text('3.1')
+    assert rebuilt() == {METAL}, "Apple's toolkit"
+    for f, part in (('llvm@15', DXMT), ('llvm', DRIVER), ('lld', DRIVER)):
+        brew[f] = '2'
+        assert rebuilt() == {part} and f'{f}=2' in before[part].split(), f
+
+
+def test_a_renderer_is_put_together_from_parts_that_are_built_only_when_their_own_key_changed(tmp_path, monkeypatch):
+    from testkit import inputs
+    ran, keys, moltenvk = [], {'v': 'v1', 'k': 'k1'}, tmp_path / 'moltenvk'
+    moltenvk.write_text('m')
+
+    def run(cmd, **_):
+        script, out, args = cmd[1].name, cmd[3], cmd[4:]
+        ran.append((script, *args))
+        name = {'build.sh': 'lib/v', 'kosmickrisp.sh': 'drivers/kosmickrisp/k'}[script]
+        for f in (name, f'licenses/{pathlib.Path(name).name}'): (out / f).parent.mkdir(parents=True, exist_ok=True); (out / f).write_text(script)
+    monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'cache'))
+    monkeypatch.delenv('TESTKIT_RUN_DIR', raising=False)
+    for f, by in {'_run': run, '_moltenvk': lambda: moltenvk, '_virglrenderer_key': lambda macos: keys['v'] + macos, '_kosmickrisp_key': lambda: keys['k'],
+                  '_pinned': lambda kind: None, 'pin_for_run': lambda *a: None, 'renderer_key': lambda kind: '-'.join([kind, *keys.values()])}.items():
+        monkeypatch.setattr(artifacts, f, by)
+    monkeypatch.setattr(inputs, 'mesa_opencl', lambda: 'opencl')
+
+    def built(kind='renderer'):
+        ran.clear()
+        out = artifacts._renderer(kind)
+        return ran[:], {str(f.relative_to(out)) for f in out.rglob('*') if f.is_file()}
+    older = {'lib/v', 'licenses/v', 'pins', 'drivers/moltenvk/libvulkan.dylib', 'drivers/moltenvk/icd.json'}
+    whole = older | {'drivers/kosmickrisp/k', 'licenses/k'}
+    virgl, krisp = ('build.sh', '26.0'), ('kosmickrisp.sh', 'opencl')
+    assert built() == ([virgl, krisp], whole)
+    keys['v'] = 'v2'
+    assert built() == ([virgl], whole)
+    keys['k'] = 'k2'
+    assert built() == ([krisp], whole)
+    assert built() == ([], whole)
+    assert built('renderer-moltenvk') == ([('build.sh', '15.0')], older)

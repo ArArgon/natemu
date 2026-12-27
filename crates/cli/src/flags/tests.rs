@@ -1450,7 +1450,7 @@ fn control_socket_key() {
 fn display_keys() {
     let _env = lock();
     let boot = |c: &Config| to_boot(c, "RT".into(), vec![7], None).unwrap();
-    use natemu::display::{Device, Spec, renderer::Backend};
+    use natemu::display::{Device, Spec, renderer::{Acceleration, Backend, Direct3d, Route}};
     let default = Spec { vram_mib: 32, width: 1024, height: 768, ..Spec::default() };
     let c = load_old(&[]).unwrap();
     assert!(!c.display_on && c.display == default && boot(&c).display.is_none(), "no display by default");
@@ -1472,13 +1472,23 @@ fn display_keys() {
     assert_eq!(boot(&c.unwrap()).display, Some(Spec { vram_mib: 32, max_width: 1920, max_height: 1080, ..gpu }));
     let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.max_width=2560", "--set", "display.max_height=1600"]).unwrap();
     assert_eq!(boot(&c).display, Some(Spec { max_width: 2560, max_height: 1600, ..gpu }));
-    // 3D: off unless asked for, with the renderer's folder relative to the file; both keys from the command line too.
-    let (d, c) = load_file(&format!("{}[display]\ndevice = \"virtio-gpu\"\n[display.acceleration]\nenabled = true\nbackend = \"moltenvk\"\n", MIN.replace("[engine]\n", "[engine]\nrenderer = \"r\"\n")), &[]);
+    // 3D: off unless asked for, with the renderer's folder relative to the file; Venus and Neptune apart; the keys from the command line too.
+    let (d, c) = load_file(&format!("{}[display]\ndevice = \"virtio-gpu\"\n[display.acceleration.venus]\nenabled = true\nbackend = \"moltenvk\"\n[display.acceleration.neptune]\nbackend = \"d3dmetal\"\n", MIN.replace("[engine]\n", "[engine]\nrenderer = \"r\"\n")), &[]);
     let b = boot(&c.unwrap());
-    assert_eq!((b.display, b.renderer), (Some(Spec { three_d: true, backend: Backend::MoltenVk, ..gpu }), Some(d.join("r"))));
-    let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.acceleration.enabled=true",
-                       "--set", "display.acceleration.backend=kosmickrisp", "--set", "engine.renderer=/r"]).unwrap();
-    assert_eq!((boot(&c).display, boot(&c).renderer), (Some(Spec { three_d: true, backend: Backend::KosmicKrisp, ..gpu }), Some("/r".into())));
+    let acceleration = Acceleration { venus: Route { enabled: true, backend: Backend::MoltenVk }, neptune: Route { enabled: false, backend: Direct3d::D3dMetal } };
+    assert_eq!((b.display, b.renderer), (Some(Spec { acceleration, ..gpu }), Some(d.join("r"))));
+    let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"virtio-gpu\"\n[display.acceleration.neptune]\nenabled = true\n"), &[]);
+    let neptune = Acceleration { neptune: Route { enabled: true, backend: Direct3d::Dxmt }, ..Default::default() };
+    assert_eq!(boot(&c.unwrap()).display, Some(Spec { acceleration: neptune, ..gpu }), "Neptune alone, with DXMT");
+    let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.acceleration.venus.enabled=true",
+                       "--set", "display.acceleration.venus.backend=kosmickrisp", "--set", "display.acceleration.neptune.enabled=true",
+                       "--set", "display.acceleration.neptune.backend=d3dmetal", "--set", "engine.renderer=/r"]).unwrap();
+    let both = Acceleration { venus: Route { enabled: true, backend: Backend::KosmicKrisp }, neptune: Route { enabled: true, backend: Direct3d::D3dMetal } };
+    assert_eq!((boot(&c).display, boot(&c).renderer), (Some(Spec { acceleration: both, ..gpu }), Some("/r".into())));
+    for (old, new) in [("enabled=true", "venus.enabled=true"), ("backend=moltenvk", "venus.backend=moltenvk")] {
+        let e = err(load_old(&["--set", &format!("display.acceleration.{old}")]));
+        assert!(e.ends_with(&format!("write --set display.acceleration.{new}")), "{e}");
+    }
     let c = load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=128", "--set", "display.width=3840",
                        "--set", "display.height=2160"]).unwrap();
     assert_eq!(boot(&c).display, Some(Spec { vram_mib: 128, width: 3840, height: 2160, ..Spec::default() }));
@@ -1489,9 +1499,12 @@ fn display_keys() {
     // refusals, each naming the key
     for (toml, want) in [
         ("device = \"vga\"\n", "vm.toml: display.device: unknown display device \"vga\": bochs, virtio-gpu or none"),
-        ("[display.acceleration]\nenabled = true\n", "vm.toml: display.acceleration.enabled: needs display.device = \"virtio-gpu\""),
-        ("device = \"bochs\"\nacceleration.enabled = true\n", "vm.toml: display.acceleration.enabled: needs display.device = \"virtio-gpu\""),
-        ("acceleration.backend = \"metal\"\n", "vm.toml: display.acceleration.backend: unknown backend \"metal\": auto, kosmickrisp or moltenvk"),
+        ("acceleration.venus.enabled = true\n", "vm.toml: display.acceleration.venus.enabled: needs display.device = \"virtio-gpu\""),
+        ("device = \"bochs\"\nacceleration.neptune.enabled = true\n", "vm.toml: display.acceleration.neptune.enabled: needs display.device = \"virtio-gpu\""),
+        ("acceleration.venus.backend = \"dxmt\"\n", "vm.toml: display.acceleration.venus.backend: unknown backend \"dxmt\": auto, kosmickrisp or moltenvk"),
+        ("acceleration.neptune.backend = \"kosmickrisp\"\n", "vm.toml: display.acceleration.neptune.backend: unknown backend \"kosmickrisp\": dxmt or d3dmetal"),
+        ("acceleration.enabled = true\nacceleration.backend = \"auto\"\n", "vm.toml: display.acceleration.enabled and display.acceleration.backend are now keys of [display.acceleration.venus]. Remove them and write:\n\n[display.acceleration.venus]\nenabled = true\nbackend = \"auto\"\n"),
+        ("device = \"virtio-gpu\"\nacceleration.enabled = false\n", "vm.toml: display.acceleration.enabled and display.acceleration.backend are now keys of [display.acceleration.venus]. Remove them and write:\n\n[display.acceleration.venus]\nenabled = false\n"),
         ("acceleration.driver = 1\n", "vm.toml: display.acceleration"),
         ("device = \"virtio-gpu\"\nmax_width = 800\n", "vm.toml: display.max_width, display.max_height: 800 x 2160"),
         ("device = \"virtio-gpu\"\nmax_width = 4096\n", "vm.toml: display.max_width, display.max_height: 4096 x 2160"),
@@ -1598,6 +1611,29 @@ fn uefi_boot() {
     assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
     let e = err(load_args(&["--fexc", "f", "--kernel", "k", "--set", "boot.uefi.nvram=n"]));
     assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
+}
+
+/// `boot.uefi.legacy_video`, in the file or by --set: refused where no firmware runs; it changes nothing else (Hyper-V stays on).
+#[test]
+fn uefi_boot_with_legacy_video() {
+    let _env = lock();
+    let built = |c: Config| to_boot(&c, "rt".into(), vec![], None).unwrap();
+    let launch = |machine: &str, value: &str| {
+        let text = format!("[engine]\nfexc = \"f\"\n[machine]\n{machine}\n[boot.uefi]\nimage = \"i\"\n{value}\n");
+        let boot = built(load_file(&text, &[]).1.unwrap());
+        (boot.legacy_video, boot.hyperv)
+    };
+    assert_eq!(launch("", ""), (false, true));
+    assert_eq!(launch("", "legacy_video = false"), (false, true));
+    assert_eq!(launch("", "legacy_video = true"), (true, true));
+    assert_eq!(launch("hyperv = false", "legacy_video = true"), (true, false));
+    let set = |args: &[&str]| load_args(&[&["--fexc", "f", "--set", "boot.uefi.legacy_video=true"][..], args].concat());
+    let boot = built(set(&["--uefi", "a"]).unwrap());
+    assert_eq!((boot.legacy_video, boot.hyperv), (true, true));
+    for other in [&["--kernel", "k"][..], &["--firmware", "fw"], &[]] {
+        let e = err(set(other));
+        assert!(e.contains("boot.uefi.legacy_video is for a VM that starts through UEFI"), "{e}");
+    }
 }
 
 /// A UEFI boot's virtio devices are on PCI unless the launch says otherwise: without a configuration file too, where a

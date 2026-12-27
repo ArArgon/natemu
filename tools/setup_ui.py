@@ -4,81 +4,70 @@
 #     "textual==3.1.0",
 # ]
 # ///
-"""Textual guided setup UI for tools/natemu-setup (collects choices and writes JSON)."""
+"""Textual guided setup UI for tools/workspace (collects choices and writes JSON)."""
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
 import sys
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
+from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, RadioButton, RadioSet, Select, Static
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
+from textual import widgets
+from textual.widgets import Button, Header, Input, Label, Static
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import check_setup
 import setup_lib
 
-BUS_OPTIONS_KERNEL: List[Tuple[str, str]] = [
-    ("Virtio-PCI (default)", "virtio"),
-    ("Virtio-MMIO (direct kernel only)", "mmio"),
-    ("SATA / AHCI", "sata"),
-]
-BUS_OPTIONS_UEFI: List[Tuple[str, str]] = [
-    ("Virtio-PCI (fast, Linux)", "virtio"),
-    ("SATA / AHCI (Windows / universal)", "sata"),
-]
-FORMAT_OPTIONS_DEBIAN: List[Tuple[str, str]] = [
-    ("raw (APFS clone, resizable)", "raw"),
-    ("qcow2 (thin overlay on base)", "qcow2"),
-]
-FORMAT_OPTIONS_ISO: List[Tuple[str, str]] = [
-    ("qcow2 (thin-provisioned)", "qcow2"),
-    ("raw (sparse)", "raw"),
-]
-DISK_MODE_OPTIONS: List[Tuple[str, str]] = [
-    ("Use in place (no copy)", "use"),
-    ("Thin qcow2 overlay (keep original untouched)", "overlay"),
-    ("Copy into VM folder", "copy"),
-]
-ISO_MEDIA_OPTIONS: List[Tuple[str, str]] = [
-    ("SATA CD-ROM (recommended, Linux & Windows)", "cdrom"),
-    ("Virtio read-only disk (Linux)", "disk"),
-]
-DISPLAY_OPTIONS: List[Tuple[str, str]] = [
-    ("Virtio-GPU (resizable window)", "virtio-gpu"),
-    ("Bochs (fixed 1024x768)", "bochs"),
-    ("None (headless serial)", "none"),
-]
-FP_OPTIONS: List[Tuple[str, str]] = [
-    ("Fast (default)", "fast"),
-    ("Accurate (strict x87/SSE)", "accurate"),
-]
+OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
+FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
+         "files.apple_toolkit": "Game Porting Toolkit"}
+ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
+         "files.apple_toolkit": "Game_Porting_Toolkit_3.0.dmg, as downloaded"}
+KEYS = "Tab next field | Space tick, open a list | Page Up/Down scroll | Esc cancel"
+
+
+class Checkbox(widgets.Checkbox):
+    """Textual draws the X in both states and changes only its colour, which reads as ticked."""
+    @property
+    def BUTTON_INNER(self) -> str:
+        return "X" if self.value else " "
+
+
+class Body(VerticalScroll):
+    """Not a stop for Tab: the first field has the keys at once."""
+    can_focus = False
 
 
 class SetupApp(App):
+    ENABLE_COMMAND_PALETTE = False
     CSS = """
     Screen {
         align: center top;
     }
     #body {
-        width: 90;
-        max-width: 96%;
+        width: 100%;
+        max-width: 160;
         height: 1fr;
-        padding: 1 2;
+        padding: 0 2;
     }
-    #vm-fields, #vm-advanced, #group-uefi {
+    #group-windows, #group-direct3d, #group-driver, #group-d3dmetal {
         height: auto;
     }
     .section-title {
         text-style: bold;
         margin-top: 1;
         margin-bottom: 0;
+    }
+    .section, .group-title {
+        width: 100%;
+        border-top: solid $surface-lighten-2;
     }
     .group-title {
         text-style: bold;
@@ -109,26 +98,61 @@ class SetupApp(App):
     .field-input {
         width: 1fr;
     }
-    .half {
-        width: 1fr;
-        margin-right: 1;
+    .file {
+        height: auto;
+    }
+    #kind-select, #set-windows {
+        margin-bottom: 1;
+    }
+    #routes {
+        grid-size: 3;
+        grid-columns: 26 3fr 2fr;
+        grid-rows: auto;
+        grid-gutter: 1;
+        keyline: thin $surface-lighten-3;
+        height: auto;
+        padding: 1;
+        margin-bottom: 1;
+    }
+    #routes Static {     /* a cell is as high as its row, or the lines between them break */
+        width: 100%;
+        height: 100%;
+        padding: 1;
+    }
+    #routes Vertical {
+        height: 100%;
+    }
+    #routes Checkbox {     /* one of textual's Statics */
+        width: 100%;
+        height: auto;
+        padding: 0 1;
+    }
+    #routes .head {
+        text-style: bold;
+        padding: 0 1;
+    }
+    .file-state {
+        margin: 0 0 1 22;
+        height: auto;
     }
     .checks {
         width: 1fr;
         height: auto;
     }
     #bottom-bar {
-        width: 90;
-        max-width: 96%;
+        width: 100%;
+        max-width: 160;
         height: auto;
-        padding: 0 2 1 2;
+        padding: 0 2;
     }
     #error {
         color: $error;
         height: auto;
     }
+    #keys {
+        color: $text-muted;
+    }
     #actions {
-        margin-top: 1;
         height: auto;
         align: right middle;
     }
@@ -145,225 +169,181 @@ class SetupApp(App):
 
     def __init__(self, mode: str, workspace: Path, result_file: Path) -> None:
         super().__init__()
+        self.title = {"init": "natemu: Workspace Setup", "config": "natemu: Workspace Settings"}[mode]
         self.mode = mode
         self.initial_workspace = workspace
         self.result_file = result_file
-        self.prereqs = check_setup.check_all(include_tests=False, quiet=True)
-        self.has_qemu_img = bool(setup_lib.find_qemu_img())
-        self.selected_kind = "debian"
-        self._syncing = False
+        self.settings = setup_lib.read_settings(workspace)
+        self.settings_chosen = False     # the user changed an answer, so another folder does not
+        self.windows_items: list = []
+        self.risky: Optional[str] = None     # the toolkit version that the tick at #set-risk is for
+        self.prereqs = self._check()
+        self.answers = self.settings
+
+    def _check(self):
+        """What this Mac has and lacks, with 3D's needs in it, so that ticking 3D shows them at once. What Windows needs: _show_prereqs."""
+        return setup_lib.check(setup_lib.REPO, self.initial_workspace, {"graphics.enabled": True, "windows.enabled": False})
+
+    def _routes_for(self, settings: dict) -> List[str]:
+        """The ticks to show: DXMT for someone who was never asked, which takes both Windows and 3D."""
+        return settings["graphics.windows"] or ([] if settings["windows.enabled"] and settings["graphics.enabled"] else ["dxmt"])
+
+    def _answers(self) -> dict:
+        """The settings as the page has them now."""
+        ticked = lambda name: self.query_one(name, Checkbox).value
+        out = {"graphics.enabled": ticked("#set-3d"), "windows.enabled": ticked("#set-windows"),
+               "graphics.windows": [name for name in OFFERED if ticked(f"#route-{name}")] if ticked("#set-windows") and ticked("#set-3d") else self.settings["graphics.windows"],
+               "graphics.unsupported_toolkit": self.settings["graphics.unsupported_toolkit"]}
+        for key in FILES:
+            try:
+                out[key] = setup_lib.user_file(key, self.query_one("#" + key.replace(".", "-"), Input).value)
+            except (RuntimeError, OSError, ValueError):     # half a path, such as ~na
+                out[key] = self.query_one("#" + key.replace(".", "-"), Input).value
+        return out
+
+    def _show_prereqs(self) -> None:
+        """Bring the whole settings part up to date with its answers: what is asked, each file's state, and what is missing."""
+        answers = self._answers()
+        routes, graphics, windows = setup_lib.direct3d_routes(answers), answers["graphics.enabled"], answers["windows.enabled"]
+        items = setup_lib.check_windows(setup_lib.REPO, answers)
+        risky = next((i.confirm for i in items if i.confirm), None)
+        if risky and risky != self.risky:     # a yes is for one version only
+            self.risky = risky
+            with self.prevent(Checkbox.Changed):
+                self.query_one("#set-risk", Checkbox).value = False
+        if risky and self.query_one("#set-risk", Checkbox).value:
+            answers["graphics.unsupported_toolkit"] = risky
+            items = setup_lib.check_windows(setup_lib.REPO, answers)
+        self.answers, self.windows_items = answers, items
+
+        self.query_one("#group-windows").display = windows
+        self.query_one("#group-direct3d").display = windows and graphics
+        self.query_one("#no-direct3d").display = windows and not graphics
+        self.query_one("#group-driver").display = bool(routes)
+        self.query_one("#group-d3dmetal").display = "d3dmetal" in routes
+        self.query_one("#set-risk").display = bool(risky)
+        for item in items:
+            if item.image:     # what is left to do comes after this page
+                item.ok, item.warn, item.hint = True, True, None
+            if item.setting:
+                good = "the workspace has its own copy" if f"/{setup_lib.SUPPLIED}/" in item.detail else "the right one"
+                if not answers[item.setting] and item.download:     # what to get, where the path goes
+                    state = Text("Not chosen yet. Download {}:\n{}".format(*item.download), "yellow")
+                else:
+                    state = Text(f"✓ {good}", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
+                self.query_one("#state-" + item.setting.replace(".", "-"), Static).update(state)
+
+        groups = ("build", "guided", "vms", *(["graphics"] if graphics else []))
+        found = setup_lib.check_setup.CheckResult([i for i in self.prereqs.items if i.group in groups] + items)
+        lines = [*found.lines(short=True), *found.fixes(page=True)]
+        if not found.build_ok():
+            lines += [[], [("natemu cannot be built without what is marked ✗ under natemu.", "red")]]
+        elif found.missing("graphics", "windows", "driver", "dxmt", "d3dmetal"):
+            lines += [[], [("You can go on: a part is left out until what is marked ✗ is there.", "yellow")]]
+        box = self.query_one("#prereq", Static)
+        box.update(Text("\n").join(Text.assemble(*line) for line in lines))
+        box.set_class(not found.ok(), "bad")
+
+    def _compose_windows(self) -> ComposeResult:
+        def file(key: str) -> ComposeResult:
+            name = key.replace(".", "-")
+            with Horizontal(classes="file"):
+                yield Label(FILES[key], classes="field-label")
+                yield Input(value=self.settings[key], placeholder=f"path of {ASKED[key]}; optional", id=name, classes="field-input")
+            yield Static("", id=f"state-{name}", classes="file-state", markup=False)
+
+        yield Label("Windows", classes="section-title section")
+        yield Checkbox("Enable Windows guests", value=self.settings["windows.enabled"], id="set-windows")
+        with Vertical(id="group-windows"):
+            yield from file("files.virtio_iso")
+            yield Static("Direct3D requires 3D graphics.", id="no-direct3d", classes="hint")
+            with Vertical(id="group-direct3d"):
+                yield Label("Direct3D backends", classes="group-title")
+                yield Static(setup_lib.ROUTES_NOTE, classes="hint")
+                with Grid(id="routes"):
+                    for text in ("Backend", "Direct3D versions", "Required files"):
+                        yield Static(text, classes="head")
+                    for name, route in OFFERED.items():
+                        with Vertical():
+                            yield Checkbox(route.title, value=name in self._routes_for(self.settings), id=f"route-{name}")
+                        yield Static(route.direct3d)
+                        yield Static(route.you_supply)
+                with Vertical(id="group-driver"):
+                    yield from file("files.microsoft_wdk")
+                    yield from file("files.microsoft_sdk")
+                with Vertical(id="group-d3dmetal"):
+                    yield from file("files.apple_toolkit")
+                    yield Checkbox("Use unsupported version at my own risk", value=False, id="set-risk")
 
     def compose(self) -> ComposeResult:
-        title = "natemu Guided Setup" if self.mode == "init" else "natemu New VM"
         yield Header(show_clock=False)
-        with VerticalScroll(id="body"):
-            yield Static(title, classes="section-title")
-            if self.prereqs.build_ok():
-                yield Static("Prerequisites: all build tools found.", id="prereq")
-            else:
-                fixes = "  |  ".join(self.prereqs.fix_commands(include_tests=False))
-                yield Static(
-                    "Missing build prerequisites: "
-                    + ", ".join(self.prereqs.missing_build)
-                    + (f"\nRun first: {fixes}" if fixes else ""),
-                    id="prereq",
-                    classes="bad",
-                )
-
+        with Body(id="body"):
             if self.mode == "init":
-                yield Label("Workspace directory", classes="section-title")
-                yield Static("Holds built binaries (bin/, lib/), shared images (resources/), and VMs (vms/).", classes="hint")
+                yield Label("Workspace folder", classes="section-title section")
+                yield Static("Location of the natemu build and virtual machines.", classes="hint")
                 yield Input(value=str(self.initial_workspace), id="ws-input")
-
-            yield Label("VM type", classes="section-title")
-            with RadioSet(id="kind-select"):
-                yield RadioButton("Debian 13 cloud image (direct Linux boot)", value=True, id="kind-debian")
-                yield RadioButton("Install from an ISO (UEFI — Linux or Windows)", id="kind-iso")
-                yield RadioButton("Boot an existing disk image (UEFI)", id="kind-disk")
-                yield RadioButton("Template vm.toml (no download)", id="kind-template")
-                if self.mode == "init":
-                    yield RadioButton("Skip VM creation (build workspace binaries only)", id="kind-skip")
-
-            with Vertical(id="vm-fields"):
-                with Horizontal(classes="row"):
-                    yield Label("VM name", classes="field-label")
-                    yield Input(value="debian", id="vm-name", classes="field-input")
-
-                with Vertical(id="vm-advanced"):
-                    yield Label("Compute & storage", classes="group-title")
-                    with Horizontal(classes="row", id="row-compute"):
-                        yield Label("RAM / vCPUs", classes="field-label")
-                        yield Input(value="4G", placeholder="4G", id="vm-ram", classes="half")
-                        yield Input(value="4", placeholder="4", id="vm-vcpus", classes="half")
-                    with Horizontal(classes="row", id="row-fp"):
-                        yield Label("Floating point", classes="field-label")
-                        yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
-                    with Horizontal(classes="row", id="row-hyperv"):
-                        yield Label("Hyper-V", classes="field-label")
-                        yield Checkbox("Enlightenments (uncheck for Windows 7 UEFI)", value=True, id="vm-hyperv")
-                    with Horizontal(classes="row", id="row-existing-disk"):
-                        yield Label("Existing disk", classes="field-label")
-                        yield Input(value="", placeholder="/path/to/disk.qcow2 or disk.raw", id="vm-existing-disk", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-mode"):
-                        yield Label("Disk mode", classes="field-label")
-                        yield Select(DISK_MODE_OPTIONS, value="use", allow_blank=False, id="vm-disk-mode", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-format"):
-                        yield Label("Disk format", classes="field-label")
-                        yield Select(FORMAT_OPTIONS_DEBIAN, value="raw", allow_blank=False, id="vm-disk-format", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-size"):
-                        yield Label("Disk size", classes="field-label")
-                        yield Input(value="16G", placeholder="16G", id="vm-disk-size", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-bus"):
-                        yield Label("Storage controller", classes="field-label")
-                        yield Select(BUS_OPTIONS_KERNEL, value="virtio", allow_blank=False, id="vm-disk-bus", classes="field-input")
-                    with Horizontal(classes="row", id="row-snapshot"):
-                        yield Label("Snapshot mode", classes="field-label")
-                        yield Checkbox("Throwaway disk (discard guest writes on exit)", value=False, id="vm-snapshot")
-
-                    with Vertical(id="group-uefi"):
-                        yield Label("Installation media & UEFI", classes="group-title")
-                        with Horizontal(classes="row", id="row-iso"):
-                            yield Label("Installer ISO", classes="field-label")
-                            yield Input(value="", placeholder="/path/to/installer.iso", id="vm-iso", classes="field-input")
-                        with Horizontal(classes="row", id="row-iso-media"):
-                            yield Label("ISO attachment", classes="field-label")
-                            yield Select(ISO_MEDIA_OPTIONS, value="cdrom", allow_blank=False, id="vm-iso-media", classes="field-input")
-                        with Horizontal(classes="row", id="row-driver-iso"):
-                            yield Label("Driver ISO (opt.)", classes="field-label")
-                            yield Input(value="", placeholder="optional, e.g. /path/to/virtio-win.iso", id="vm-driver-iso", classes="field-input")
-                        with Horizontal(classes="row", id="row-uefi"):
-                            yield Label("UEFI firmware", classes="field-label")
-                            yield Input(value="", placeholder="auto-detect (OVMF.fd or QEMU)", id="vm-uefi", classes="field-input")
-
-                    yield Label("Display, viewer & audio", classes="group-title")
-                    with Horizontal(classes="row", id="row-display"):
-                        yield Label("Display", classes="field-label")
-                        yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
-                    with Horizontal(classes="row", id="row-3d"):
-                        yield Label("3D graphics", classes="field-label")
-                        yield Checkbox("Linux guests only; needs a few steps in the guest", value=False, id="vm-3d")
-                    with Horizontal(classes="row", id="row-desktop-opts"):
-                        yield Label("Desktop devices", classes="field-label")
-                        with Vertical(classes="checks"):
-                            yield Checkbox("Auto-launch viewer / control socket (vm.sock)", value=False, id="vm-viewer")
-                            yield Checkbox("Virtio tablet (seamless pointer, no mouse capture)", value=False, id="vm-tablet")
-                            yield Checkbox("HD Audio (stereo sound via viewer)", value=False, id="vm-audio")
-
-                    yield Label("Network", classes="group-title")
-                    with Horizontal(classes="row", id="row-net"):
-                        yield Label("Networking", classes="field-label")
-                        yield Checkbox("Enable user-mode NAT network", value=True, id="vm-net")
-                    with Horizontal(classes="row", id="row-forwards"):
-                        yield Label("Port forwards", classes="field-label")
-                        yield Input(value="2222:22", placeholder="e.g. 2222:22, 8080:80 (blank for none)", id="vm-forwards", classes="field-input")
+                yield Static("", id="ws-state", classes="hint", markup=False)
+            yield Label("3D graphics", classes="section-title section")
+            yield Static("GPU acceleration for guests. Adds several minutes to the build.", classes="hint")
+            yield Checkbox("Enable 3D graphics", value=self.settings["graphics.enabled"], id="set-3d")
+            yield from self._compose_windows()
+            yield Label("Requirements", classes="section-title section")
+            yield Static("", id="prereq", markup=False)
 
         with Vertical(id="bottom-bar"):
-            yield Static("", id="error")
+            yield Static("", id="error", markup=False)
             with Horizontal(id="actions"):
                 yield Button("Cancel", id="btn-cancel")
-                yield Button("Start" if self.mode == "init" else "Create VM", variant="primary", id="btn-ok")
-        yield Footer()
+                yield Button("Check again", id="btn-check")
+                yield Button({"init": "Build", "config": "Save"}[self.mode], variant="primary", id="btn-ok")
+            yield Static(KEYS, id="keys", markup=False)
 
     def on_mount(self) -> None:
-        self._sync_visibility()
+        self._show_prereqs()
+        if self.mode == "init":
+            self._show_folder(str(self.initial_workspace))
 
-    def _apply_display_defaults(self, display_val: str) -> None:
-        graphical = display_val != "none"
-        self.query_one("#vm-viewer", Checkbox).value = graphical
-        self.query_one("#vm-tablet", Checkbox).value = graphical
-        self.query_one("#vm-audio", Checkbox).value = graphical
-
-    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
-        rid = event.pressed.id or ""
-        kind = rid.removeprefix("kind-")
-        prev = self.selected_kind
-        self.selected_kind = kind
-
-        self._syncing = True
-        try:
-            name_in = self.query_one("#vm-name", Input)
-            disk_in = self.query_one("#vm-disk-size", Input)
-            fwd_in = self.query_one("#vm-forwards", Input)
-            bus_sel = self.query_one("#vm-disk-bus", Select)
-            fmt_sel = self.query_one("#vm-disk-format", Select)
-            disp_sel = self.query_one("#vm-display", Select)
-
-            default_names = ("debian", "linux", "imported", "my-vm", "")
-            if kind == "debian":
-                if name_in.value in default_names:
-                    name_in.value = "debian"
-                if disk_in.value in ("20G", ""):
-                    disk_in.value = "16G"
-                if not fwd_in.value and prev != "debian":
-                    fwd_in.value = "2222:22"
-                bus_sel.set_options(BUS_OPTIONS_KERNEL)
-                bus_sel.value = "virtio"
-                fmt_sel.set_options(FORMAT_OPTIONS_DEBIAN)
-                fmt_sel.value = "raw"
-                disp_sel.value = "none"
-                self._apply_display_defaults("none")
-            elif kind == "iso":
-                if name_in.value in default_names:
-                    name_in.value = "linux"
-                if disk_in.value in ("16G", ""):
-                    disk_in.value = "20G"
-                if fwd_in.value == "2222:22" and prev == "debian":
-                    fwd_in.value = ""
-                bus_sel.set_options(BUS_OPTIONS_UEFI)
-                bus_sel.value = "virtio"
-                fmt_sel.set_options(FORMAT_OPTIONS_ISO)
-                fmt_sel.value = "qcow2" if self.has_qemu_img else "raw"
-                disp_sel.value = "virtio-gpu"
-                self._apply_display_defaults("virtio-gpu")
-            elif kind == "disk":
-                if name_in.value in default_names:
-                    name_in.value = "imported"
-                if fwd_in.value == "2222:22" and prev == "debian":
-                    fwd_in.value = ""
-                bus_sel.set_options(BUS_OPTIONS_UEFI)
-                bus_sel.value = "virtio"
-                disp_sel.value = "virtio-gpu"
-                self._apply_display_defaults("virtio-gpu")
-            elif kind == "template":
-                if name_in.value in default_names:
-                    name_in.value = "my-vm"
-        finally:
-            self._syncing = False
-
-        self._sync_visibility()
-
-    def on_select_changed(self, event: Select.Changed) -> None:
-        if self._syncing:
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """A file's path is checked as it is typed. Another folder may be a workspace already: the page then shows its settings."""
+        name = event.input.id or ""
+        if name.startswith("files-"):
+            self.settings_chosen |= event.value != self.settings[name.replace("-", ".")]     # (not when the page puts the known one in)
+            self._show_prereqs()
             return
-        sid = event.select.id
-        if sid == "vm-display":
-            self._apply_display_defaults(str(event.value))
-            self._sync_visibility()
-        elif sid == "vm-disk-format":
-            self._sync_visibility()
+        if name == "ws-input":
+            self._show_folder(event.value)
+        if name != "ws-input" or self.settings_chosen:
+            return
+        try:
+            settings = setup_lib.read_settings(Path(setup_lib.user_file("", event.value) or "/"))
+        except (RuntimeError, OSError, ValueError):     # half a path, or a broken file, which _submit reports
+            return
+        self.settings = settings
+        with self.prevent(Checkbox.Changed, Input.Changed):
+            self.query_one("#set-3d", Checkbox).value = settings["graphics.enabled"]
+            self.query_one("#set-windows", Checkbox).value = settings["windows.enabled"]
+            for name in OFFERED:
+                self.query_one(f"#route-{name}", Checkbox).value = name in self._routes_for(settings)
+            for key in FILES:
+                self.query_one("#" + key.replace(".", "-"), Input).value = settings[key]
+        self._show_prereqs()
+
+    def _show_folder(self, text: str) -> None:
+        """What choosing this workspace folder means."""
+        try:
+            ws = setup_lib.new_workspace_folder(text)
+            state = ("This is a workspace already. Its VMs and settings stay, and natemu is built into it again." if (ws / "workspace.toml").is_file() else
+                     "This folder has other files in it. They stay; natemu adds its own folders beside them." if ws.is_dir() and any(ws.iterdir()) else "")
+        except (RuntimeError, OSError, ValueError) as exc:
+            state = str(exc)
+        self.query_one("#ws-state", Static).update(state)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.screen.focus_next()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        if self._syncing:
-            return
-        if event.checkbox.id == "vm-net":
-            self._sync_visibility()
-
-    def _sync_visibility(self) -> None:
-        kind = self.selected_kind
-        is_full = kind in ("debian", "iso", "disk")
-        net_on = self.query_one("#vm-net", Checkbox).value
-
-        self.query_one("#vm-fields").display = kind != "skip"
-        self.query_one("#vm-advanced").display = is_full
-        self.query_one("#row-existing-disk").display = kind == "disk"
-        self.query_one("#row-disk-mode").display = kind == "disk"
-        self.query_one("#row-disk-format").display = kind in ("debian", "iso")
-        self.query_one("#row-disk-size").display = kind in ("debian", "iso")
-        self.query_one("#group-uefi").display = kind in ("iso", "disk")
-        self.query_one("#row-iso").display = kind == "iso"
-        self.query_one("#row-iso-media").display = kind == "iso"
-        self.query_one("#row-forwards").display = is_full and net_on
-        self.query_one("#row-3d").display = self.query_one("#vm-display", Select).value == "virtio-gpu"
+        self.settings_chosen = True
+        self._show_prereqs()
 
     def action_cancel(self) -> None:
         self.exit(130, return_code=130)
@@ -378,142 +358,36 @@ class SetupApp(App):
         if event.button.id == "btn-cancel":
             self.exit(130, return_code=130)
             return
+        if event.button.id == "btn-check":
+            self.prereqs = self._check()
+            self._show_prereqs()
         if event.button.id == "btn-ok":
             self._submit()
 
     def _submit(self) -> None:
         err = self.query_one("#error", Static)
         if self.mode == "init" and not self.prereqs.build_ok():
-            err.update("Missing build prerequisites above. Exit and install them first.")
+            err.update("natemu needs what is marked ✗ above. Install it, then choose Check again.")
             return
-
-        ws = (
-            Path(self.query_one("#ws-input", Input).value).expanduser().resolve()
-            if self.mode == "init"
-            else self.initial_workspace
-        )
-        kind = self.selected_kind
-        vm_payload: dict = {"kind": kind}
 
         try:
-            if kind != "skip":
-                name = setup_lib.validate_vm_name(self.query_one("#vm-name", Input).value)
-                vm_dir = ws / "vms" / name
-                vm_toml = vm_dir / "vm.toml"
-                if vm_toml.exists():
-                    raise setup_lib.SetupError(f"VM {name!r} already exists: {vm_toml}")
-                vm_payload["name"] = name
-
-            if kind in ("debian", "iso", "disk"):
-                ram = self.query_one("#vm-ram", Input).value.strip() or "4G"
-                setup_lib.parse_size(ram)
-                vcpus_raw = self.query_one("#vm-vcpus", Input).value.strip() or "4"
-                if not vcpus_raw.isdigit() or int(vcpus_raw) <= 0:
-                    raise setup_lib.SetupError(f"invalid vCPUs count: {vcpus_raw!r}")
-
-                disk_bus = setup_lib.normalize_disk_bus(
-                    str(self.query_one("#vm-disk-bus", Select).value),
-                    uefi=(kind in ("iso", "disk")),
-                )
-                display_dev = setup_lib.normalize_display(str(self.query_one("#vm-display", Select).value))
-                use_viewer = self.query_one("#vm-viewer", Checkbox).value
-                use_tablet = self.query_one("#vm-tablet", Checkbox).value
-                audio_dev = "hda" if self.query_one("#vm-audio", Checkbox).value else "none"
-                use_net = self.query_one("#vm-net", Checkbox).value
-                fwd_raw = self.query_one("#vm-forwards", Input).value.strip() if use_net else ""
-                forwards = setup_lib.parse_forwards([fwd_raw]) if fwd_raw else []
-                fp_mode = setup_lib.normalize_fp(str(self.query_one("#vm-fp", Select).value))
-                use_hyperv = self.query_one("#vm-hyperv", Checkbox).value
-                snapshot = self.query_one("#vm-snapshot", Checkbox).value
-
-                if use_viewer:
-                    setup_lib.validate_control_socket_path(ws / "vms" / vm_payload["name"])
-
-                vm_payload.update({
-                    "ram": ram,
-                    "vcpus": int(vcpus_raw),
-                    "disk_bus": disk_bus,
-                    "snapshot": snapshot,
-                    "display": display_dev,
-                    "three_d": display_dev == "virtio-gpu" and self.query_one("#vm-3d", Checkbox).value,
-                    "control_socket": use_viewer,
-                    "tablet": use_tablet,
-                    "audio": audio_dev,
-                    "net": use_net,
-                    "forwards": forwards,
-                    "fp": fp_mode,
-                    "hyperv": use_hyperv,
-                })
-
-            if kind in ("debian", "iso"):
-                disk_format = setup_lib.normalize_disk_format(
-                    str(self.query_one("#vm-disk-format", Select).value),
-                    default="raw" if kind == "debian" else ("qcow2" if self.has_qemu_img else "raw"),
-                )
-                disk_size = self.query_one("#vm-disk-size", Input).value.strip() or (
-                    "16G" if kind == "debian" else "20G"
-                )
-                setup_lib.parse_size(disk_size)
-                vm_payload["disk_format"] = disk_format
-                vm_payload["disk_size"] = disk_size
-                if kind == "iso" and disk_format == "qcow2" and not self.has_qemu_img:
-                    raise setup_lib.SetupError(
-                        "Creating a standalone qcow2 image requires qemu-img (brew install qemu), "
-                        "or select raw disk format."
-                    )
-
-            if kind in ("iso", "disk"):
-                uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
-                setup_lib.find_ovmf(ws, uefi_raw)
-                driver_raw = self.query_one("#vm-driver-iso", Input).value.strip()
-                driver_iso: Optional[str] = None
-                if driver_raw:
-                    drv_path = Path(driver_raw).expanduser().resolve()
-                    if not drv_path.is_file():
-                        raise setup_lib.SetupError(f"Driver ISO file not found: {drv_path}")
-                    driver_iso = str(drv_path)
-                vm_payload.update({
-                    "uefi": uefi_raw,
-                    "driver_iso": driver_iso,
-                })
-
-            if kind == "iso":
-                iso_raw = self.query_one("#vm-iso", Input).value.strip()
-                if not iso_raw:
-                    raise setup_lib.SetupError("Installer ISO path is required.")
-                iso_path = Path(iso_raw).expanduser().resolve()
-                if not iso_path.is_file():
-                    raise setup_lib.SetupError(f"ISO file not found: {iso_path}")
-                iso_media = setup_lib.normalize_iso_media(str(self.query_one("#vm-iso-media", Select).value))
-                vm_payload.update({
-                    "iso": str(iso_path),
-                    "iso_media": iso_media,
-                })
-
-            if kind == "disk":
-                disk_raw = self.query_one("#vm-existing-disk", Input).value.strip()
-                if not disk_raw:
-                    raise setup_lib.SetupError("Existing disk image path is required.")
-                disk_path = Path(disk_raw).expanduser().resolve()
-                if not disk_path.is_file():
-                    raise setup_lib.SetupError(f"Disk image not found: {disk_path}")
-                disk_mode = setup_lib.normalize_disk_import_mode(str(self.query_one("#vm-disk-mode", Select).value))
-                vm_payload.update({
-                    "disk": str(disk_path),
-                    "disk_mode": disk_mode,
-                })
-        except setup_lib.SetupError as exc:
+            ws = setup_lib.new_workspace_folder(self.query_one("#ws-input", Input).value) if self.mode == "init" else self.initial_workspace
+            setup_lib.read_settings(ws)
+        except (RuntimeError, OSError, ValueError) as exc:
             err.update(str(exc))
             return
-
-        payload = {"workspace": str(ws), "vm": vm_payload}
-        self.result_file.write_text(json.dumps(payload), encoding="utf-8")
+        wrong = next((i for i in self.windows_items if i.setting and not i.ok and not i.confirm
+                      and self.answers[i.setting] not in ("", self.settings[i.setting])), None)
+        if wrong:
+            err.update(f"{wrong.detail}\nCorrect the path, or leave it empty for now.")
+            return
+        self.result_file.write_text(json.dumps({"workspace": str(ws), "settings": self.answers}), encoding="utf-8")
         self.exit(0, return_code=0)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Guided Textual UI for natemu-setup.")
-    parser.add_argument("mode", choices=("init", "vm"))
+    parser = argparse.ArgumentParser(description="Guided Textual UI for tools/workspace.")
+    parser.add_argument("mode", choices=("init", "config"))
     parser.add_argument("--workspace", default=str(setup_lib.DEFAULT_WORKSPACE))
     parser.add_argument("--result-file", required=True)
     args = parser.parse_args()

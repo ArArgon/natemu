@@ -82,7 +82,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (input comes through the [control API](control-api.md)); `false` leaves port 64H a reset-only register |
 | | `tablet` | `false` | A virtio tablet: an absolute pointer, so the [viewer](viewer.md) needs no mouse capture ([below](#a-tablet)) |
 | | `host_info` | `true` | Pass host CPU brand, P-core frequency (CPUID `0x16` and SMBIOS type 4), P-core cache sizes (CPUID `0x4`/`0x80000006` and SMBIOS type 7) and machine model (SMBIOS type 1) into the guest; `false` keeps the static profile (`Natemu Virtual x86-64 CPU`, `natemu x86-64`, no type 7). Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are unchanged |
-| | `hyperv` | `true` | Expose Hyper-V enlightenments (CPUID `0x40000000..=0x40000005`, `CPUID.1.ECX[31]`, synthetic MSRs and hypercalls); `false` hides them and refuses Hyper-V MSRs with `#GP` (useful for legacy UEFI guests such as Windows 7 SMP whose HAL assumes BIOS page-0 reservation under `"Hv#1"`) |
+| | `hyperv` | `true` | Expose Hyper-V enlightenments (CPUID `0x40000000..=0x40000005`, `CPUID.1.ECX[31]`, synthetic MSRs and hypercalls); `false` hides them and refuses Hyper-V MSRs with `#GP` (Windows 7 needs `false` with several processors) |
 | | `mailbox` | `true` | The ACPI wakeup mailbox in the MADT: the other processors wait on it and the OS starts each by writing it, with no 16-bit code; `false` leaves it out, and each processor waits for INIT and a start-up IPI, as on a PC (Linux 5.19 and earlier ignore the mailbox and do that anyway) |
 | | `on_reset` | `"restart"` in a UEFI boot, `"exit"` otherwise | What a guest reset does: `"restart"` starts the machine again, `"exit"` ends natemu with status 2 ([below](#when-the-guest-resets)) |
 | | `shadow_pool_pages` | `16384` | The most 4 KiB page-table pages each processor may use to map the guest's memory ([below](#page-tables-for-guest-memory)) |
@@ -91,7 +91,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `stdin` | `false` | Feed standard input to COM1 |
 | `[engine]` | `fexc` | required; `natemu-run` passes `lib/fexc` | The fexc compiler |
 | | `runtime` | required; `natemu-run` passes `lib/natemu-runtime` | The resident runtime ELF |
-| | `renderer` | none; `natemu-run` passes `lib/renderer` | The folder `tools/natemu-setup renderer` builds; used with `display.acceleration` only |
+| | `renderer` | none; `natemu-run` passes `lib/renderer` | The folder `tools/workspace build` makes when the workspace has 3D on; used with `display.acceleration` only |
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
 | | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](../restructure/disk-cache-cap-plan.md)) |
@@ -101,6 +101,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[boot.uefi]` | `image` | none | UEFI firmware (OVMF) in one file, `OVMF.fd` (`--uefi FILE`; [below](#booting-through-uefi)) |
 | | `code`, `vars` | none | The same firmware as its two files, `OVMF_CODE.fd` and `OVMF_VARS.fd` (`--uefi CODE,VARS`); give `image`, or these two |
 | | `nvram` | none | The VM's variables file, which natemu creates on first use and saves whenever it stops the machine ([below](#booting-through-uefi)); none: the variables live in memory only |
+| | `legacy_video` | `false` | `true` provides the old video BIOS call, which 64-bit Windows 7 needs to start ([below](#booting-through-uefi)) |
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
@@ -121,8 +122,10 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `vram_mib` | `32` (`64` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 | | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
-| `[display.acceleration]` | `enabled` | `false` | virtio-gpu only: programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
+| `[display.acceleration.venus]` | `enabled` | `false` | virtio-gpu only: Vulkan and OpenGL programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
 | | `backend` | `"auto"` | The Mac's Vulkan driver: `"kosmickrisp"` (macOS 26 and later), `"moltenvk"`, or `"auto"` for the better one this macOS can run |
+| `[display.acceleration.neptune]` | `enabled` | `false` | virtio-gpu only, macOS 26 and later: Direct3D programs in Windows 10 draw on the Mac's GPU ([3D graphics](graphics.md#direct3d-in-windows)). Only for a Windows you trust: the renderer has [known holes](windows-3d.md). It and Venus may both be on |
+| | `backend` | `"dxmt"` | What carries out Direct3D on the Mac: `"dxmt"` (Direct3D 10 and 11) or `"d3dmetal"` (10 to 12, and 9 but slowly; needs Rosetta) |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
@@ -233,6 +236,14 @@ and reads that file into a variable store it has just made from the image's (bel
 The file holds the firmware's whole variable store: OVMF's own settings, the boot entries and anything the operating
 system stored (`efibootmgr`, `systemctl reboot --firmware-setup`, `BootNext`). With `--uefi` on the command line, give
 it with `--set boot.uefi.nvram=FILE`.
+
+**The old video BIOS call.** Windows 7 sets its first picture with a call of the old PC BIOS, which this firmware does not have, and
+stops at "Starting Windows"; with newer firmware its boot manager stops before that, with the error 0xc0000225.
+`legacy_video = true` gives the firmware a small program that natemu brings along and that provides the call at every start
+of the machine, before Windows' own boot manager runs. Nothing on the disk is changed. Windows 7 also needs
+`hyperv = false` under `[machine]`; this setting does not change that one. The VM needs a [display](#a-display). COM1 shows
+`natemu: the old video BIOS call is ready`, or what is missing. Leave the setting out for a system that starts without it.
+A launch that does not start through UEFI is refused with it.
 
 Without `nvram` the variables live in memory only, and natemu starts every start of the machine, a restart after a
 guest reset included, from the image's:
@@ -548,6 +559,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `boot.uefi: vars FILE is a whole image, code and variables (which goes in image, alone)` | `vars` names a whole `OVMF.fd` |
 | `boot.uefi: image FILE holds only the firmware's variables (OVMF_VARS.fd): give the code too, as code and vars` | `image` names half a firmware (also `only the firmware's code`) |
 | `FILE is N bytes: a firmware image is at most 16 MiB (is it a disk image?)` | A firmware file (`[boot.uefi]` or `[boot.firmware]`) that is too large; nothing of it was read |
+| `boot.uefi.legacy_video is for a VM that starts through UEFI ([boot.uefi] or --uefi), and this one does not` | `legacy_video` in a launch with a kernel or another firmware image |
 | `boot.uefi: nvram FILE is in use by another natemu (two VMs cannot share a variables file)` | Another natemu runs with this variables file |
 | `boot.uefi: nvram FILE is not this firmware's variables (N bytes; this firmware's are M bytes ...)` | The file was made for another OVMF build, is damaged, or is not a variables file |
 | `boot.uefi: nvram FILE is a symbolic link to T, which does not exist ...` | `nvram` is a link to nothing |
@@ -578,10 +590,16 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
 | `c.toml: display.max_width, display.max_height: 800 x 600: at least display.width x display.height (1024 x 768) and a mode the EDID can describe (...)` | virtio-gpu's largest size is below the preferred size, or too large |
-| `c.toml: display.acceleration.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display |
-| `display.acceleration.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
-| `display.acceleration: there is no 3D renderer: build it with tools/natemu-setup renderer and start the VM with natemu-run, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
-| `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/natemu-setup renderer` | natemu was updated and the renderer was not. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver this launch uses` (it was built on an older macOS) and `cannot load ...` |
+| `c.toml: display.acceleration.venus.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display; the same for `neptune` |
+| `c.toml: display.acceleration.enabled and display.acceleration.backend are now keys of [display.acceleration.venus]. Remove them and write: ...` | The file is from before December 2026. The message ends with the lines to write; `--set` says the same of its own |
+| `display.acceleration.neptune.backend: d3dmetal is not built (no FILE): add it with tools/workspace config graphics.windows=dxmt,d3dmetal` | The renderer has no such backend. The command names the ones that are built too, because the setting is the whole list |
+| `display.acceleration.neptune: needs macOS 26 or later, and this is macOS 15.7` | Neptune on an older macOS |
+| `display.acceleration.neptune.backend: d3dmetal needs Rosetta: install it with softwareupdate --install-rosetta` | D3DMetal is an Intel program |
+| `display.acceleration.neptune.backend: d3dmetal was built for another version of natemu (...): build it again with tools/workspace build` | The renderer was built again and D3DMetal's part was not. Also `FILE has no part for Intel, which d3dmetal needs` |
+| `display.acceleration: FILE is for Intel alone, so Venus cannot run beside d3dmetal: ...` | Both are on, and D3DMetal's render server was built without its Apple silicon part |
+| `display.acceleration.venus.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
+| `display.acceleration: there is no 3D renderer: build it with tools/workspace config graphics.enabled=true and start the VM with natemu-run, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
+| `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/workspace config graphics.enabled=true` | natemu was updated and the renderer was not; the command turns 3D on in the workspace's settings, if it is off, and offers to build. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver this launch uses` (it was built on an older macOS) and `cannot load ...` |
 | `--set bad: expected key=value` | `--set` without `=` |
 | `--set disk.zz.path: no disk with id "zz" (an override cannot create a device)` | Unknown device id |
 | `--set machine.nope: unknown key; expected one of ...` | Unknown key; the message lists all valid keys |
@@ -617,7 +635,7 @@ none) and the key. All of these are found before the VM starts, and the process 
   refused by name).
 - **Compressed qcow2 images** (`qemu-img convert -c`) work, with either compression type, zlib or zstd, and also as the
   base of an overlay. zstd images are faster to read; make one with `qemu-img convert -c -O qcow2 -o
-  compression_type=zstd IN OUT`. natemu only reads compressed data: what the guest writes is stored uncompressed, so
+  compression_type=zstd IN OUT`, or have `tools/workspace vm disk NAME --disk IN --disk-mode copy --compress zstd` do it. natemu only reads compressed data: what the guest writes is stored uncompressed, so
   the image grows as it is used. With the usual 64 KiB clusters that works for any
   ordinary disk size. With smaller clusters a compressed image the guest writes to must be small (with 4 KiB clusters,
   its virtual size and compressed data together a little under 400 MiB); a larger one is refused: use it as the

@@ -564,11 +564,17 @@ def _mesa_opencl_recipe(out: pathlib.Path, inputs: list) -> None:
         if not (out / n).is_file(): raise BuildFailure('mesa-opencl', f'no {n} produced')
 
 
+def _mesa_opencl() -> tuple:
+    return 'mesa-opencl', _mesa_opencl_recipe, [_tools() / 'renderer' / 'opencl', *artifacts.pinned_source('mesa'), artifacts.build_env()]
+
+
+def mesa_opencl_key() -> str: return resources.derived_key(*_mesa_opencl())
+
+
 def mesa_opencl() -> pathlib.Path:
     """The KosmicKrisp driver's shader library, compiled from OpenCL C by Mesa's own tools and LLVM in the amd64 Debian builder
-    (tools/renderer/opencl), as the C, C++ and SPIR-V files its build on the Mac takes (tools/renderer/build.sh)."""
-    return resources.derived('mesa-opencl', _mesa_opencl_recipe,
-                             [_tools() / 'renderer' / 'opencl', *artifacts.pinned_source('mesa'), artifacts.build_env()])
+    (tools/renderer/opencl), as the C, C++ and SPIR-V files its build on the Mac takes (tools/renderer/kosmickrisp.sh)."""
+    return resources.derived(*_mesa_opencl())
 
 
 def _graphics_guest() -> pathlib.Path: return paths.repo_root() / 'tests' / 'graphics' / 'guest'

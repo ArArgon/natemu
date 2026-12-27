@@ -623,16 +623,22 @@ work.
 `tests/graphics` runs programs in a Linux guest that draw on the Mac's GPU. The framework builds all of it when a case needs it, and a clone
 that only builds natemu fetches none of it:
 
-- **The renderer** (`tools/renderer/build.sh`): virglrenderer and the KosmicKrisp driver from the commits `third_party/virglrenderer` and
+- **The renderer** (`tools/renderer`): virglrenderer (`build.sh`) and the KosmicKrisp driver (`kosmickrisp.sh`) from the commits `third_party/virglrenderer` and
   `third_party/mesa` name. These submodules stay empty (`update = none`); the build fetches the one commit. To move to another commit, change
   the submodule entry (`git update-index --cacheinfo 160000,COMMIT,third_party/mesa`) and its line in
   `crates/host/src/display/renderer.pins`, and commit both; the build stops when they differ. natemu refuses a renderer built from other commits.
+  virglrenderer comes from the fork's branch `natemu-neptune`, which also serves Windows.
+  Each of the two is a cache entry of its own, built again only when its own commits or script, `common.sh`, `requirements.lock`, the compiler or the
+  macOS SDK change; then the renderer is put together again. `renderer_key` in `testkit/artifacts.py` is the one list,
+  and `tools/workspace` asks it too. `windows_3d_key` beside it is the list for what a workspace needs for Direct3D in Windows guests: DXMT,
+  D3DMetal's part (which has virglrenderer's render server in it, so it follows virglrenderer) and the driver disc, each on its own.
 - **What needs LLVM** in the driver's build comes from the amd64 builder (`tools/renderer/opencl`).
 - **The guests** (`tests/graphics/guest`): one Mesa for all; KDE uses the desktop benchmark's disk. The conformance program's sources, 2.3 GB, stay
   in the builder's container.
 
 KosmicKrisp needs macOS 26. An older Mac runs `vulkan-moltenvk` alone; the other cases are not-runnable there. The unit suite `rust-renderer`
-takes natemu's 3D device through resets, a dead server and a lack of descriptors with the real library, without a VM, on every Mac.
+takes natemu's 3D device through resets, a dead server and a lack of descriptors with the real library, without a VM, on every Mac, and
+has a Neptune context beside a Venus one. No case draws through Neptune: that needs Windows and its driver.
 
 A case also fails when natemu says on its standard error that a fence never came, or that the renderer hung or was started again: the guest may
 have gone on all the same.

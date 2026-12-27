@@ -1,0 +1,28 @@
+# What natemu's Windows 3D driver for Neptune is built from.
+# A change to the driver's own files or to a source pinned here raises `revision`; a change only to the installer does not.
+# `date` never goes back: Windows ranks drivers by date, then version.
+revision = 10           # the driver is version 100.7.REVISION.1
+date = "2026-12-27"
+
+[sources.viogpu-wddm]   # the kernel driver and the two helper programs
+url = "https://github.com/ArArgon/viogpu-wddm"
+commit = "e17ce6478b920ebc0b2d330d6280bbcea60fd5cd"
+
+[sources.windows7]      # the kernel driver and helper programs for Windows 7, and npt7, what Neptune needs there
+url = "https://github.com/ArArgon/viogpu-wddm"
+commit = "2d0b0c092128ea5b0824ee6c1f1032b4187a75bb"
+
+[sources.mesa]          # the Direct3D driver
+url = "https://github.com/ArArgon/natemu-mesa"
+commit = "ba3fb1089e7bed79b236bc1e35065977253d4526"
+paths = ["include", "licenses", "src/c11", "src/util", "src/virtio"]
+
+# Microsoft's packages, which the user downloads: nuget.org's own SHA-512 of each file.
+[packages.wdk]
+name = "Microsoft.Windows.WDK.x64"
+version = "10.0.26100.6584"
+sha512 = "8e175d6819e1303aaddc656bdf64554ed691d0a1e66438d8d09093327d74390a64e3e01285708af50034f6f05ace9f278b5323bbce2a3394865df21f9f2389fa"
+[packages.sdk]
+name = "Microsoft.Windows.SDK.CPP"
+version = "10.0.26100.6584"
+sha512 = "2ab1d73514f4b2bdc1aa6bd5062af467f72bd48eba32f999e984f005ace2d13cfb3f7e7ab91082ca78e5dffad9c2c4b424b602743ffe7e54d2375d35adc9a6fa"

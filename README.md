@@ -16,9 +16,13 @@ natemu is experimental. What works today:
 - **Devices:** disks (raw or qcow2 image files), CD-ROMs, IPv4 networking with port forwarding, a serial console,
   a random-number device, a resizable display, keyboard and mouse input, and stereo audio playback.
 - **3D graphics:** Linux programs can draw on the Mac's GPU. This is new and off by default
-  ([3D graphics](docs/guide/graphics.md)).
+  ([3D graphics](docs/guide/graphics.md)). Programs in Windows 10 and 64-bit Windows 7 that use Direct3D can too, on macOS 26 or
+  later, as an experiment and only with a Windows and programs you trust ([3D graphics in Windows](docs/guide/windows-3d.md)).
+- **Windows, as an experiment:** Windows 10 and 64-bit Windows 7 start from a disk they are installed on
+  ([Windows guests](docs/guide/uefi-and-installers.md#windows)). Windows 10 was also installed from its disc, once, from start to
+  finish; the Windows 7 installer reaches its first screen. Windows Vista and Windows 11 have not been tried.
 
-Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
+Not yet supported: 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
 AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get
 slightly less precise results than on a PC ([floating point](docs/guide/floating-point.md)).
 
@@ -33,8 +37,13 @@ slightly less precise results than on a PC ([floating point](docs/guide/floating
   Debian disk image; `uv` runs the guided setup UI).
 - Python 3 and git.
 - Optional, for booting UEFI / ISO installers when you do not have an OVMF firmware file: `brew install qemu`.
+- Optional, for 3D graphics on macOS 26 or later: Python 3.11 or later and Apple's `container`, which runs one step of
+  the build in Linux: `brew install container`, then `container system start`.
+- Optional, for Windows guests: `virtio-win.iso`, the disc with the drivers for natemu's network card. For 3D graphics in Windows there is
+  more to download, which depends on your choices: `tools/workspace check` names each file, with a link.
 
-Check everything before building with `tools/natemu-setup check` (this installs nothing).
+`tools/workspace check` lists what your Mac has and what is missing, with the command or the link that gets it. It lists what 3D
+graphics and Windows need once your workspace has them on. It installs nothing.
 
 ### Testing requirements
 
@@ -46,40 +55,45 @@ If you plan to run the test suite (`tools/natemu-test`, [testing guide](docs/dev
 - Apple's `container` (`brew install container`, started with `container system start`) for tests that build Linux inputs
   or seed reference answers.
 
-Check test prerequisites too with `tools/natemu-setup check --tests`. Before a test run starts anything,
+`tools/workspace check --tests` checks these too. Before a test run starts anything,
 `tools/natemu-test` also lists every tool that is missing and how to install it.
 
 ## Setup and first boot
 
-Clone the repository and run the setup helper:
+Clone the repository and create a workspace, the folder that holds the built natemu and your virtual machines (VMs):
 
 ```sh
 git clone https://github.com/ArArgon/natemu.git ~/natemu
 cd ~/natemu
-tools/natemu-setup init
+tools/workspace init
 ```
 
-`init` walks you through choosing a workspace folder (default `~/natemu-workspace`), builds `natemu`, `natemu-viewer`,
-the in-VM runtime, and the `fexc` translator, signs `natemu` for Apple's hypervisor, and optionally sets up your first
-VM (a Debian 13 cloud image, an ISO installer, or a starter template). Once built, the workspace is self-contained and
-does not depend on the source checkout:
+`init` asks where the workspace goes (default `~/natemu-workspace`) and whether you want
+[3D graphics](docs/guide/graphics.md) and Windows guests, shows what is missing on your Mac, builds `natemu`, `natemu-viewer`,
+the in-VM runtime, and the `fexc` translator, and signs `natemu` for Apple's hypervisor. Once built, the workspace is
+self-contained and does not depend on the source checkout:
 
 ```text
 ~/natemu-workspace/
-  workspace.toml       # workspace version and installed build info
+  workspace.toml       # your settings, and which natemu is installed
   bin/                 # natemu, natemu-viewer, natemu-run
-  lib/                 # fexc, natemu-runtime (natemu-run passes them to natemu)
-  resources/           # shared base images and UEFI firmware files
+  lib/                 # fexc, natemu-runtime and, with 3D, renderer (natemu-run passes them to natemu);
+                       # windows/ has the disc with the 3D driver for Windows
+  resources/           # shared base images and UEFI firmware files; supplied/ has copies of the files you gave
   vms/<name>/vm.toml   # one self-contained folder per VM
 ```
 
-To skip the guided UI and build into a folder directly: `tools/natemu-setup init ~/natemu-workspace --no-guide`.
+To answer no questions and build into a folder directly, without 3D graphics: `tools/workspace init ~/natemu-workspace --no-guide`.
 
-If you chose the Debian 13 cloud image, start it with:
+Then create a VM. `tools/workspace vm` first asks what kind: a system installed from an ISO, a disk you already have, or a
+Debian 13 cloud image. Then a window lists the VM's devices on the left and the settings of the chosen one on the right.
+For a first try choose the Debian 13 cloud image, change nothing and choose "Save and start":
 
 ```sh
-~/natemu-workspace/bin/natemu-run debian
+tools/workspace vm
 ```
+
+Later, `~/natemu-workspace/bin/natemu-run debian` starts it again.
 
 You see Linux's start-up
 messages, then Debian's first-boot setup wizard on the console (language, time zone, keyboard, root password). The
@@ -94,27 +108,46 @@ To change one setting for a single run, pass `--set`, for example `natemu-run de
 `natemu --help` lists the command-line options. natemu reads no environment variables: everything is in the file or on
 the command line.
 
-## Updating and adding VMs
+## Updating, settings and more VMs
 
-Update your checkout and rebuild everything into the memorized workspace in one step:
+The tool remembers your workspace. Update your checkout and build everything into it in one step:
 
 ```sh
 cd ~/natemu
-tools/natemu-setup update             # pulls current branch and rebuilds incrementally
-tools/natemu-setup update --rev REV   # checks out a branch, tag, or commit and rebuilds
-tools/natemu-setup build              # rebuilds your local edits incrementally
+tools/workspace update             # pulls current branch and rebuilds incrementally
+tools/workspace update --rev REV   # checks out a branch, tag, or commit and rebuilds
+tools/workspace build              # rebuilds your local edits incrementally
 ```
 
-Create more VMs anytime with `tools/natemu-setup vm` (guided), or directly:
+Change your answers later, or see them:
 
 ```sh
-tools/natemu-setup vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
-tools/natemu-setup vm iso NAME --iso /path/to/installer.iso [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
-tools/natemu-setup vm disk NAME --disk /path/to/disk.qcow2 [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
-tools/natemu-setup vm template [NAME]
+tools/workspace config                          # asks the questions again, then offers to build
+tools/workspace config graphics.enabled=true    # changes one setting
+tools/workspace config --show                   # prints them all, with what each is for
 ```
 
-Both the guided wizard (`tools/natemu-setup vm`) and CLI let you pick storage buses (`virtio`, `mmio` on Linux kernel
+Some answers need files that you download, such as Windows drivers. The page has a field for each, or set it with
+`tools/workspace config files.virtio_iso=/path/to/virtio-win.iso`. Give each file as you downloaded it. The tool checks it and copies it into
+the workspace, in `resources/supplied`, before it builds anything; it then tells you that you can delete the download. You can leave a file
+for later: the tool then builds everything else and says what it left out. Emptying a field makes the tool forget the file; the copy stays
+until you delete it, because a VM may still use it.
+
+`tools/workspace path` prints the remembered workspace and `tools/workspace path DIR` switches to another one you have. To use
+another one for a single command, add `--path DIR`. `tools/workspace --help` lists every command. (Until December 2026 the tool was called
+`tools/natemu-setup`; the old name still works.)
+
+`tools/workspace vm` also changes a VM you have: choose it from the list. It writes only what you changed into the VM's
+`vm.toml`; comments and everything else in the file stay. To create VMs without the window:
+
+```sh
+tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
+tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows|windows7] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
+tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows|windows7] [--disk-mode use|overlay|copy] [--compress zstd|zlib] [--disk-bus virtio|sata]
+tools/workspace vm template [NAME]
+```
+
+The window has every setting. The commands let you pick storage buses (`virtio`, `mmio` on Linux kernel
 boots, or `sata`), disk formats (`qcow2` or `raw`, plus throwaway `--snapshot`), installer CD-ROMs and a second driver
 ISO, display (`virtio-gpu`, `bochs`, or headless `none`), [3D graphics](docs/guide/graphics.md) for Linux guests (`--3d`), optional viewer/control socket (`--viewer` / `--no-viewer`),
 [tablet](docs/guide/configuration.md#a-tablet), [HD Audio](docs/guide/configuration.md#sound), port forwards, and

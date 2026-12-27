@@ -5,14 +5,18 @@ web pages in Chromium. Without it the guest's processors draw everything. 3D is 
 
 ## Turning it on
 
-Build the part that runs on the Mac, once:
+Say yes to 3D graphics in `tools/workspace init`, or turn it on in a workspace you have:
 
 ```sh
-tools/natemu-setup renderer
+tools/workspace config graphics.enabled=true
 ```
 
-It puts a folder of about 25 MB (15 MB on macOS 15) into the workspace's `lib/renderer`; `natemu-run` tells natemu where it is. `tools/natemu-setup update`
-builds it again when a newer natemu needs another one. What it needs depends on the Mac:
+This saves the choice in the workspace's `workspace.toml` and offers to build the part that runs on the Mac, a folder of about 25 MB
+(15 MB on macOS 15) in the workspace's `lib/renderer`; `natemu-run` tells natemu where it is. From then on `tools/workspace build` and
+`tools/workspace update` look after it: they build it again when something it is made from has changed, such as its sources, the compiler
+or the macOS SDK, and otherwise leave it alone. If that fails, the old one stays and the command ends with an error.
+
+What it needs depends on the Mac. Once 3D is on, `tools/workspace check` lists it and says how to get what is missing:
 
 - **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step. Apple's `container` provides
   it:
@@ -33,14 +37,14 @@ builds it again when a newer natemu needs another one. What it needs depends on 
 
 - **macOS 15:** what building natemu needs and Python 3.11 or later. It takes a minute or two.
 
-For a new VM, choose 3D graphics in `tools/natemu-setup vm`, or add `--3d`; setup also offers to build the part above. For a VM you
-have, turn it on in its file:
+Turn on "Vulkan (Venus)" under 3D graphics in `tools/workspace vm`, for a new VM or one you have; the tool also offers to build the part above if it is not there. To
+create a VM without the window, add `--3d` (`--3d=moltenvk` for that driver). In a VM's file it is:
 
 ```toml
 [display]
 device = "virtio-gpu"
 
-[display.acceleration]
+[display.acceleration.venus]
 enabled = true
 ```
 
@@ -55,12 +59,35 @@ enabled = true
 natemu says at start what it uses:
 
 ```text
-natemu: 3D: virglrenderer bd57e81e with KosmicKrisp (Mesa bafecf22) on macOS 26.1
+natemu: 3D: virglrenderer 64f55855 with KosmicKrisp (Mesa bafecf22) on macOS 26.1
 ```
+
+If 3D was turned on with `enabled` directly under `[display.acceleration]`, natemu stops and shows the lines to write instead.
 
 If something is missing or was built for another version of natemu, natemu does not start and says what to do. You can
 leave 3D on for a guest that is not set up for it: Debian 13 as installed shows its desktop, drawn by the guest's
 processors.
+
+## Direct3D in Windows
+
+With a second switch, programs in Windows 10 that use Direct3D draw on the Mac's GPU. This is experimental and needs macOS 26 or later,
+the Neptune driver inside Windows, and a renderer built with the backend you choose. [3D graphics in Windows 10](windows-3d.md) goes through all
+of it. **Use it only with a Windows and programs you trust:** a hostile program in that Windows could take over the program that draws on the Mac,
+which runs as you. This is the switch in `vm.toml`:
+
+```toml
+[display.acceleration.neptune]
+enabled = true
+backend = "dxmt"
+```
+
+| `backend` | Direct3D | Needs |
+|---|---|---|
+| `"dxmt"` | 10 and 11 | |
+| `"d3dmetal"` | 10, 11 and 12; 9 works but is slow | Rosetta, and Apple's Game Porting Toolkit 3.0, which you download |
+
+`[display.acceleration.venus]` is not needed for it. Both may be on; a guest uses the one its driver knows. A change takes a restart of the VM.
+If the backend was not built, natemu does not start and names the command that adds it.
 
 ## macOS 15
 
@@ -120,14 +147,14 @@ windows is smoother and a game in a window gets more frames; video plays as befo
 Environment=KWIN_DRM_DISABLE_TRIPLE_BUFFERING=1 MESA_GL_VERSION_OVERRIDE=3.2 MESA_EXTENSION_OVERRIDE=-GL_ARB_timer_query
 ```
 
-## What works
+## What works in a Linux guest
 
 | Works | Does not |
 |---|---|
 | Vulkan programs, 64-bit and 32-bit | Chromium's WebGPU on the GPU |
 | OpenGL programs, through Zink | Chromium's own Vulkan mode on Wayland |
 | KDE Plasma and Weston | Decoding video on the Mac: the guest's processors do it, fast enough for 1080p |
-| WebGL and WebGL 2 in Chromium | Direct3D in Windows guests |
+| WebGL and WebGL 2 in Chromium | |
 | Direct3D 9 and 11 through DXVK, tried with small tests only | |
 
 On a Mac before macOS 26 the limits above come on top.
