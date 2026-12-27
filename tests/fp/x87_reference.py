@@ -6,7 +6,7 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import functools
 import math
 
-IE, DE, ZE, OE, UE, PE, C1 = 1, 2, 4, 8, 16, 32, 0x200
+IE, DE, ZE, OE, UE, PE, C0, C1, C2, C3 = 1, 2, 4, 8, 16, 32, 0x100, 0x200, 0x400, 0x4000
 BIAS, INFINITY, INDEFINITE = 16383, (1 << 63, 0x7fff), (3 << 62, 0xffff)
 NEAREST, DOWN, UP, ZERO = range(4)          # FCW.RC
 P = 160                                     # fraction bits of the series
@@ -18,8 +18,9 @@ def number(r):
     return se >> 15, m, max(se & 0x7fff, 1) - BIAS - 63
 
 
-def rounded(neg, n, e, sticky, rc, bits=64, emin=-16382, emax=16383):
-    """n * 2^e (a little more when `sticky`) rounded to `bits` bits: (n, e, flags), n = None for infinity."""
+def rounded(neg, n, e, sticky, rc, bits=64, emin=-16382, emax=16383, unmasked=0):
+    """n * 2^e (a little more when `sticky`) rounded to `bits` bits: (n, e, flags), n = None for infinity. An
+    overflow or underflow in `unmasked` gives the result with its exponent adjusted by 24576 (SDM Vol.1 8.5.4, 8.5.5)."""
     top = n.bit_length() - 1 + e
     def to(unit):
         s = unit - e
@@ -28,6 +29,11 @@ def rounded(neg, n, e, sticky, rc, bits=64, emin=-16382, emax=16383):
         up = rc == NEAREST and s > 0 and (rest > half or rest == half and (sticky or q & 1)) or \
             (rest or sticky) and (rc == UP and not neg or rc == DOWN and neg)
         return q + bool(up), bool(rest or sticky), bool(up)
+    if unmasked:
+        q, inexact, up = to(top - (bits - 1))
+        at = q.bit_length() - 1 + top - (bits - 1)
+        for flag, by in ((OE, -24576),) * (at > emax) + ((UE, 24576),) * (at < emin):
+            if unmasked & flag: return q, top - (bits - 1) + by, flag | PE * inexact | C1 * up
     unit = max(top, emin) - (bits - 1)
     assert not sticky or unit - e > 1, 'too few bits below the rounding position'
     q, inexact, up = to(unit)
@@ -60,14 +66,89 @@ def memory(neg, n, e, bits, emin, emax):
     return neg << size - 1 | ((e + frac + emax if n >> frac else 0) << frac) | n & (1 << frac) - 1
 
 
-def arithmetic(op, x, y, rc, bits=64):
-    """(result, flags with C1) of ST(0) = `x` op ST(1) = `y`, neither a NaN. fst64 and fst32 give the memory image."""
+def nan(r): return r[1] & 0x7fff == 0x7fff and r[0] << 1 & (1 << 64) - 1 != 0
+
+
+def denormal(r): return not r[1] & 0x7fff and r[0] != 0
+
+
+def other(op, x, y, rc, bits=64, unmasked=0):
+    """What `arithmetic` gives, for FPREM(1) (exponents less than 64 apart), FSCALE, FXTRACT, compares (flags alone) and
+    integer stores (the memory image)."""
+    inf, zero = (lambda r: r[1] & 0x7fff == 0x7fff), (lambda r: r[0] == 0)
+    sx, m, i = number(x)
+    sy, k, j = number(y)
+    de = DE * (denormal(x) or op in ('fprem', 'fprem1', 'fscale', 'fcom', 'fucom') and denormal(y))
+    done = lambda neg, n, e, f=0: (lambda q, e, g: (register(neg, q, e), f | g))(*(rounded(neg, n, e, 0, rc, unmasked=unmasked) if n else (0, 0, 0)))
+    if op.startswith('fist'):
+        size, chop = int(op[-2:]), op.startswith('fistt')
+        q, inexact, up = (m << i, False, False) if i >= 0 else _to_integer(sx, m, i, ZERO if chop else rc) if m else (0, False, False)
+        v = -q if sx else q
+        if inf(x) or not -1 << size - 1 <= v < 1 << size - 1: return 1 << size - 1, IE
+        return v & (1 << size) - 1, PE * inexact | C1 * up
+    if op in ('fcom', 'fucom'):
+        low = min(i, j)
+        a, b = (-1) ** sx * (m << i - low), (-1) ** sy * (k << j - low)
+        return None, de | (C3 if a == b else C0 if a < b else 0)
+    if op.startswith('fxtract'):
+        exponent = op.endswith('exponent')
+        if zero(x): return ((1 << 63, 0xffff) if exponent else x), ZE
+        if inf(x): return ((1 << 63, 0x7fff) if exponent else x), 0
+        e = m.bit_length() - 1 + i
+        return (register(int(e < 0), abs(e), 0) if exponent else (m << 64 - m.bit_length(), BIAS | sx << 15)), de
+    if op == 'fscale':
+        if inf(y): return (INDEFINITE, IE) if (inf(x) if sy else zero(x)) else (((0, sx << 15) if sy else (1 << 63, sx << 15 | 0x7fff)), de)
+        if zero(x) or inf(x): return x, de
+        n = min(k << j if j >= 0 else k >> -j, 100000)
+        at = m.bit_length() - 1 + i + (-n if sy else n)
+        for flag, beyond, value in ((OE, at > 16383 + 24576, (1 << 63, 0x7fff)), (UE, at < -16382 - 24576, (0, 0))):
+            if beyond and unmasked & flag: return (value[0], value[1] | sx << 15), flag | PE | de
+        return done(sx, m, i + (-n if sy else n), de)
+    if inf(x) or zero(y): return INDEFINITE, IE
+    if zero(x) or inf(y): return x, de
+    low = min(i, j)
+    a, b = m << i - low, k << j - low
+    q, r = divmod(a, b)
+    if op == 'fprem1' and (2 * r > b or 2 * r == b and q & 1): q, r, sx = q + 1, b - r, sx ^ 1
+    return done(sx, r, low, de | C0 * (q >> 2 & 1) | C3 * (q >> 1 & 1) | C1 * (q & 1))
+
+
+CONSTANTS = {'fldpi': lambda: (pi(200), -200), 'fldln2': lambda: (ln2(200), -200),
+             'fldl2e': lambda: ((1 << 400) // ln2(200), -200), 'fldl2t': lambda: log2_10(), 'fldlg2': lambda: ((1 << 400) // log2_10()[0], -200)}
+
+
+def log2_10():
+    """log2(10) = 3 + 2 atanh(1/9) / ln 2, as (n, e)."""
+    total, power, k = 0, (1 << 220) // 9, 0
+    while power: total, power, k = total + power // (2 * k + 1), power // 81, k + 1
+    return 3 * (1 << 200) + ((2 * total << 200) // (ln2(220))), -200
+
+
+def arithmetic(op, x, y, rc, bits=64, unmasked=0):
+    """(result, flags with C0..C3) of ST(0) = `x` op ST(1) = `y`. A store gives the memory image, a compare None."""
+    if op in CONSTANTS:
+        q, e, _ = rounded(0, *CONSTANTS[op](), 1, rc)
+        return register(0, q, e), 0
+    store, compare = op.startswith('fist') or op in ('fst64', 'fst32'), op in ('fcom', 'fucom')
+    used = (x, y) if op in ('fadd', 'fsub', 'fmul', 'fdiv', 'fprem', 'fprem1', 'fscale', 'fcom', 'fucom') else (x,)
+    nans = [r for r in used if nan(r)]
+    if nans and not op.startswith('fist'):  # SDM Vol.1 table 4-7: a quiet NaN before a signalling one, then the larger significand
+        signalling = [r for r in nans if not r[0] >> 62 & 1]
+        flags = IE if signalling or op == 'fcom' else 0
+        if compare: return None, flags | C0 | C2 | C3
+        m, se = max([r for r in nans if r not in signalling] if len(signalling) == 1 and len(nans) == 2 else nans, key=lambda r: (r[0], -r[1]))
+        m |= 1 << 62
+        if op == 'fst64': return se >> 15 << 63 | 0x7ff << 52 | m >> 11 & (1 << 52) - 1, flags
+        if op == 'fst32': return se >> 15 << 31 | 0xff << 23 | m >> 40 & (1 << 23) - 1, flags
+        return (m, se), flags
+    if nans: return 1 << int(op[-2:]) - 1, IE
+    if not (op in ('fadd', 'fsub', 'fmul', 'fdiv', 'fsqrt', 'frndint') or store and op.startswith('fst')): return other(op, x, y, rc, bits, unmasked)
     inf = lambda r: r[1] & 0x7fff == 0x7fff
     zero = lambda r: r[0] == 0
     two = op in ('fadd', 'fsub', 'fmul', 'fdiv')
     if op == 'fsub': op, y = 'fadd', (y[0], y[1] ^ 0x8000)
     a, b, sx, sy = inf(x), two and inf(y), x[1] >> 15, y[1] >> 15
-    de = DE * any(r[0] and not r[0] >> 63 for r in ((x, y) if two else (x,)))
+    de = DE * any(map(denormal, (x, y) if two else (x,)))
     if op in ('fst64', 'fst32'): de = 0
     invalid, sign = (INDEFINITE, IE), sx ^ sy
     if op == 'fadd':
@@ -76,12 +157,12 @@ def arithmetic(op, x, y, rc, bits=64):
         low = min(i, j)
         t = (-1) ** sx * (m << i - low) + (-1) ** sy * (n << j - low)
         neg = t < 0 if t else sx if sx == sy and not (m or n) else rc == DOWN
-        q, e, f = rounded(int(neg), abs(t), low, 0, rc, bits) if t else (0, 0, 0)
+        q, e, f = rounded(int(neg), abs(t), low, 0, rc, bits, unmasked=unmasked) if t else (0, 0, 0)
         return register(int(neg), q, e), f | de
     if op == 'fmul':
         if a or b: return invalid if zero(x) or zero(y) else ((INFINITY[0], INFINITY[1] | sign << 15), de)
         (_, m, i), (_, n, j) = number(x), number(y)
-        q, e, f = rounded(sign, m * n, i + j, 0, rc, bits) if m * n else (0, 0, 0)
+        q, e, f = rounded(sign, m * n, i + j, 0, rc, bits, unmasked=unmasked) if m * n else (0, 0, 0)
         return register(sign, q, e), f | de
     if op == 'fdiv':
         if a: return invalid if b else ((INFINITY[0], INFINITY[1] | sign << 15), de)
@@ -89,7 +170,7 @@ def arithmetic(op, x, y, rc, bits=64):
         if zero(y): return invalid if zero(x) else ((INFINITY[0], INFINITY[1] | sign << 15), ZE)
         (_, m, i), (_, n, j) = number(x), number(y)
         q, rest = divmod(m << 200, n)
-        q, e, f = rounded(sign, q, i - j - 200, rest != 0, rc, bits) if m else (0, 0, 0)
+        q, e, f = rounded(sign, q, i - j - 200, rest != 0, rc, bits, unmasked=unmasked) if m else (0, 0, 0)
         return register(sign, q, e), f | de
     if op == 'fsqrt':
         if zero(x): return x, 0
@@ -253,6 +334,6 @@ def error(true, r):
     n, e = true
     neg, m, j = number(r)
     v, low = -m if neg else m, min(e, j)
-    unit = abs(n).bit_length() - 64 + e
+    unit = max(abs(n).bit_length() - 64 + e, -16445)
     far = abs((v << j - low) - (n << e - low))
     return far / 2 ** (unit - low) if unit >= low else float(far * 2 ** (low - unit))

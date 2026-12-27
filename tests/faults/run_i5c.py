@@ -535,19 +535,19 @@ def x87_cases():
     out.append(case('pe-stores-then-mf', ['fninit', FLDCW, 'fld1', 'fld qword ptr [rdi + 0x100]', 'fdivp st(1), st(0)', 'fwait'],
                     cw(0x35f) + data(f64(3.0)), ('fault', 16), check=expect(fsw=0x80a0 | 7 << 11, st={7: third}, top=7)))
     # Register-destination OE: the double's masked response is stored (reduced precision: no biased exponent), OE and PE, #MF next.
-    # (Accurate mode's 80 bits hold 1e600: there an 80-bit value that overflows, with the same response.)
+    # Accurate mode: the result with its exponent adjusted by 24576 (SDM Vol.1 8.5.4, 8.5.5), here 1.0, exact.
     out.append(case('oe-register-stores-accurate', ['fninit', FLDCW, 'fld tbyte ptr [rdi + 0x100]', 'fmul st(0), st(0)', 'fwait'],
-                    cw(0x377) + data(1 << 63, 0x7f00), ('fault', 16), check=expect(fsw=0x80a8 | 7 << 11, mask=0xfdff, st={7: f64(float('inf'))})))
+                    cw(0x377) + data(1 << 63, 16383 + 12288), ('fault', 16), check=expect(fsw=0x8088 | 7 << 11, st={7: f64(1.0)})))
     out.append(case('oe-register-stores-fast', ['fninit', FLDCW, 'fld qword ptr [rdi + 0x100]', 'fmul st(0), st(0)', 'fwait'],
                     cw(0x377) + data(f64(1e300)), ('fault', 16), check=expect(fsw=0x80a8 | 7 << 11, mask=0xfdff, st={7: f64(float('inf'))})))
     # 80-bit registers: an unmasked DE of a helper instruction leaves the operands and TOP (FYL2X would pop), and an unmasked UE is
     # raised by an exact tiny result.
     out.append(case('fyl2x-denormal-de-accurate', ['fninit', FLDCW, 'fld1', 'fld tbyte ptr [rdi + 0x100]', 'fyl2x', 'fwait'], cw(0x37d) + data(1, 0),
                     ('fault', 16), check=expect(fsw=0x8082 | 6 << 11, top=6, ftw=0xc0, st={7: f64(1.0)})))
-    out.append(case('fmul-exact-tiny-ue-accurate', ['fninit', FLDCW, 'fld tbyte ptr [rdi + 0x100]', 'fmul qword ptr [rdi + 0x110]', 'fwait'],
-                    cw(0x36f) + data(1 << 63, 1, f64(0.5)), ('fault', 16), check=expect(fsw=0x8090 | 7 << 11, mask=0xfdff)))
+    out.append(case('fmul-exact-tiny-ue-accurate', ['fninit', FLDCW, 'fld tbyte ptr [rdi + 0x100]', 'fmul st(0), st(0)', 'fwait'],
+                    cw(0x36f) + data(1 << 63, 16383 - 12288), ('fault', 16), check=expect(fsw=0x8090 | 7 << 11, st={7: f64(1.0)})))
     out.append(case('fscale-exact-tiny-ue-accurate', ['fninit', FLDCW, 'fld qword ptr [rdi + 0x100]', 'fld1', 'fscale', 'fwait'],
-                    cw(0x36f) + data(f64(-16385.0)), ('fault', 16), check=expect(fsw=0x8090 | 6 << 11, mask=0xfdff)))
+                    cw(0x36f) + data(f64(-24576.0)), ('fault', 16), check=expect(fsw=0x8090 | 6 << 11, st={6: f64(1.0)})))
     # FST/FSTP m32/m64 with an unmasked OE/UE: nothing stored, no PE, C1 = 0, TOP unchanged (FSTP does not pop).
     for tag, ins, fcw_, val, fl in (('fst-m32-oe', 'fst dword ptr [rdi + 0x108]', 0x377, f64(1e300), 0x08),
                                     ('fstp-m32-oe', 'fstp dword ptr [rdi + 0x108]', 0x377, f64(1e300), 0x08),

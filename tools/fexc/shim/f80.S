@@ -163,6 +163,7 @@ BEGIN f80_mul
         orr     xD, x2, xB
         cbz     xD, 22f
         tbz     x2, #63, 9f
+        cbz     wB, 9f                  // a pseudo-denormal: DE
         add     wD, wB, #1
         tbnz    wD, #15, 9f
 22:     eor     w1, w1, w3
@@ -367,6 +368,7 @@ BEGIN f80_div
 20:     orr     xC, x0, xA              // zero divided by an ordinary number
         cbnz    xC, 9f
         tbz     x2, #63, 9f
+        cbz     wB, 9f                  // a pseudo-denormal: DE
         add     wC, wB, #1
         tbnz    wC, #15, 9f
         eor     w1, w1, w3

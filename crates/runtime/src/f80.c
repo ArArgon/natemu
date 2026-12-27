@@ -33,8 +33,36 @@ static int issnan(reg r) { return isnan80(r) && !(r.m >> 62 & 1); }
 static int isinf80(reg r) { return expo(r) == 0x7fff && !(r.m << 1); }
 static int iszero(reg r) { return !expo(r) && !r.m; }
 static int denormal(reg r) { return !expo(r) && r.m; }
-// An underflow the program unmasked is reported for an exact tiny result too (SDM Vol.1 4.9.1.5).
-static unsigned tiny(reg r, unsigned fcw) { return !(fcw >> 4 & 1) && denormal(r) && !(r.m >> 63) ? UE : 0; }
+
+static int masked(unsigned fcw, unsigned fcw_bit) { return fcw & fcw_bit; }
+enum { OM = 8, UM = 16, ADJUST = 24576 };       // FCW's masks; the exponent's bias adjustment (SDM Vol.1 8.5.4, 8.5.5)
+// Shifts the finite, nonzero `r` to a set integer bit; its biased exponent, which may be below 1. The exponent field is cleared.
+static int normalize(reg* r) {
+  const int z = __builtin_clzll(r->m), e = expo(*r) ? expo(*r) : 1 - z;
+  r->m <<= z;
+  r->s &= 0x8000;
+  return e;
+}
+// The operation 1..4 again with its result's exponent `by` higher: the result of an unmasked overflow or underflow.
+static reg adjusted(unsigned function, reg a, reg b, unsigned fcw, int by, unsigned* f) {
+  struct softfloat_state s = state(fcw);
+  int ea = a.m ? normalize(&a) : 0, eb = b.m ? normalize(&b) : 0;
+  if (function == 1) { eb += ea - 16383 + by; ea = 16383; }
+  else if (function == 4) { ea += 16383 - eb + by; eb = 16383; }
+  else {
+    // (an operand far below the other only makes the sum inexact)
+    const int top = (ea > eb ? ea : eb) + by - 200;
+    ea += by; eb += by;
+    if (ea < top) ea = top;
+    if (eb < top) eb = top;
+  }
+  if (a.m) a.s |= ea;
+  if (b.m) b.s |= eb;
+  const reg r = R(function == 1 ? extF80_mul(&s, X(a), X(b)) : function == 2 ? extF80_add(&s, X(a), X(b)) :
+                  function == 3 ? extF80_sub(&s, X(a), X(b)) : extF80_div(&s, X(a), X(b)));
+  *f = flags(&s);
+  return r;
+}
 
 // An operation of f80.S (its function number) in full generality; returns its flags. The result in out->m for an integer or
 // compare, in out->m's low bits for a stored double or float.
@@ -96,8 +124,13 @@ unsigned natemu_f80_op(unsigned function, unsigned fcw, const reg* pa, const reg
     break;
   }
   }
-  if (function <= 5) extra |= tiny(*out, fcw);
-  return flags(&s) | extra;
+  unsigned f = flags(&s);
+  if (function <= 4) {
+    // (An unmasked underflow is one for an exact tiny result too: SDM Vol.1 4.9.1.5.)
+    const unsigned e = f & OE && !masked(fcw, OM) ? OE : (f & UE || denormal(*out)) && !masked(fcw, UM) ? UE : 0;
+    if (e) { *out = adjusted(function, a, b, fcw, e == OE ? -ADJUST : ADJUST, &f); f |= e; }
+  }
+  return f | extra;
 }
 
 typedef struct {
@@ -145,13 +178,58 @@ static void trig(float128_t v, float128_t* sine, float128_t* cosine, float128_t*
   if (n & 2) *sine = neg(*sine);
   if ((n + 1) & 2) *cosine = neg(*cosine);
 }
-// The working value rounded to 80 bits by FCW.RC, always inexact unless `exact`.
-static reg pack(float128_t v, unsigned fcw, unsigned* f, int exact) {
+// A value with an exponent of any size: v * 2^e, v in [1, 2) or 0.
+typedef struct { float128_t v; int e; } wide;
+static wide W(float128_t v) {
+  wide w = {v, 0};
+  if (!(v.v[1] << 1 | v.v[0])) return w;
+  if (!(v.v[1] >> 48 & 0x7fff)) { w.v = mul(v, (float128_t){{0, (u64)(16383 + 200) << 48}}); w.e = -200; }
+  w.e += (int)(w.v.v[1] >> 48 & 0x7fff) - 16383;
+  w.v.v[1] = (w.v.v[1] & ~(0x7fffull << 48)) | 16383ull << 48;
+  return w;
+}
+static wide mulw(wide a, wide b) { wide w = W(mul(a.v, b.v)); w.e += a.e + b.e; return w; }
+static wide divw(wide a, wide b) { wide w = W(divq(a.v, b.v)); w.e += a.e - b.e; return w; }
+// w, with an exponent in the format's range, rounded to 80 bits by FCW.RC; inexact unless `exact`.
+static reg round80(wide w, unsigned fcw, unsigned* f, int exact) {
   struct softfloat_state s = state(fcw | 0x300);
-  if (!exact && !(v.v[1] << 1 | v.v[0])) v.v[0] = 1;   // below even binary128's range: the smallest value, to round and underflow
-  const reg r = R(f128_to_extF80(&s, v));
-  // (a tiny inexact result underflows even when the working value itself, its last terms already lost, converts exactly)
-  *f |= flags(&s) | (exact ? 0 : !(r.s & 0x7fff) && r.m && !(r.m >> 63) ? PE | UE : PE);
+  w.v.v[1] += (u64)w.e << 48;
+  const reg r = R(f128_to_extF80(&s, w.v));
+  *f = flags(&s) | (exact ? 0 : PE);
+  return r;
+}
+// The working value w rounded to 80 bits by FCW.RC, with its flags; an unmasked overflow or underflow adjusts the exponent.
+static reg pack(wide w, unsigned fcw, unsigned* f, int exact) {
+  const u64 sign = w.v.v[1] >> 63 << 15;
+  unsigned g = 0;
+  reg r;
+  if (!(w.v.v[1] << 1 | w.v.v[0])) return (reg){0, sign};
+  if (w.e >= -16382) {
+    if (w.e <= 16383) r = round80(w, fcw, &g, exact);
+    if (w.e > 16383 || g & OE) {
+      if (!masked(fcw, OM)) { w.e -= ADJUST; r = round80(w, fcw, &g, exact); g |= OE; }
+      else {
+        struct softfloat_state s = state(fcw | 0x300);
+        r = R(extF80_mul(&s, X((reg){1ull << 63, sign | 0x7ffe}), X((reg){1ull << 63, 0x7ffe})));
+        g = OE | PE;
+      }
+    }
+    *f |= g;
+    return r;
+  }
+  if (!masked(fcw, UM)) {
+    wide up = w;
+    up.e += ADJUST;
+    r = round80(up, fcw, &g, exact);
+    if (expo(r) - ADJUST < 1) { *f |= g | UE; return r; }       // (else it rounds up to a normal number)
+  }
+  // Below the normal numbers: the significand shifted to the denormals' place, what falls off kept in its last bit.
+  u128 m = (u128)(w.v.v[1] & 0xffffffffffffull | 1ull << 48) << 64 | w.v.v[0];
+  const int n = -16382 - w.e;
+  m = n > 113 ? 1 : m >> n | !!(m << (128 - n));
+  const wide low = {{{(u64)m, sign << 48 | (u64)(m >> 64)}}, 0};
+  r = round80(low, fcw, &g, exact);
+  *f |= g | (!exact && denormal(r) && !(r.m >> 63) ? UE : 0);
   return r;
 }
 static reg nan_of(reg a, reg b, unsigned* f) {
@@ -162,14 +240,20 @@ static reg nan_of(reg a, reg b, unsigned* f) {
 }
 static reg scale2(reg x, int64_t n, unsigned fcw, unsigned* f) {
   struct softfloat_state s = state(fcw | 0x300);
-  if (n > 40000) n = 40000;
-  if (n < -40000) n = -40000;
-  // every step but the last exact: normalise first, then one rounding multiplication
-  int64_t e = expo(x);
-  if (!e) { const int z = __builtin_clzll(x.m); x.m <<= z; e = 1 - z; }
-  e += n;
+  if (n > 100000) n = 100000;
+  if (n < -100000) n = -100000;
   const u64 sign = x.s & 0x8000;
+  int64_t e = normalize(&x) + n;
   if (e >= 1 && e < 0x7fff) return (reg){x.m, sign | e};
+  if (!masked(fcw, e < 1 ? UM : OM)) {
+    // (beyond even the adjusted exponents: infinity or 0, SDM Vol.1 8.5.4, 8.5.5)
+    const int64_t a = e < 1 ? e + ADJUST : e - ADJUST;
+    *f |= e < 1 ? UE : OE;
+    if (a >= 1 && a < 0x7fff) return (reg){x.m, sign | a};
+    *f |= PE;
+    return e < 1 ? (reg){0, sign} : (reg){1ull << 63, sign | 0x7fff};
+  }
+  // every step but the last exact: one rounding multiplication
   reg k;
   if (e >= 0x7fff) { x.s = sign | 0x7ffe; k = (reg){1ull << 63, 16383 + 100}; }
   else { if (e < -200) e = -200; x.s = sign | 1; k = (reg){1ull << 63, 16383 + e - 1}; }
@@ -177,12 +261,10 @@ static reg scale2(reg x, int64_t n, unsigned fcw, unsigned* f) {
   *f |= flags(&s);
   return r;
 }
-static void remainder(effect* e, int nearest) {
+static void remainder(effect* e, int nearest, unsigned fcw, unsigned* f) {
   reg x = e->st0, y = e->st1;
   const u64 sign = x.s & 0x8000;
-  int ex = expo(x), ey = expo(y);
-  if (!ex) { const int z = __builtin_clzll(x.m); x.m <<= z; ex = 1 - z; }
-  if (!ey) { const int z = __builtin_clzll(y.m); y.m <<= z; ey = 1 - z; }
+  const int ex = normalize(&x), ey = normalize(&y);
   int d = ex - ey, flip = 0;
   u64 q = 0, r = x.m;
   int er = ex;
@@ -209,7 +291,8 @@ static void remainder(effect* e, int nearest) {
     const int z = __builtin_clzll(r);
     int k = er - z;
     out.m = r << z;
-    if (k < 1) { out.m >>= 1 - k; k = 0; }   // exact: the operands' last places are no finer
+    if (k < 1 && !masked(fcw, UM)) { *f |= UE; k += ADJUST; }
+    else if (k < 1) { out.m >>= 1 - k; k = 0; }   // exact: the operands' last places are no finer
     out.s |= k;
   }
   e->st0 = out;
@@ -252,10 +335,10 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
     const float128_t v = Q(x);
     float128_t sine = v, cosine = v, tangent = v;
     if (!zero) trig(v, &sine, &cosine, fn == 0xf2 ? &tangent : 0);
-    if (fn == 0xfe) e->st0 = pack(sine, fcw, &f, zero);
-    else if (fn == 0xff) e->st0 = zero ? one : pack(cosine, fcw, &f, 0);
-    else if (fn == 0xf2) { e->st0 = pack(tangent, fcw, &f, zero); e->pushed = one; }
-    else { e->st0 = pack(sine, fcw, &f, zero); e->pushed = zero ? one : pack(cosine, fcw, &f, 0); }
+    if (fn == 0xfe) e->st0 = pack(W(sine), fcw, &f, zero);
+    else if (fn == 0xff) e->st0 = zero ? one : pack(W(cosine), fcw, &f, 0);
+    else if (fn == 0xf2) { e->st0 = pack(W(tangent), fcw, &f, zero); e->pushed = one; }
+    else { e->st0 = pack(W(sine), fcw, &f, zero); e->pushed = zero ? one : pack(W(cosine), fcw, &f, 0); }
     break;
   }
   case 0xf0:
@@ -269,8 +352,9 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
     if (expo(x) == 16383 && x.m == 1ull << 63) { e->st0 = (reg){1ull << 63, x.s >> 15 ? 0xbffe : 0x3fff}; break; }
     if (expo(x) < 16383 - 40) {
       const float128_t t = mul(Q(x), LN2);
-      e->st0 = pack(add(t, add(divq(mul(t, t), qi(2)), divq(mul(t, mul(t, t)), qi(6)))), fcw, &f, 0);
-    } else e->st0 = pack(add(cephes_f128_exp2l(Q(x)), qi(-1)), fcw, &f, 0);
+      const float128_t more = add(qi(1), add(divq(t, qi(2)), divq(mul(t, t), qi(6))));
+      e->st0 = pack(mulw(mulw(W(Q(x)), W(LN2)), W(more)), fcw, &f, 0);
+    } else e->st0 = pack(W(add(cephes_f128_exp2l(Q(x)), qi(-1))), fcw, &f, 0);
     break;
   case 0xf1: case 0xf9: case 0xf3: {
     e->pop = e->write1 = 1;
@@ -280,7 +364,8 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
     if (denormal(x) || denormal(y)) f |= DE;
     const unsigned ys = y.s & 0x8000, xs = x.s & 0x8000;
     if (fn == 0xf3) {
-      float128_t v;
+      wide w;
+      float128_t v = qi(0);
       int exact = 0;
       const float128_t quarter = divq(PI, qi(4));
       if (iszero(y) || (isinf80(x) && !isinf80(y))) { v = xs ? PI : qi(0); exact = !xs; }
@@ -289,24 +374,28 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
       else {
         reg ay = y;
         ay.s &= 0x7fff;
-        const float128_t t = divq(Q(ay), Q(x));
-        const int et = t.v[1] >> 48 & 0x7fff;
-        if (et < 16383 - 40 && !xs) v = add(t, divq(mul(t, mul(t, t)), qi(-3)));
-        else v = cephes_f128_atan2l(Q(ay), Q(x));
+        w = divw(W(Q(ay)), W(Q(x)));
+        if (w.e < -40 && !xs) {
+          if (w.e > -200) { const float128_t t = divq(Q(ay), Q(x)); w = mulw(w, W(add(qi(1), divq(mul(t, t), qi(-3))))); }
+          goto angle;
+        }
+        v = cephes_f128_atan2l(Q(ay), Q(x));
       }
-      v.v[1] |= (u64)ys << 48;
-      e->st1 = pack(v, fcw, &f, exact);
+      w = W(v);
+    angle:
+      w.v.v[1] |= (u64)ys << 48;
+      e->st1 = pack(w, fcw, &f, exact);
       break;
     }
     // the logarithm l; exact for a power of two
-    float128_t l;
+    wide l;
     int exact = 0, minus_infinity = 0;
     if (fn == 0xf1) {
       if (iszero(x)) minus_infinity = 1;
       else if (xs) { f = IE; e->st1 = INDEF; break; }
       else if (isinf80(x)) { if (iszero(y)) { f = IE; e->st1 = INDEF; } else e->st1 = (reg){1ull << 63, ys | 0x7fff}; break; }
-      else if (x.m == 1ull << 63 && expo(x)) { l = qi(expo(x) - 16383); exact = 1; }
-      else l = cephes_f128_log2l(Q(x));
+      else if (!(x.m & x.m - 1)) { reg p = x; l = W(qi(normalize(&p) - 16383)); exact = 1; }
+      else l = W(cephes_f128_log2l(Q(x)));
     } else {
       if (iszero(x)) { if (isinf80(y)) { f = IE; e->st1 = INDEF; } else e->st1 = (reg){0, xs ^ ys}; break; }
       if (xs && expo(x) == 16383 && x.m == 1ull << 63) minus_infinity = 1;
@@ -314,20 +403,20 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
       else if (isinf80(x)) { if (iszero(y)) { f = IE; e->st1 = INDEF; } else e->st1 = (reg){1ull << 63, ys | 0x7fff}; break; }
       else if (expo(x) < 16383 - 40) {
         const float128_t v = Q(x);
-        l = mul(mul(v, LOG2E), add(qi(1), add(divq(v, qi(-2)), divq(mul(v, v), qi(3)))));
-      } else l = cephes_f128_log2l(add(Q(x), qi(1)));
+        l = mulw(mulw(W(v), W(LOG2E)), W(add(qi(1), add(divq(v, qi(-2)), divq(mul(v, v), qi(3))))));
+      } else l = W(cephes_f128_log2l(add(Q(x), qi(1))));
     }
     if (minus_infinity) {
       if (iszero(y)) { f = IE; e->st1 = INDEF; break; }
-      if (!isinf80(y)) f |= ZE;
+      if (!isinf80(y)) f = ZE;                          // (and no DE beside it: SDM Vol.1 4.9.2)
       e->st1 = (reg){1ull << 63, (ys ^ 0x8000) | 0x7fff};
       break;
     }
-    const int lzero = !((l.v[1] << 1) | l.v[0]);
-    const unsigned ls = l.v[1] >> 63 << 15;
+    const int lzero = !((l.v.v[1] << 1) | l.v.v[0]);
+    const unsigned ls = l.v.v[1] >> 63 << 15;
     if (isinf80(y)) { if (lzero) { f = IE; e->st1 = INDEF; } else e->st1 = (reg){1ull << 63, (ys ^ ls) | 0x7fff}; break; }
     if (iszero(y) || lzero) { e->st1 = (reg){0, ys ^ ls}; break; }
-    e->st1 = pack(mul(Q(y), l), fcw, &f, exact);
+    e->st1 = pack(mulw(W(Q(y)), l), fcw, &f, exact);
     break;
   }
   case 0xfd: case 0xf8: case 0xf5: {
@@ -339,7 +428,7 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
     if (denormal(x) || denormal(y)) f |= DE;
     if (fn != 0xfd) {
       if (isinf80(x) || iszero(y)) { f = IE; e->st0 = INDEF; }
-      else if (!isinf80(y) && !iszero(x)) remainder(e, fn == 0xf5);
+      else if (!isinf80(y) && !iszero(x)) remainder(e, fn == 0xf5, fcw, &f);
       break;
     }
     if (isinf80(y)) {
@@ -349,17 +438,14 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
       else e->st0 = (reg){1ull << 63, (x.s & 0x8000) | 0x7fff};
       break;
     }
-    if (iszero(x) || isinf80(x) || expo(y) < 16383) break;
+    if (iszero(x) || isinf80(x)) break;
     const int k = expo(y) - 16383;
-    int64_t n = k > 20 ? 1 << 20 : (int64_t)(y.m >> (63 - k));
+    int64_t n = k < 0 ? 0 : k > 20 ? 1 << 20 : (int64_t)(y.m >> (63 - k));
     e->st0 = scale2(x, y.s >> 15 ? -n : n, fcw, &f);
     break;
   }
   default: return 0;
   }
-  if (e->write0) f |= tiny(e->st0, fcw);
-  if (e->write1) f |= tiny(e->st1, fcw);
-  if (e->push) f |= tiny(e->pushed, fcw);
   e->flags = f;
   return 1;
 }

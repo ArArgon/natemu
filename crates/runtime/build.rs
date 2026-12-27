@@ -1,15 +1,19 @@
-//! 80-bit x87 (prototype): SoftFloat and the 128-bit cephes functions of the FEX tree, with `src/f80.c`, for the resident.
+//! 80-bit x87: SoftFloat and the 128-bit cephes functions of the FEX tree, with `src/f80.c`, for the resident. The tree is
+//! third_party/FEX, or the folder NATEMU_FEX names: the test framework builds from copies whose third_party/FEX is empty.
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     let here = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let external = here.join("../../third_party/FEX/External");
+    let external = env::var("NATEMU_FEX").map_or(here.join("../../third_party/FEX"), PathBuf::from).join("External");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=src/f80.c");
+    println!("cargo:rerun-if-changed=src/f80.c\ncargo:rerun-if-env-changed=NATEMU_FEX");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "none" {
         return;
     }
-    let list = fs::read_to_string(external.join("SoftFloat-3e/CMakeLists.txt")).expect("third_party/FEX is not checked out");
+    for d in ["SoftFloat-3e", "cephes"] {
+        println!("cargo:rerun-if-changed={}", external.join(d).display());
+    }
+    let list = fs::read_to_string(external.join("SoftFloat-3e/CMakeLists.txt")).expect("no FEX sources: git submodule update --init --depth 1 third_party/FEX");
     let mut sources = vec![here.join("src/f80.c")];
     for w in list.split_whitespace().filter(|w| w.starts_with("src/") && w.ends_with(".c") && !["f128_to_f16.c", "f128_mulAdd.c", "f128_to_ui32.c"].iter().any(|x| w.ends_with(x))) {
         sources.push(external.join("SoftFloat-3e").join(w));
