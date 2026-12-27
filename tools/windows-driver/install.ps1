@@ -1,0 +1,68 @@
+# install.ps1 [-Yes]: natemu's 3D graphics driver for Windows 10 (64 bit), from this disc.
+# First run: checks, asks, turns on test signing and one registry value, restarts, then goes on by itself after the next sign-in.
+param([switch]$Yes, [switch]$Resumed)
+$ErrorActionPreference = 'Stop'
+$me = $MyInvocation.MyCommand.Path; $src = Join-Path (Split-Path $me) 'driver'
+$work = "$env:ProgramData\natemu-3d"; $task = 'natemu 3D driver setup'; $subject = 'CN=natemu 3D driver (made on this PC)'
+$gfx = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+if (-not $admin) {
+    $a = "-NoProfile -ExecutionPolicy Bypass -File `"$me`""; if ($Yes) { $a += ' -Yes' }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList $a; exit
+}
+New-Item -ItemType Directory -Force $work | Out-Null
+Start-Transcript -Append "$work\install.log" | Out-Null
+function Done($code, $text) { Write-Host $text; Stop-Transcript | Out-Null; if (-not $Yes) { Read-Host 'Press Enter to close' }; exit $code }
+function Native { $c = $args[0]; $r = $args[1..($args.Count - 1)]; $o = & $c $r 2>&1 | Out-String; Write-Host "$c $r -> $LASTEXITCODE`n$o"; return $LASTEXITCODE }
+function Restart { Write-Host 'Windows restarts now.'; Stop-Transcript | Out-Null; & shutdown.exe /r /t 5; exit 0 }
+
+try {
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    $v = [Environment]::OSVersion.Version
+    if ($v.Build -lt 16299 -or $v.Build -ge 22000 -or -not [Environment]::Is64BitOperatingSystem) { Done 1 "This driver is for Windows 10, 64 bit, version 1709 or newer; this is build $($v.Build)." }
+    $sb = $false; try { $sb = Confirm-SecureBootUEFI } catch { }      # throws where the firmware has no Secure Boot
+    if ($sb) { Done 1 'Secure Boot is on. Windows then refuses this driver. Turn Secure Boot off in the firmware settings and run this again.' }
+
+    # what the running Windows was started with, not what bcdedit is set to for the next start
+    $testing = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -match 'TESTSIGNING'
+    $value = (Get-ItemProperty $gfx -ErrorAction SilentlyContinue).DisablePagingContextGpuVa -eq 1
+    Write-Host "build $($v.Build), test signing $testing, registry value $value, resumed $Resumed"
+    if (-not $testing -or -not $value) {
+        if ($Resumed) { Done 1 'Test signing is still off after the restart. No driver was installed.' }
+        if (-not $Yes) {
+            Write-Host "This turns on Windows' test-signing mode, which lets Windows load drivers that Microsoft did not sign.`nThat lowers the security of this Windows. Windows restarts twice."
+            if ((Read-Host 'Go on? (y/n)') -notmatch '^y') { Done 1 'Nothing was changed.' }
+        }
+        if ((Native bcdedit.exe /set testsigning on) -ne 0) { Done 1 'Test signing could not be turned on.' }
+        # before the driver goes in: without it Windows ended on its Recovery screen
+        New-ItemProperty $gfx -Name DisablePagingContextGpuVa -PropertyType DWord -Value 1 -Force | Out-Null
+        $act = New-ScheduledTaskAction -Execute powershell.exe -Argument ("-NoProfile -ExecutionPolicy Bypass -File `"$me`" -Resumed" + $(if ($Yes) { ' -Yes' }))
+        $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        Register-ScheduledTask -TaskName $task -Action $act -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $who) `
+            -Principal (New-ScheduledTaskPrincipal -UserId $who -LogonType Interactive -RunLevel Highest) `
+            -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) | Out-Null
+        Restart
+    }
+
+    # a copy that can be signed (the disc cannot be written)
+    $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; Copy-Item -Recurse $src $pkg
+    Get-ChildItem $pkg | ForEach-Object { $_.IsReadOnly = $false }
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(20)
+    foreach ($s in 'Root', 'TrustedPublisher') {
+        $t = New-Object Security.Cryptography.X509Certificates.X509Store $s, 'LocalMachine'; $t.Open('ReadWrite')
+        $t.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 @(, $cert.RawData))); $t.Close()
+    }
+    foreach ($f in 'viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vgpusrv.exe', 'viogpuap.exe') {
+        $r = Set-AuthenticodeSignature "$pkg\$f" $cert -HashAlgorithm SHA256; Write-Host "$f signature: $($r.Status)"; if ($r.Status -ne 'Valid') { Done 1 $r.StatusMessage }
+    }
+    New-FileCatalog -Path $pkg -CatalogFilePath "$work\viogpu3d.cat" -CatalogVersion 2.0 | Out-Null
+    Move-Item -Force "$work\viogpu3d.cat" "$pkg\viogpu3d.cat"
+    $r = Set-AuthenticodeSignature "$pkg\viogpu3d.cat" $cert -HashAlgorithm SHA256; Write-Host "viogpu3d.cat signature: $($r.Status)"; if ($r.Status -ne 'Valid') { Done 1 $r.StatusMessage }
+    Remove-Item "Cert:\LocalMachine\My\$($cert.Thumbprint)" -DeleteKey      # nothing else can be signed with it
+
+    $e = Native pnputil.exe /add-driver "$pkg\viogpu3d.inf" /install
+    if ($e -notin 0, 3010, 259) { Done 1 "Windows refused the driver (pnputil $e). See $work\install.log." }
+    if ($e -eq 259) { Done 0 'Windows kept the driver it has: it is this version or a newer one.' }
+    Restart
+} catch { Write-Host ($_ | Out-String); Done 1 "The setup failed. See $work\install.log." }

@@ -1,0 +1,28 @@
+// std::list as far as the two helper programs use it, for the reason <string> gives.
+#pragma once
+namespace std {
+template <class T> class list {
+    struct node { node *next, *prev; T v; };
+    node *first = nullptr, *last = nullptr;
+  public:
+    struct iterator {
+        node *at;
+        T &operator*() const { return at->v; }
+        iterator &operator++() { at = at->next; return *this; }
+        iterator operator++(int) { iterator o = *this; at = at->next; return o; }
+        bool operator!=(const iterator &o) const { return at != o.at; }
+        bool operator==(const iterator &o) const { return at == o.at; }
+    };
+    iterator begin() { return {first}; }
+    iterator end() { return {nullptr}; }
+    bool empty() const { return !first; }
+    void push_back(const T &v) { node *n = new node{nullptr, last, v}; (last ? last->next : first) = n; last = n; }
+    void erase(iterator i) {
+        node *n = i.at; (n->prev ? n->prev->next : first) = n->next; (n->next ? n->next->prev : last) = n->prev; delete n;
+    }
+    void clear() { while (first) erase(begin()); }
+    list() {}
+    list(const list &) = delete;
+    ~list() { clear(); }
+};
+}
