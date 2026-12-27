@@ -12,9 +12,10 @@ import platform
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     import boot_files
@@ -311,7 +312,7 @@ def toolkit_version(framework: Path) -> Optional[str]:
             text = str(plistlib.load(f)["CFBundleShortVersionString"])
     except (OSError, KeyError, TypeError, ValueError, plistlib.InvalidFileException):
         return None
-    if not (framework / "D3DMetal").is_file() or not re.match(r"\d+\.", text):
+    if not os.path.isfile(framework / "D3DMetal") or not re.match(r"\d+\.", text):
         return None
     return re.sub(r"b(\d+)$", r" beta \1", text)
 
@@ -321,28 +322,37 @@ def toolkit_warning(version: str) -> str:
     return f"natemu is tested with 3.0. {version} is not supported and {fails} have rendering issues and crashes."
 
 
+def _file_item(label: str, group: str, setting: str, path: str, why: str, link: str, problem: Callable[[Path], Optional[str]]) -> CheckItem:
+    """A file the user downloads. `why`: what to say when none is chosen; problem(path): what is wrong with it, or None."""
+    try:
+        wrong = why if not path else problem(Path(path)) if stat.S_ISREG(os.stat(path).st_mode) else f"{path}: not a file"
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        wrong = f"{path}: no such file"
+    except OSError as exc:     # macOS may also keep a terminal out of the Downloads folder
+        wrong = f"{path}: cannot be read: {exc.strerror}"
+    return CheckItem(label, not wrong, wrong or path, group, hint=f"Download {link}\n      then: tools/workspace config {setting}=PATH", setting=setting)
+
+
+def _not_virtio_win(path: Path) -> Optional[str]:
+    with open(path, "rb") as f:
+        f.seek(0x8000)
+        volume = f.read(84)
+    size = int.from_bytes(volume[80:84], "little") * 2048     # what the disc says it holds
+    if volume[1:6] != b"CD001" or path.stat().st_size < size:
+        return f"{path}: not an ISO file, or not all of it"
+    return None if volume[40:72].lower().startswith(b"virtio-win") else f"{path}: an ISO, but not virtio-win's"
+
+
+def virtio_item(path: str) -> CheckItem:
+    """The disc with the drivers for Windows; "" when the user has not chosen one."""
+    return _file_item("virtio drivers (virtio-win.iso)", "windows", "files.virtio_iso", path,
+                      "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", VIRTIO_WIN, _not_virtio_win)
+
+
 def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Sequence[str], toolkit: Optional[Path], macos: str) -> List[CheckItem]:
     """What Windows guests and these Direct3D routes need. `packages`: Microsoft's, from the driver's pins.toml; `toolkit`: the copy the
-    workspace has, for when the user's own is gone. A few file reads and one short command: the pages run it at every change."""
-    items: List[CheckItem] = []
-
-    def file(label: str, group: str, setting: str, why: str, link: str, problem) -> None:
-        """A file the user downloads. problem(path): what is wrong with it, or None."""
-        hint = f"Download {link}\n      then: tools/workspace config {setting}=PATH"
-        path = settings[setting]
-        wrong = why if not path else f"{path}: no such file" if not Path(path).is_file() else problem(Path(path))
-        items.append(CheckItem(label, not wrong, wrong or path, group, hint=hint, setting=setting))
-
-    def not_iso(path: Path) -> Optional[str]:
-        with open(path, "rb") as f:
-            f.seek(0x8000)
-            volume = f.read(72)
-        if volume[1:6] != b"CD001":
-            return f"{path}: not an ISO file, or not all of it"
-        return None if volume[40:].lower().startswith(b"virtio-win") else f"{path}: an ISO, but not virtio-win's"
-
-    file("virtio drivers (virtio-win.iso)", "windows", "files.virtio_iso",
-         "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", VIRTIO_WIN, not_iso)
+    workspace has, to use when the settings' own is gone. A few file reads and one short command: the pages run it at every change."""
+    items = [virtio_item(settings["files.virtio_iso"])]
     if not routes:
         return items
 
@@ -359,8 +369,10 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
             st = path.stat()
             same = _sha512(str(path), st.st_size, st.st_mtime_ns) == package["sha512"]
             return None if same else f"{path}: not version {package['version']} of {package['name']}, or damaged"
-        file(f"Microsoft's {key.upper()} package", "driver", f"files.microsoft_{key}", f"not chosen; {package['name']} {package['version']}",
-             f"https://www.nuget.org/packages/{package['name']}/{package['version']} (\"Download package\"; Microsoft's licence applies)", other)
+        items.append(_file_item(
+            f"Microsoft's {key.upper()} package", "driver", f"files.microsoft_{key}", settings[f"files.microsoft_{key}"],
+            f"not chosen; {package['name']} {package['version']}",
+            f"https://www.nuget.org/packages/{package['name']}/{package['version']} (\"Download package\"; Microsoft's licence applies)", other))
     if "dxmt" in routes:
         formula("llvm@15", "dxmt", "DXMT is built with it")
     if "d3dmetal" in routes:
@@ -373,7 +385,7 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
 
 def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
     chosen = settings["files.apple_toolkit"]
-    path = Path(chosen) if chosen and (Path(chosen).exists() or not copy) else copy
+    path = copy if copy and not os.path.exists(chosen) else Path(chosen) if chosen else None
     item = CheckItem("Apple's D3DMetal.framework", False, "not chosen; it is in Apple's Game Porting Toolkit, version 3.0", "d3dmetal", setting="files.apple_toolkit",
                      hint=f"Download the toolkit from {APPLE_TOOLKIT}, open it and agree to Apple's licence\n"
                           "      then: tools/workspace config files.apple_toolkit=PATH/D3DMetal.framework")
@@ -382,7 +394,7 @@ def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
     version = toolkit_version(path)
     signed = version and query(["codesign", "--verify", "--strict", "-R=anchor apple", str(path)], time.monotonic() + QUERY_BUDGET)[1]
     if not version:
-        item.detail = f"{path}: " + ("not Apple's D3DMetal.framework" if path.exists() else "no such folder")
+        item.detail = f"{path}: " + (_no_access(path / "Resources" / "Info.plist") or ("not Apple's D3DMetal.framework" if path.exists() else "no such folder"))
     elif int(version.split(".")[0]) < 3:
         item.detail = f"{path}: version {version} is too old; natemu needs 3.0 or later"
     elif signed and signed != NO_ANSWER:
@@ -394,4 +406,18 @@ def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
     else:
         item.confirm, item.detail = version, toolkit_warning(version)
         item.hint = f"Use 3.0, or at your own risk: tools/workspace config graphics.unsupported_toolkit='{version}'"
+    if item.ok and path == copy:     # a warning, so that the page says it too
+        item.detail = f"{chosen + ' is gone' if chosen else 'not chosen'}; using the copy in the workspace, {item.detail if item.warn else version}"
+        item.warn, item.hint = True, None
     return item
+
+
+def _no_access(path: Path) -> Optional[str]:
+    """Why macOS does not let this file be read; None when that is not what is wrong with it."""
+    try:
+        path.open("rb").close()
+    except PermissionError as exc:
+        return f"cannot be read: {exc.strerror}"
+    except OSError:
+        pass
+    return None

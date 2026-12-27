@@ -76,9 +76,9 @@ def _config(repo: Path, ws: Path, args: argparse.Namespace) -> None:
 
 
 def _check_files(repo: Path, ws: Path, settings: dict) -> None:
-    """Refuse a file that is not the right one before it is saved. A version of Apple's toolkit that natemu does not support is asked about."""
+    """Refuse a file that is not there or not the right one before it is saved. A version of Apple's toolkit that natemu does not support is asked about."""
     everything = {**setup_lib.read_settings(ws), **settings, "graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
-    for item in setup_lib.check_windows(repo, ws, everything):
+    for item in setup_lib.check_windows(repo, None, everything):
         if not settings.get(item.setting) or item.ok:
             continue
         if not item.confirm:

@@ -567,7 +567,7 @@ def user_file(key: str, text: str) -> str:
         return ""
     path = Path(text.strip()).expanduser().resolve()
     inside = path / "D3DMetal.framework"     # the folder that holds it, as Apple's disk image shows it
-    return str(inside if key == "files.apple_toolkit" and inside.is_dir() else path)
+    return str(inside if key == "files.apple_toolkit" and os.path.isdir(inside) else path)
 
 
 def parse_settings(texts: Sequence[str]) -> Dict[str, Any]:
@@ -645,11 +645,12 @@ def _codesign_natemu(repo: Path, binary: Path) -> None:
 
 
 def check_windows(repo: Path, workspace: Optional[Path], settings: Dict[str, Any]) -> List[check_setup.CheckItem]:
-    """What these settings need for Windows guests."""
+    """What these settings need for Windows guests. Without `workspace`, or for another toolkit than the one it has saved, the user's own must be there."""
     if not settings["windows.enabled"]:
         return []
     packages = _load_file(repo / "tools" / "windows-driver" / "pins.toml").get("packages", {})
-    copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework" if workspace else None
+    saved = workspace and settings["files.apple_toolkit"] == read_settings(workspace)["files.apple_toolkit"]
+    copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework" if saved else None
     return check_setup.check_windows(settings, packages, direct3d_routes(settings), copy if copy and copy.is_dir() else None, check_setup.macos_version())
 
 
@@ -817,7 +818,7 @@ def _toolkit(workspace: Path) -> Path:
     """The user's copy of Apple's framework, or the workspace's when that is gone, such as a disk image that is no longer open."""
     given = read_settings(workspace)["files.apple_toolkit"]
     copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework"
-    return Path(given) if given and Path(given).exists() or not copy.is_dir() else copy
+    return Path(given) if os.path.exists(given) or not copy.is_dir() else copy
 
 
 def _part_key(repo: Path, workspace: Path, name: str) -> Optional[str]:

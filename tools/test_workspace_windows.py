@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import os
 from pathlib import Path
 import plistlib
 import tempfile
@@ -54,7 +55,9 @@ class WindowsTests(unittest.TestCase):
 
     def toolkit(self, version):
         folder = self.tmp / f"toolkit {version}" / "D3DMetal.framework"
-        (folder / "Resources").mkdir(parents=True, exist_ok=True)
+        if folder.parent.exists():     # made before, and maybe changed since
+            return folder
+        (folder / "Resources").mkdir(parents=True)
         (folder / "D3DMetal").write_bytes(b"code")
         (folder / "Resources/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
         return folder
@@ -127,6 +130,27 @@ class WindowsTests(unittest.TestCase):
         self.wdk.write_bytes(b"wdk, cut")
         self.assertFalse(self.items()["Microsoft's WDK package"].ok, "the file changed at the same path")
 
+        header = bytes(0x8001) + b"CD001" + bytes(34) + b"virtio-win-0.1.285".ljust(40, b"\0") + (20).to_bytes(4, "little")
+        for size, good in ((20 * 2048, True), (20 * 2048 - 1, False)):
+            iso = self.file("download.iso", header.ljust(size, b"\0"))
+            self.assertEqual(self.items(files__virtio_iso=str(iso))["virtio drivers (virtio-win.iso)"].ok, good, size)
+        self.assertIn("not all of it", self.run_tool("config", f"files.virtio_iso={iso}")[2])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_a_file_that_cannot_be_read_is_a_cross(self):
+        toolkit, closed = self.toolkit("3.0"), self.tmp / "closed"
+        closed.mkdir()
+        hidden = closed / "virtio-win.iso"
+        hidden.write_bytes(self.iso.read_bytes())
+        for path in (self.iso, self.wdk, toolkit / "Resources/Info.plist", closed):
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o700)
+        items = self.items()
+        for label, path in (("virtio drivers (virtio-win.iso)", self.iso), ("Microsoft's WDK package", self.wdk), ("Apple's D3DMetal.framework", toolkit)):
+            self.assertEqual((items[label].ok, items[label].detail), (False, f"{path}: cannot be read: Permission denied"))
+        for key, path in (("virtio_iso", self.iso), ("virtio_iso", hidden), ("apple_toolkit", toolkit), ("apple_toolkit", closed)):
+            rc, _, err = self.run_tool("config", f"files.{key}={path}")
+            self.assertEqual((rc, "cannot be read: Permission denied" in err), (1, True), (path, err))
     def test_the_versions_of_apples_toolkit(self):
         def state(version, yes=""):
             i = self.items(files__apple_toolkit=str(self.toolkit(version)), graphics__unsupported_toolkit=yes)["Apple's D3DMetal.framework"]
@@ -213,6 +237,12 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(self.build(keys)[:2], (None, []))
         self.assertIn(("key", "d3dmetal", copy), self.asked)
 
+        item = self.items()["Apple's D3DMetal.framework"]
+        self.assertEqual((item.ok, item.detail), (True, f"{given} is gone; using the copy in the workspace, 3.0"))
+        self.assertFalse(self.items(files__apple_toolkit="/typo/D3DMetal.framework")["Apple's D3DMetal.framework"].ok, "the copy is not what was named")
+        for path in ("/typo/D3DMetal.framework", given):
+            rc, _, err = self.run_tool("config", f"files.apple_toolkit={path}")
+            self.assertEqual((rc, "no such folder" in err), (1, True), err)
     def test_a_failed_part_keeps_the_old_one_and_the_others_go_on(self):
         setup_lib.write_settings(self.ws, self.settings())
         keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
