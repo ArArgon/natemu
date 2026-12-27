@@ -27,8 +27,6 @@
 use super::segments::{Exception, address, linear, operand_range, span::Span};
 use super::*;
 
-use natemu_abi::x87::{f80_int, int_f80};
-
 const NM: Exception = [7, 0, 0];
 /// The legacy region bytes the processor writes, the XSAVE header and the AVX component (offset and size, CPUID.0DH.2).
 const LEGACY: usize = 416;

@@ -14321,7 +14321,8 @@ mod tests {
             if !fcw & 0x3f == 0 {
                 return 0;
             }
-            let x87 = 1 << 1 | 1 << 2 | [0, 2, 1, 3][(fcw >> 10 & 3) as usize] << 22;
+            // (And without NEP since x87 registers hold an exact integer in their upper half: never MXCSR's word.)
+            let x87 = 1 << 1 | [0, 2, 1, 3][(fcw >> 10 & 3) as usize] << 22;
             if x87 == fpcr(mxcsr) { 0 } else { x87 }
         }
         pub const fn mxcsr_flags(fpsr: u64, mxcsr: u64) -> u64 {

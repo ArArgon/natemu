@@ -8064,7 +8064,6 @@ struct BankSite {
     cf_inverted: bool,
     x87: Option<object::X87Map>,
     avx_high: Option<object::AvxHighMap>,
-    integer_reg: Option<u8>,
 }
 
 impl BankSite {

@@ -8980,17 +8980,13 @@ mod tests {
         }
         // An unmasked x87 exception keeps the per-operation wrapper and its keyed word, as before.
         let unmasked = FCW_INIT & !1;
-        assert_eq!(x87_fpcr(unmasked, MXCSR_RESET, false, 0), 0);
-        for rc in 0..4u64 {
-            assert_eq!(x87_fpcr(unmasked | rc << 10, MXCSR_RESET | rc << 13, false, 0), 0);
-            assert_eq!(
-                x87_fpcr(unmasked | rc << 10, MXCSR_RESET | (rc ^ 1) << 13, false, 0),
-                fpcr(MXCSR_RESET | rc << 13, false)
-            );
+        // With AFP it always is another word than MXCSR's: AH alone, no NEP (an x87 result clears the rest of its register).
+        for (rc, rmode) in [(0u64, 0u64), (1, 2), (2, 1), (3, 3)] {
+            for mxcsr in [MXCSR_RESET | rc << 13, MXCSR_RESET | (rc ^ 1) << 13, MXCSR_RESET | 1 << 15, MXCSR_RESET | MXCSR_DAZ] {
+                assert_eq!(x87_fpcr(unmasked | rc << 10, mxcsr, false, 0), 1 << 1 | rmode << 22);
+                assert_eq!(x87_fpcr((unmasked | rc << 10) & !0x300, mxcsr, false, 0), 1 << 1 | rmode << 22); // (precision control: none)
+            }
         }
-        assert_eq!(x87_fpcr(unmasked, MXCSR_RESET | 1 << 15, false, 0), fpcr(MXCSR_RESET, false)); // FTZ
-        assert_eq!(x87_fpcr(unmasked, MXCSR_RESET | MXCSR_DAZ, false, 0), fpcr(MXCSR_RESET, false));
-        assert_eq!(x87_fpcr(unmasked & !0x300, MXCSR_RESET, false, 0), 0); // precision control has no FPCR effect (doubles throughout)
     }
 
     /// AFP fallback chunks 1 and 3a: without AFP no AFP bit (AH 1, NEP 2, FIZ 0) is ever written: FPCR holds RMode and FZ only,
@@ -9175,7 +9171,8 @@ mod tests {
         c.mxcsr &= !(1 << 12);
         assert_eq!(c.code_context(), masked | 32 << 18);
         c.fcw = 0x37e;
-        assert_eq!(c.code_context(), masked | 32 << 18 | 1 << 24);
+        // (and with AFP the x87 word, which never is MXCSR's: NEP)
+        assert_eq!(c.code_context(), masked | 32 << 18 | 1 << 24 | 1 << 14);
         assert_eq!(
             (fpsr_bits(0x3f), fpsr_bits(2), fpsr_bits(4)),
             (0x9f, 0x80, 2)

@@ -654,6 +654,20 @@ mod tests {
         assert_eq!(f80_int(0x4000_0000_0000_0001, 16383 + 63), None);
     }
     #[test]
+    fn exact_values_beside_a_double() {
+        for d in [0u64, 1 << 63, (2.0f64).to_bits(), (-2.0f64).to_bits(), 0x7ff0 << 48, 0xfff8 << 48] {
+            assert_eq!(Exact::of(d, 0), Exact::Double);
+            for n in 0..8 {
+                assert_eq!(Exact::of(d, Exact::Wide(n).bits(d)), Exact::Wide(n));
+            }
+        }
+        for i in [1i64, -1, 5, -8, i64::MAX, i64::MIN, (1 << 53) + 1] {
+            for d in [(i as f64).to_bits(), from_f80(int_f80(i as u64).0, int_f80(i as u64).1, 3)] {
+                assert_eq!(Exact::of(d, i as u64), Exact::Integer(i as u64));
+            }
+        }
+    }
+    #[test]
     fn f80_conversions() {
         for d in [
             0u64,
