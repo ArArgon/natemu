@@ -143,7 +143,7 @@ def judge(name, count, out):
         if op in TRUE:
             e = x87.error(x87.true_value(op, x, y), (m, se)) if se & 0x7fff != 0x7fff else float('inf')
             worst = max(worst, e)
-            want = x87.DE * (x87.denormal(x) or op in ('fpatan', 'fyl2x', 'fyl2xp1') and x87.denormal(y)) | x87.UE * (x87.denormal((m, se)) and not m >> 63) | x87.PE
+            want = x87.DE * (x87.denormal(x) or op in ('fpatan', 'fyl2x', 'fyl2xp1') and x87.denormal(y)) | x87.UE * (not se & 0x7fff and not m >> 63) | x87.PE
             if op == 'fyl2x' and not x[0] & x[0] - 1: sw |= x87.PE         # (a power of two: may be exact)
             if e > LIMIT[rc != 0] or sw & 0x3f != want: problems.append(f'{where}: {e:.4f} units from the true value')
             continue
