@@ -61,5 +61,6 @@ interpreter) and UEFI (stock OVMF on the i440FX board with fw_cfg, the table loa
 ## Floating point
 
 Floating point is FEX's translation. Fast mode is exact for SSE and AVX on M4 (FEAT_AFP); on M1 and M2 a documented list of corner cases
-differs. `--fp accurate` traps those in the resident and corrects them. x87 registers are 64-bit doubles on every Mac.
+differs. `--fp accurate` traps those in the resident and corrects them. x87 registers are 64-bit doubles in fast mode and
+80-bit values in accurate mode, on every Mac.
 See [floating point](floating-point.md) and the user-facing [guide](../guide/floating-point.md).

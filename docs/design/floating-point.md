@@ -56,7 +56,12 @@ everything, and these are the differences from hardware measured with Debian's i
 
 - A computation whose intermediate result leaves the double's range or precision but fits the x87's sets the flags a
   double computation sets (UE, OE, PE) where hardware, working in 80 bits, sets none until the value is stored. Loading a
-  64-bit integer above 2^53 sets PE at the load; hardware sets it when the value is rounded, and not for a copy.
+  64-bit integer above 2^53 sets PE at the load; hardware sets it when the value is rounded, and not for a copy (with PE
+  unmasked, #MF follows at the next waiting x87 instruction). An 80-bit value loaded from memory is rounded without a flag, so
+  storing it as a `double` sets no PE, OE or UE, and an unmasked one does not fault.
+- An MMX register in a saved state (FXSAVE, XSAVE, FNSAVE) is its bits read as a `double` and widened to 80 bits, not the bits
+  under exponent FFFFH. natemu's own save and restore gives the bits back; a debugger that reads them, or an image made
+  elsewhere, does not.
 
 **Copies are exact.** Programs also move data through the x87 without computing: gcc's 64-bit atomics on i686 and old
 `memcpy` loops use FILD m64 and FISTP m64, and `long double` variables FLD and FSTP m80. Beside its double each register keeps
@@ -70,7 +75,11 @@ image does not tell how the value was rounded when it was loaded. A program that
 double of an integer above 2^53, or of a wider 80-bit value, move by one unit in the last place at a task switch. Tested by
 `tests/fp/run_x87_copies.py`.
 
-Ordinary double arithmetic, casts to integers, the four rounding modes, comparisons, exception flags, and saving and
+**In both modes** C1 does not report that an inexact result was rounded up (SDM Vol. 1, 8.1.3.3), and the last instruction and
+data pointers and the opcode (8.1.8, 8.1.9) are stored as 0 and ignored by a restore: either would cost something at every x87
+instruction.
+
+Otherwise ordinary double arithmetic, casts to integers, the four rounding modes, comparisons, exception flags, and saving and
 restoring the x87 state (signal frames included) match hardware, apart from the items in the next section and, in fast
 mode on a Mac without FEAT_AFP, the two x87 items in the list above.
 
@@ -91,7 +100,7 @@ floating-point unit reports flags, and both were measured against a real x86 pro
   instead of taking the CPU's flag, which was measured at 55 to 85% more time on x87-heavy code
   (M2 fast-x87 findings, retired), so it stays.
 
-The complete list of fast mode's x87 deviations is therefore: `x87-doubles` everywhere; `x87-register-de` on Macs with FEAT_AFP;
+The complete list of fast mode's x87 deviations is therefore: `x87-doubles`, C1 and the pointers everywhere; `x87-register-de` on Macs with FEAT_AFP;
 `x87-band-ue-flag` on Macs without it; and there `x87-nan-results` and `masked-x87-de`.
 
 
@@ -107,12 +116,12 @@ default because fixing only the underflow or only the NaN cases always-on cost +
 conversions are inline integer code for ordinary numbers (`tools/fexc/shim/f80.S`, `f80r.S`; 32-bit code keeps the values in
 general registers between instructions). Everything else calls the resident (`svc #F80`, `crates/runtime/src/f80.c`, SoftFloat and
 128-bit cephes): denormals, infinities, NaNs, a rounding or precision control other than the usual one, FRNDINT, and the
-transcendental instructions. Results and flags of the arithmetic are the hardware's, bit for bit; the transcendental ones are
-within the 1 unit in the last place that Intel's manual allows, but not always the same bit as a given processor, and FSIN, FCOS,
+transcendental instructions. The measure is Intel's manual (owner, December 26, 2026), not a given processor. Results and flags
+of the arithmetic are the manual's, bit for bit, those of an unmasked overflow or underflow (an exponent adjusted by 24576)
+included; the transcendental results are within the 1 unit in the last place it allows, and FSIN, FCOS,
 FSINCOS and FPTAN reduce by the true π where processors use 66 bits of it. An instruction's flags wait in the pending byte where
-it may still be undone (a store that can fault, an exception unmasked) and otherwise go straight to the exception word. Two
-differences remain (`x87-80`): C1 does not report the rounding direction, and an overflow or underflow *unmasked* by the
-program leaves the masked result in a register, not the one with a rescaled exponent. Tested by `tests/fp/run_x87_exact.py`
+it may still be undone (a store that can fault, an exception unmasked) and otherwise go straight to the exception word. What
+remains (`x87-80`) is C1 and the instruction and data pointers, above. Tested by `tests/fp/run_x87_exact.py`
 against integer arithmetic.
 
 Cost, accurate against fast mode on M2 emulation (the guide has the summary): cray (`-ffast-math`) +163%, cray-strict

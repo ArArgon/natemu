@@ -182,7 +182,8 @@ Quoted as written, with the date and the page that recorded them (many of those 
 - "we have no immediate plan to make x87 exact. In the fast mode, x87 stays fast." (owner, November 19, 2026;
   `docs/restructure/m2-32bit-design.md`)
 - x87 in accurate mode: 80 bits in integer arithmetic. The trigonometric instructions reduce by the true π, not the processors'
-  66-bit one: "Good. We keep it" (owner, December 26, 2026). Data copied through x87 registers is exact in fast mode too: "Yes, fix the copies" (owner,
+  66-bit one: "Good. We keep it" (owner, December 26, 2026). It is judged by Intel's manual: "we compare with the manual. real
+  hardware is just fyi" (owner, December 26, 2026). Data copied through x87 registers is exact in fast mode too: "Yes, fix the copies" (owner,
   December 26, 2026).
 - "on such a Mac, fast mode (the default) runs x87 with task 4's machinery and takes documented deviations, as SSE code
   already does there; accurate mode keeps the exact behaviour and the wrapper" (owner, November 21, 2026;

@@ -13,7 +13,8 @@ from testkit import cache, paths, resources
 from testkit.prepare import BuildFailure
 
 CARGO = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release']
-NATEMU_SOURCES = ['crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo']
+# (third_party/FEX: the submodule's commit, whose SoftFloat and cephes the resident's build script compiles: fex_env)
+NATEMU_SOURCES = ['crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo', 'third_party/FEX']
 
 
 def _git(*a, check=True) -> str:
@@ -81,9 +82,36 @@ def pin_for_run(name: str, value) -> None:
 NATEMU_BINARIES = ('release/natemu-host', 'release/natemu', 'aarch64-unknown-none/release/natemu-runtime')
 
 
-def _cargo_build(src: pathlib.Path, target: pathlib.Path) -> None:
+def _fex_files(pin: str, *names: str) -> pathlib.Path:
+    """The folders `names` of FEX at commit `pin`, from the submodule's git objects, which every worktree shares through the
+    main repository, so an empty third_party/FEX needs no fetch. Initialises the submodule only if the objects are missing."""
+    root = paths.repo_root()
+
+    def build(out: pathlib.Path):
+        common = pathlib.Path(_git('rev-parse', '--path-format=absolute', '--git-common-dir').strip())
+        gd = common / 'modules' / 'third_party' / 'FEX'
+        if subprocess.run(['git', f'--git-dir={gd}', 'cat-file', '-e', f'{pin}^{{commit}}'], capture_output=True).returncode:
+            _run(['git', '-C', root, 'submodule', 'update', '--init', '--depth', '1', 'third_party/FEX'], cwd=root)
+            gd = pathlib.Path(subprocess.run(['git', '-C', str(root / 'third_party/FEX'), 'rev-parse', '--absolute-git-dir'],
+                                             capture_output=True, text=True, check=True).stdout.strip())
+        arc = subprocess.run(['git', f'--git-dir={gd}', 'archive', pin, *names], capture_output=True, check=True).stdout
+        subprocess.run(['tar', 'x', '-C', str(out)], input=arc, check=True)
+    try: return cache.get_or_build('fex-files', cache.key('fex-files-v1', pin, *names), build)
+    except subprocess.CalledProcessError as e:      # a build failure of the cases that need it, never of the whole run
+        raise BuildFailure('FEX sources', f'{" ".join(map(str, e.cmd[:4]))}: exit {e.returncode}: {(e.stderr or b"")[-800:]!r}') from None
+
+
+def fex_env(rev: str = 'HEAD') -> dict:
+    """The environment that shows crates/runtime/build.rs the C sources it compiles, those of the FEX commit that `rev` pins: an
+    archive or a patched copy of the sources, and a fresh worktree, have an empty third_party/FEX."""
+    link = _git('ls-tree', rev, '--', 'third_party/FEX').split()
+    if len(link) < 3 or link[1] != 'commit': return {}
+    return {'NATEMU_FEX': str(_fex_files(link[2], 'External/SoftFloat-3e', 'External/cephes'))}
+
+
+def _cargo_build(src: pathlib.Path, target: pathlib.Path, rev: str = 'HEAD') -> None:
     """The release host, the stub and the resident of the sources in `src`, into the cargo target folder `target`."""
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target), **fex_env(rev))
     _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=src, env=env)      # a new machine, or new dependencies (R1.3)
     _run(CARGO + ['-p', 'natemu-host'], cwd=src, env=env)
     _run(CARGO + ['-p', 'natemu-cli', '--bin', 'natemu'], cwd=src, env=env)
@@ -156,7 +184,7 @@ def _feature_build(name: str, cargo_args: list[list], install) -> pathlib.Path:
     def build(out: pathlib.Path):
         root = paths.repo_root()
         with _worktree_target('-' + name.removesuffix('-runtime')) as target:
-            env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target), **fex_env())
             _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=root, env=env)
             for args in cargo_args: _run(CARGO + args, cwd=root, env=env)
             if key() != k: raise BuildFailure(name, 'the sources changed while building; run again')
@@ -218,11 +246,11 @@ def patched_runtime(edits: list[tuple[str, str, str]]) -> pathlib.Path:
                 f = src / rel
                 if f.is_file() and f.read_bytes() == data: continue
                 f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(data)
-            env = dict(os.environ, CARGO_TARGET_DIR=str(work / 'target'))
+            env = dict(os.environ, CARGO_TARGET_DIR=str(work / 'target'), **fex_env())
             _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=src, env=env)
             _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'], cwd=src, env=env)
             cache.clone(work / 'target' / RUNTIME, out / 'natemu-runtime')
-    k = cache.key('natemu-patched-v1', *(x for f in sorted(files) for x in (f, files[f])))
+    k = cache.key('natemu-patched-v2', _git('ls-tree', 'HEAD', '--', 'third_party/FEX'), *(x for f in sorted(files) for x in (f, files[f])))
     return cache.get_or_build('natemu-patched-runtime', k, build) / 'natemu-runtime'
 
 
@@ -254,8 +282,8 @@ def natemu_at(rev: str) -> Natemu:
     """natemu as committed at `rev` (an older build to compare with: the M1 performance check's baseline). The same three
     binaries as natemu(), built by the same cargo commands and toolchain pin and signed the same way, from `git archive
     REV` in a scratch folder, so the worktree is never touched. Keyed by the commit's tree (which holds the sources,
-    rust-toolchain.toml and .cargo that natemu()'s key covers), so revisions with the same tree share one build. The FEX
-    submodule is not needed: natemu's crates do not read third_party/."""
+    rust-toolchain.toml and .cargo that natemu()'s key covers), so revisions with the same tree share one build. The
+    resident's C sources come from the FEX commit that tree pins (fex_env)."""
     r = subprocess.run(['git', '-C', str(paths.repo_root()), 'rev-parse', '--verify', '--quiet', f'{rev}^{{tree}}'],
                        capture_output=True, text=True)
     if r.returncode: raise BuildFailure(f'natemu@{rev}', 'no such revision in this repository')
@@ -271,7 +299,7 @@ def natemu_at(rev: str) -> Natemu:
             arc = subprocess.run(['git', '-C', str(root), 'archive', '--format=tar', tree], capture_output=True)
             if arc.returncode: raise BuildFailure(f'natemu@{rev}', arc.stderr.decode(errors='replace')[-800:])
             subprocess.run(['tar', '-x', '-C', str(scratch / 'src')], input=arc.stdout, check=True)
-            _cargo_build(scratch / 'src', scratch / 'target')
+            _cargo_build(scratch / 'src', scratch / 'target', tree)
             _install(scratch / 'src', scratch / 'target', out)
             (out / 'source.txt').write_text(f'git archive of {rev} (tree {tree})\n')
         finally:
@@ -303,7 +331,7 @@ def runtime_at(rev: str, kind: str) -> pathlib.Path:
             arc = subprocess.run(['git', '-C', str(root), 'archive', '--format=tar', tree], capture_output=True)
             if arc.returncode: raise BuildFailure(f'{kind}@{rev}', arc.stderr.decode(errors='replace')[-800:])
             subprocess.run(['tar', '-x', '-C', str(scratch / 'src')], input=arc.stdout, check=True)
-            env = dict(os.environ, CARGO_TARGET_DIR=str(scratch / 'target'))
+            env = dict(os.environ, CARGO_TARGET_DIR=str(scratch / 'target'), **fex_env(tree))
             _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=scratch / 'src', env=env)
             _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', features], cwd=scratch / 'src', env=env)
             cache.clone(scratch / 'target' / rel, out / 'natemu-runtime')
@@ -725,32 +753,12 @@ def bench_image() -> pathlib.Path:
 
 def fex_asm() -> pathlib.Path:
     """FEX's upstream ASM unit tests (unittests/ASM: the .asm files, Includes and the known-failure lists; beside it
-    unittests/32Bit_ASM, the 32-bit suite, which a case reaches as `{fex_asm}/../32Bit_ASM`) at the committed FEX pin, extracted from the submodule's git objects, which every worktree shares through the main repository, so a
-    fresh worktree's empty third_party/FEX needs no fetch. Initialises the submodule only if those objects are missing."""
+    unittests/32Bit_ASM, the 32-bit suite, which a case reaches as `{fex_asm}/../32Bit_ASM`) at the committed FEX pin."""
     if p := _pinned('fex-asm'): return pathlib.Path(p)
-    try: return _fex_asm()
-    except subprocess.CalledProcessError as e:      # a build failure of the cases that need it, never of the whole run
-        raise BuildFailure('fex-asm', f'{" ".join(map(str, e.cmd[:4]))}: exit {e.returncode}: '
-                                      f'{(e.stderr or b"")[-800:]!r}') from None
-
-
-def _fex_asm() -> pathlib.Path:
-    pin = _git('rev-parse', 'HEAD:third_party/FEX').strip()
-    root = paths.repo_root()
-
-    def build(out: pathlib.Path):
-        common = pathlib.Path(_git('rev-parse', '--path-format=absolute', '--git-common-dir').strip())
-        gd = common / 'modules' / 'third_party' / 'FEX'
-        if subprocess.run(['git', f'--git-dir={gd}', 'cat-file', '-e', f'{pin}^{{commit}}'], capture_output=True).returncode:
-            _run(['git', '-C', root, 'submodule', 'update', '--init', '--depth', '1', 'third_party/FEX'], cwd=root)
-            gd = pathlib.Path(subprocess.run(['git', '-C', str(root / 'third_party/FEX'), 'rev-parse', '--absolute-git-dir'],
-                                             capture_output=True, text=True, check=True).stdout.strip())
-        arc = subprocess.run(['git', f'--git-dir={gd}', 'archive', pin, 'unittests/ASM', 'unittests/32Bit_ASM'], capture_output=True, check=True).stdout
-        subprocess.run(['tar', 'x', '-C', str(out)], input=arc, check=True)
-
-    d = cache.get_or_build('fex-asm', hashlib.sha256(f'fex-asm+32 {pin}'.encode()).hexdigest(), build) / 'unittests' / 'ASM'
+    d = _fex_files(_git('rev-parse', 'HEAD:third_party/FEX').strip(), 'unittests/ASM', 'unittests/32Bit_ASM') / 'unittests' / 'ASM'
     pin_for_run('fex-asm', str(d))
     return d
+
 
 RESOLVERS = {'natemu': lambda: [natemu().entry], 'fexc': lambda: [fexc()], 'nextest': lambda: [nextest()],
              'qemu-user': lambda: [qemu_user()], 'bench-image': lambda: [bench_image()],
