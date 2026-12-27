@@ -86,7 +86,7 @@ def _check_files(repo: Path, ws: Path, settings: dict) -> None:
         if _ask_risk(f"{item.detail} Proceed at your own risk?"):
             settings["graphics.unsupported_toolkit"] = item.confirm
         else:
-            print("\n".join(item.lines()))
+            print(setup_lib.check_setup.text(item.lines()))
 
 
 def _dispatch_vm(ws: Path, choice: dict) -> None:
@@ -141,6 +141,7 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
             choice["disk"],
             disk_bus=choice.get("disk_bus"),
             disk_mode=choice.get("disk_mode") or "use",
+            compress=choice.get("compress") or "none",
             driver_iso=choice.get("driver_iso") or None,
             uefi=choice.get("uefi") or None,
             **windows,
@@ -328,6 +329,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_disk.add_argument("name", help="VM name")
     p_disk.add_argument("--disk", required=True, help="path to existing .qcow2 or .raw disk image")
     p_disk.add_argument("--disk-mode", choices=setup_lib.DISK_IMPORT_MODES, default="use", help="use in place, create thin qcow2 overlay, or copy into VM folder (default: use)")
+    p_disk.add_argument("--compress", choices=setup_lib.COMPRESSIONS, default="none",
+                        help="with --disk-mode copy: make the copy a compressed qcow2; what the guest writes later is not compressed (default: none)")
     p_disk.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, help="root disk controller: virtio or sata (default: virtio, for Windows sata)")
     _add_windows_args(p_disk)
     p_disk.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
@@ -366,9 +369,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     about = f"{exc}\nSo this is for natemu alone, without 3D graphics."
             res = setup_lib.check(repo, ws, tests=args.tests)
             print(about)
-            print("\n".join(res.lines()))
-            fixes = res.fix_commands(include_tests=args.tests)
-            print("\nMissing. To get it all:\n" + "\n".join(f"  {c}" for c in fixes) if not res.ok() else "\nNothing was found missing.")
+            print("\n" + setup_lib.check_setup.text([*res.lines(), *res.fixes()]))
+            if res.ok():
+                print("\nNothing that is needed was found missing.")
             return 0 if res.ok() else 1
 
         if args.command == "path":
@@ -472,6 +475,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     args.disk,
                     disk_bus=args.disk_bus,
                     disk_mode=args.disk_mode,
+                    compress=args.compress,
                     driver_iso=args.driver_iso,
                     uefi=args.uefi,
                     **windows,

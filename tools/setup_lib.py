@@ -33,6 +33,7 @@ DISK_BUSES_KERNEL = ("virtio", "mmio", "sata")
 DISK_BUSES_UEFI = ("virtio", "sata")
 DISK_FORMATS = ("qcow2", "raw")
 DISK_IMPORT_MODES = ("use", "overlay", "copy")
+COMPRESSIONS = ("none", "zstd", "zlib")     # of a copied disk
 ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
@@ -457,6 +458,21 @@ def create_qcow2_image(
     os.chmod(path, 0o644)
 
 
+def compress_disk(src: Path, dst: Path, kind: str) -> None:
+    """A compressed qcow2 copy of a disk in any format qemu-img reads. natemu reads such an image, and stores what the guest writes uncompressed."""
+    qemu_img = find_qemu_img()
+    if not qemu_img:
+        raise SetupError("A compressed copy needs qemu-img: brew install qemu")
+    print(f"Copying and compressing {src} ({kind}) ...", flush=True)
+    try:
+        _run([qemu_img, "convert", "-p", "-c", "-W", "-m", "8", "-O", "qcow2", "-o", f"compat=1.1,cluster_size=65536,compression_type={kind}", str(src), str(dst)])
+    except BaseException:     # Ctrl-C too: half a disk is of no use
+        dst.unlink(missing_ok=True)
+        raise
+    os.chmod(dst, 0o644)
+    print(f"{dst.name}: {dst.stat().st_blocks * 512 / 1e9:.1f} GB on this Mac, from {src.stat().st_blocks * 512 / 1e9:.1f} GB")
+
+
 # ---- Workspace config & manifest -----------------------------------------------------------------
 
 def repo_config_path(repo: Path) -> Path:
@@ -668,10 +684,10 @@ def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, An
             for item in lacking:
                 item.ok, item.detail = True, f"not needed now: {PARTS[name].title} is built and up to date"
     firmware = check_setup.CheckItem("UEFI firmware", True, "not found; only VMs that start through UEFI need it, such as one installed from an ISO",
-                                     group="vms", hint="brew install qemu", warn=True)
+                                     group="vms", brew_pkg="qemu", warn=True)
     try:
         found = find_ovmf(workspace or repo / "build")
-        firmware.detail, firmware.hint, firmware.warn = str(found.get("image") or found.get("code")), None, False
+        firmware.detail, firmware.brew_pkg, firmware.warn = str(found.get("image") or found.get("code")), None, False
         if found["note"]:
             firmware.warn = True
             firmware.detail += ": works, but its timed waits take about 42 times as long, so press Enter at its menus"
@@ -703,10 +719,9 @@ def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: boo
         write_settings(workspace, {"graphics.unsupported_toolkit": version})
         chk = check(repo, workspace)
     if chk.missing(*(g for g in check_setup.GROUPS if g not in ("guided", "vms", "tests"))):
-        print("\n".join(chk.lines()))
+        print(check_setup.text([*chk.lines(short=True), *chk.fixes()]))
     if not chk.build_ok():
-        raise SetupError("Something natemu needs is missing (marked ✗ above). Install it, then run this again:\n"
-                         + "\n".join(f"  {c}" for c in check_setup.CheckResult(chk.missing("build")).fix_commands()))
+        raise SetupError("Something natemu needs is missing (marked ✗ above, under natemu). Install it, then run this again.")
     if new:
         print("\n".join(summary(workspace, chk)))
     build_and_install(repo, workspace, debug=debug, update_manifest=is_workspace, source_note=source_note)
@@ -875,6 +890,7 @@ def part_is_current(repo: Path, workspace: Path, name: str) -> bool:
 def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:
     """Build each chosen part that is not current. Returns which were not built and why; the old ones then stay."""
     problems: List[str] = []
+    lacking: List[check_setup.CheckItem] = []
     settings, disc = read_settings(workspace), _disc_key(workspace)
     for name in chosen_parts(settings):
         part, missing = PARTS[name], _missing_for(chk, name)
@@ -891,12 +907,14 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
         except SetupError as exc:
             problems.append(f"{part.title}: not built: {exc}." + ("" if not path.exists() else " The one from before stays." if name == "driver" else
                                                                       " The one from before stays, but natemu may refuse it."))
-            problems += [line for i in missing for line in i.lines()]
+            lacking += [i for i in missing if i not in lacking]
     if direct3d_routes(settings):
         _tell_windows_vms(workspace, disc)
     if not problems:
         return None
-    return "natemu is ready, but not everything the settings ask for:\n" + "\n".join(problems) + f"\nThen run: {command(repo, workspace, 'build')}"
+    left = check_setup.CheckResult(lacking)
+    listed = "\n\n" + check_setup.text([*left.lines(), *left.fixes()]) + "\n" if lacking else ""
+    return "natemu is ready, but not everything the settings ask for:\n" + "\n".join(problems) + listed + f"\nThen run: {command(repo, workspace, 'build')}"
 
 
 def build_renderer(repo: Path, workspace: Path) -> None:
@@ -1712,6 +1730,7 @@ def create_disk_vm(
     vcpus: int = 4,
     disk_bus: Optional[str] = None,
     disk_mode: str = "use",
+    compress: str = "none",
     driver_iso: Optional[str] = None,
     snapshot: bool = False,
     uefi: Optional[str] = None,
@@ -1735,6 +1754,12 @@ def create_disk_vm(
     windows = _is_windows(system, three_d, direct3d)
     bus = normalize_disk_bus(disk_bus or ("sata" if windows else None), uefi=True)
     mode = normalize_disk_import_mode(disk_mode)
+    if compress not in COMPRESSIONS:
+        raise SetupError(f"invalid compression {compress!r}; expected one of: {', '.join(COMPRESSIONS)}")
+    if compress != "none" and mode != "copy":
+        raise SetupError("only a copy of the disk can be compressed: --disk-mode copy")
+    if compress != "none" and not find_qemu_img():
+        raise SetupError("A compressed copy needs qemu-img: brew install qemu")
     display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
@@ -1760,6 +1785,9 @@ def create_disk_vm(
     elif mode == "overlay":
         root_ref = "disk.qcow2"
         root_backing = str(src_disk)
+    elif compress != "none":
+        root_ref = "disk.qcow2"
+        compress_disk(src_disk, vm_dir / root_ref, compress)
     else:
         ext = src_disk.suffix.lower() if src_disk.suffix.lower() in (".qcow2", ".raw", ".img") else ".raw"
         root_ref = f"disk{ext}"

@@ -135,7 +135,7 @@ Create more VMs anytime with `tools/workspace vm` (guided), or directly:
 ```sh
 tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
 tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
-tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows] [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
+tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows] [--disk-mode use|overlay|copy] [--compress zstd|zlib] [--disk-bus virtio|sata]
 tools/workspace vm template [NAME]
 ```
 

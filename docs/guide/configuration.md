@@ -625,7 +625,7 @@ none) and the key. All of these are found before the VM starts, and the process 
   refused by name).
 - **Compressed qcow2 images** (`qemu-img convert -c`) work, with either compression type, zlib or zstd, and also as the
   base of an overlay. zstd images are faster to read; make one with `qemu-img convert -c -O qcow2 -o
-  compression_type=zstd IN OUT`. natemu only reads compressed data: what the guest writes is stored uncompressed, so
+  compression_type=zstd IN OUT`, or have `tools/workspace vm disk NAME --disk IN --disk-mode copy --compress zstd` do it. natemu only reads compressed data: what the guest writes is stored uncompressed, so
   the image grows as it is used. With the usual 64 KiB clusters that works for any
   ordinary disk size. With smaller clusters a compressed image the guest writes to must be small (with 4 KiB clusters,
   its virtual size and compressed data together a little under 400 MiB); a larger one is refused: use it as the

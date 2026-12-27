@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -29,10 +30,21 @@ COMMAND_TIMEOUT = 3.0
 QUERY_BUDGET = 20.0
 NO_ANSWER = "could not check: no answer in time"
 MIN_MACOS = 15  # hv_gic_create, which natemu needs, arrived in macOS 15
-GROUPS = {"build": "natemu", "guided": "Guided setup pages", "vms": "Virtual machines", "graphics": "3D graphics", "windows": "Windows",
-          "driver": "3D driver for Windows", "dxmt": "Direct3D with DXMT", "d3dmetal": "Direct3D with D3DMetal", "tests": "Tests"}
+GROUPS = {"build": "natemu", "guided": "the setup pages", "vms": "some VMs", "graphics": "3D graphics", "windows": "Windows guests",
+          "driver": "the 3D driver for Windows", "dxmt": "Direct3D with DXMT", "d3dmetal": "Direct3D with D3DMetal", "tests": "natemu's own tests"}
 VIRTIO_WIN = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 APPLE_TOOLKIT = "https://developer.apple.com/games/game-porting-toolkit/"
+
+
+Line = List[Tuple[str, str]]     # pieces of text, each with a style of ANSI below or ""
+RULE: Line = [("─" * 64, "dim")]     # between two sections
+ANSI = {"bold": 1, "dim": 2, "red": 31, "green": 32, "yellow": 33, "cyan": 36}
+
+
+def text(lines: Sequence[Line]) -> str:
+    """The lines for a terminal, in colour when there is one."""
+    colour = sys.stdout.isatty() and sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
+    return "\n".join("".join(f"\033[{ANSI[style]}m{piece}\033[0m" if colour and style else piece for piece, style in line) for line in lines)
 
 
 @dataclass
@@ -42,19 +54,21 @@ class CheckItem:
     detail: str
     group: str = "build"      # a key of GROUPS
     brew_pkg: Optional[str] = None
-    hint: Optional[str] = None
+    command: Optional[str] = None     # what else installs or starts it
+    download: Optional[Tuple[str, str]] = None     # what to download, and where
+    hint: Optional[str] = None        # what to know about it, said below its line
     warn: bool = False        # with ok: works, or is needed only sometimes; the detail says what to know
     setting: Optional[str] = None     # the setting that holds the file's path
     confirm: Optional[str] = None     # a version of Apple's toolkit that waits for the user's yes
     always: bool = False      # needed to run a part too, not only to build it
 
-    def lines(self) -> List[str]:
-        """The line of the list, with the way to fix it below when there is something to fix."""
-        out = [f"  {'!' if self.ok and self.warn else '✓' if self.ok else '✗'} {self.label}: {self.detail}"]
-        fix = self.hint or (f"brew install {self.brew_pkg}" if self.brew_pkg else None)
-        if fix and (self.warn or not self.ok):
-            out.append(f"      {fix}")
-        return out
+    def lines(self) -> List[Line]:
+        """Its line of the list, and its hint. How to get what is missing: CheckResult.fixes."""
+        mark, colour = ("✗", "red") if not self.ok else ("!", "yellow") if self.warn else ("✓", "green")
+        why = self.detail[len("not found"):]
+        absent = self.detail.startswith("not found")
+        about = [(self.label, "" if mark == "✓" else "bold"), (" is missing" + why.replace("; ", ": ", 1) if absent else f": {self.detail}", "dim" if mark == "✓" else "")]
+        return [[(f"  [{mark}] ", colour), *about], *([[(f"      {self.hint}", "dim")]] if self.hint and mark != "✓" else [])]
 
 
 @dataclass
@@ -71,28 +85,34 @@ class CheckResult:
     def ok(self) -> bool:
         return not self.missing()
 
-    def lines(self, *groups: str, found: bool = True) -> List[str]:
-        """The list, by group: these groups or all, and without `found` only what is missing or has a warning."""
-        out: List[str] = []
+    def lines(self, short: bool = False) -> List[Line]:
+        """Everything, by what it is for. `short`: what is there and fine takes one line, with the names only."""
+        out: List[Line] = []
         for group, title in GROUPS.items():
-            items = [i for i in self.items if i.group == group and (found or i.warn or not i.ok)]
-            if items and (not groups or group in groups):
-                out += [title, *(line for i in items for line in i.lines())]
+            items = [i for i in self.items if i.group == group]
+            fine = [i for i in items if short and i.ok and not i.warn]
+            if items:
+                out += [*([RULE] if out else []), [(f"For {title}", "bold")], *(line for i in items if i not in fine for line in i.lines())]
+            if fine:
+                out.append([("  [✓] ", "green"), (", ".join(i.label for i in fine), "dim")])
         return out
 
-    def fix_commands(self, include_tests: bool = False) -> List[str]:
-        cmds: List[str] = []
-        pkgs: List[str] = []
-        for item in self.missing():
-            if item.group == "tests" and not include_tests:
-                continue
-            if item.hint and item.hint not in cmds:
-                cmds.append(item.hint)
-            if item.brew_pkg and item.brew_pkg not in pkgs:
-                pkgs.append(item.brew_pkg)
-        if pkgs:
-            cmds.append("brew install " + " ".join(pkgs))
-        return cmds
+    def fixes(self, page: bool = False) -> List[Line]:
+        """How to get all that is missing, each thing once, with what only some VMs need. `page`: the paths are typed in there."""
+        def shown(title: str, commands: List[str]) -> List[Line]:
+            return [RULE, [(title, "bold")], *([(f"  {c}", "cyan")] for c in commands)] if commands else []
+        missing = [i for i in self.items if i.warn or not i.ok]
+        packages = dict.fromkeys(i.brew_pkg for i in missing if i.brew_pkg)
+        out = shown("Run:", [*(["brew install " + " ".join(packages)] if packages else []), *dict.fromkeys(i.command for i in missing if i.command)])
+        downloads = dict.fromkeys(i.download for i in missing if i.download and not i.ok)
+        if packages and not shutil.which("brew"):
+            downloads = {("Homebrew, which the brew command belongs to", "https://brew.sh"): None, **downloads}
+        if downloads:
+            out += [RULE, [("Download:", "bold")], *(line for name, url in downloads for line in ([(f"  {name}", "")], [(f"    {url}", "cyan")]))]
+        files = [i.setting for i in missing if i.setting and i.download and not i.ok]
+        if files and not page:
+            out += shown("Then say where they are:", ["tools/workspace config " + " ".join(f"{s}=PATH" for s in files)])
+        return [[], [("═" * 64, "dim")], *out[1:]] if out else []
 
 
 def query(argv: Sequence[str], deadline: float) -> Tuple[Optional[str], Optional[str]]:
@@ -188,11 +208,10 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
     res = CheckResult()
     deadline = time.monotonic() + QUERY_BUDGET
 
-    def report(ok: bool, label: str, detail: str, *, group: str = "build", brew_pkg: Optional[str] = None, hint: Optional[str] = None,
-               warn: bool = False) -> None:
+    def report(ok: bool, label: str, detail: str, *, group: str = "build", warn: bool = False, **fix: Any) -> None:
         if not ok and detail == NO_ANSWER:     # a busy Mac is no reason to stop a build
-            ok, warn, brew_pkg, hint = True, True, None, None
-        res.items.append(CheckItem(label, bool(ok), detail, group, brew_pkg, hint, warn))
+            ok, warn, fix = True, True, {}
+        res.items.append(CheckItem(label, bool(ok), detail, group, warn=warn, **fix))
 
     def program(name: str, brew_pkg: str, group: str, label: Optional[str] = None) -> None:
         path = shutil.which(name)
@@ -205,25 +224,25 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
     report(good, "this Mac", f"{name} {version}, {machine}" + ("" if good else f"; natemu needs Apple Silicon and macOS {MIN_MACOS} or later"))
 
     paths = {}
-    xcode_hint = "xcode-select --install"
-    rustup_hint = "Install rustup from https://rustup.rs; it fetches the right Rust by itself"
+    xcode = "xcode-select --install"
+    rustup = ("rustup, which then fetches the right Rust by itself", "https://rustup.rs")
     for name in ("clang", "xcrun", "codesign", "git"):
         paths[name] = shutil.which(name)
-        report(bool(paths[name]), name, paths[name] or "not found", hint=None if name == "git" else xcode_hint, brew_pkg="git" if name == "git" else None)
+        report(bool(paths[name]), name, paths[name] or "not found", command=None if name == "git" else xcode, brew_pkg="git" if name == "git" else None)
     for name in ("rustc", "cargo", "rustup"):
         paths[name] = shutil.which(name)
-        report(bool(paths[name]), name, paths[name] or "not found", hint=rustup_hint)
+        report(bool(paths[name]), name, paths[name] or "not found", download=rustup)
 
     if paths["clang"]:
         output, error = query([paths["clang"], "--version"], deadline)
-        report(bool(output) and error is None, "C compiler", error or (output.splitlines()[0] if output else "says no version"), hint=xcode_hint)
+        report(bool(output) and error is None, "C compiler", error or (output.splitlines()[0] if output else "says no version"), command=xcode)
     if paths["xcrun"]:
         for option, label in (("--show-sdk-path", "macOS SDK"), ("--show-sdk-version", "macOS SDK version")):
             output, error = query([paths["xcrun"], "--sdk", "macosx", option], deadline)
             valid = bool(output) and error is None
             if option == "--show-sdk-path" and valid:
                 valid = Path(output).is_dir()
-            report(valid, label, error or output or "none selected", hint=xcode_hint)
+            report(valid, label, error or output or "none selected", command=xcode)
 
     if paths["rustup"]:
         active, error = query([paths["rustup"], "show", "active-toolchain"], deadline)
@@ -272,7 +291,7 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
             report(False, "container (Apple)", error, group=group)
         elif path and not started:
             report(True, "container (Apple)", "installed, not started; needed only while something is built with it", group=group,
-                   hint="container system start", warn=True)
+                   command="container system start", warn=True)
         else:
             report(bool(path), "container (Apple)", path or "not found", group=group, brew_pkg="container")
 
@@ -323,7 +342,7 @@ def toolkit_warning(version: str) -> str:
     return f"natemu is tested with 3.0. {version} is not supported and {fails} have rendering issues and crashes."
 
 
-def _file_item(label: str, group: str, setting: str, path: str, why: str, link: str, problem: Callable[[Path], Optional[str]]) -> CheckItem:
+def _file_item(label: str, group: str, setting: str, path: str, why: str, download: Tuple[str, str], problem: Callable[[Path], Optional[str]]) -> CheckItem:
     """A file the user downloads. `why`: what to say when none is chosen; problem(path): what is wrong with it, or None."""
     try:
         wrong = why if not path else problem(Path(path)) if stat.S_ISREG(os.stat(path).st_mode) else f"{path}: not a file"
@@ -331,7 +350,7 @@ def _file_item(label: str, group: str, setting: str, path: str, why: str, link: 
         wrong = f"{path}: no such file"
     except OSError as exc:     # macOS may also keep a terminal out of the Downloads folder
         wrong = f"{path}: cannot be read: {exc.strerror}"
-    return CheckItem(label, not wrong, wrong or path, group, hint=f"Download {link}\n      then: tools/workspace config {setting}=PATH", setting=setting)
+    return CheckItem(label, not wrong, wrong or path, group, download=download, setting=setting)
 
 
 def _not_virtio_win(path: Path) -> Optional[str]:
@@ -347,7 +366,7 @@ def _not_virtio_win(path: Path) -> Optional[str]:
 def virtio_item(path: str) -> CheckItem:
     """The disc with the drivers for Windows; "" when the user has not chosen one."""
     return _file_item("virtio drivers (virtio-win.iso)", "windows", "files.virtio_iso", path,
-                      "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", VIRTIO_WIN, _not_virtio_win)
+                      "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", ("virtio-win.iso", VIRTIO_WIN), _not_virtio_win)
 
 
 def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Sequence[str], toolkit: Optional[Path], macos: str) -> List[CheckItem]:
@@ -372,24 +391,24 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
             return None if same else f"{path}: not version {package['version']} of {package['name']}, or damaged"
         items.append(_file_item(
             f"Microsoft's {key.upper()} package", "driver", f"files.microsoft_{key}", settings[f"files.microsoft_{key}"],
-            f"not chosen; {package['name']} {package['version']}",
-            f"https://www.nuget.org/packages/{package['name']}/{package['version']} (\"Download package\"; Microsoft's licence applies)", other))
+            "not chosen; see below",
+            (f"{package['name']} {package['version']} (\"Download package\" on that page; Microsoft's licence applies)",
+             f"https://www.nuget.org/packages/{package['name']}/{package['version']}"), other))
     if "dxmt" in routes:
         formula("llvm@15", "dxmt", "DXMT is built with it")
     if "d3dmetal" in routes:
         items.append(_toolkit(settings, toolkit))
         rosetta = query(["arch", "-x86_64", "/usr/bin/true"], time.monotonic() + COMMAND_TIMEOUT)[1]
         items.append(CheckItem("Rosetta", rosetta in (None, NO_ANSWER), rosetta if rosetta == NO_ANSWER else "not found; D3DMetal 3.0 is Intel code" if rosetta else "installed",
-                               "d3dmetal", hint="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER, always=True))
+                               "d3dmetal", command="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER, always=True))
     return items
 
 
 def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
     chosen = settings["files.apple_toolkit"]
     path = copy if copy and not os.path.exists(chosen) else Path(chosen) if chosen else None
-    item = CheckItem("Apple's D3DMetal.framework", False, "not chosen; it is in Apple's Game Porting Toolkit, version 3.0", "d3dmetal", setting="files.apple_toolkit",
-                     hint=f"Download the toolkit from {APPLE_TOOLKIT}, open it and agree to Apple's licence\n"
-                          "      then: tools/workspace config files.apple_toolkit=PATH/D3DMetal.framework")
+    item = CheckItem("Apple's D3DMetal.framework", False, "not chosen; see below", "d3dmetal", setting="files.apple_toolkit",
+                     download=("Apple's Game Porting Toolkit 3.0 (open it and agree to Apple's licence; D3DMetal.framework is in it)", APPLE_TOOLKIT))
     if not path:
         return item
     version = toolkit_version(path)
@@ -403,13 +422,13 @@ def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
     elif int(version.split(".")[0]) == 3:
         item.ok, item.detail = True, f"{version}, {path}"
     elif settings["graphics.unsupported_toolkit"] == version:
-        item.ok, item.warn, item.hint, item.detail = True, True, None, f"{toolkit_warning(version)} You chose to go on."
+        item.ok, item.warn, item.detail = True, True, f"{toolkit_warning(version)} You chose to go on."
     else:
-        item.confirm, item.detail = version, toolkit_warning(version)
+        item.confirm, item.download, item.detail = version, None, toolkit_warning(version)
         item.hint = f"Use 3.0, or at your own risk: tools/workspace config graphics.unsupported_toolkit='{version}'"
     if item.ok and path == copy:     # a warning, so that the page says it too
         item.detail = f"{chosen + ' is gone' if chosen else 'not chosen'}; using the copy in the workspace, {item.detail if item.warn else version}"
-        item.warn, item.hint = True, None
+        item.warn = True
     return item
 
 

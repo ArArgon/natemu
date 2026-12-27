@@ -43,39 +43,36 @@ class SetupChecks(unittest.TestCase):
         run.assert_not_called()
         self.assertIsNone(output)
 
-    def test_fix_commands_groups_brew_and_filters_tests(self):
+    def test_the_list_is_by_purpose_and_the_ways_to_fix_come_together_after_it(self):
+        item, rustup = check_setup.CheckItem, ("rustup", "https://rustup.rs")
         res = check_setup.CheckResult(items=[
-            check_setup.CheckItem("clang", False, "missing", group="build", hint="xcode-select --install"),
-            check_setup.CheckItem("xcrun", False, "missing", group="build", hint="xcode-select --install"),
-            check_setup.CheckItem("cmake", False, "missing", group="build", brew_pkg="cmake"),
-            check_setup.CheckItem("pkg-config", False, "missing", group="build", brew_pkg="pkgconf"),
-            check_setup.CheckItem("uv (guided UI)", False, "missing", group="guided", brew_pkg="uv"),
-            check_setup.CheckItem("nasm", False, "missing", group="tests", brew_pkg="nasm"),
-            check_setup.CheckItem("container (Apple)", False, "missing", group="tests", brew_pkg="container"),
+            item("nasm", False, "not found", group="tests", brew_pkg="nasm"),
+            item("clang", True, "/usr/bin/clang", command="xcode-select --install"),
+            item("git", True, "/usr/bin/git"),
+            item("cargo", False, "not found", download=rustup),
+            item("rustup", False, "not found", download=rustup),
+            item("pkg-config", False, "not found", brew_pkg="pkgconf"),
+            item("qemu-img", True, "not found; only qcow2 needs it", group="vms", brew_pkg="qemu", warn=True),
+            item("firmware", True, "not found", group="vms", brew_pkg="nasm", warn=True),
+            item("disc", False, "not chosen", group="windows", download=("d.iso", "https://d"), setting="files.d"),
         ])
-        self.assertEqual(res.fix_commands(include_tests=False), [
-            "xcode-select --install",
-            "brew install cmake pkgconf uv",
-        ])
-        self.assertEqual(res.fix_commands(include_tests=True), [
-            "xcode-select --install",
-            "brew install cmake pkgconf uv nasm container",
-        ])
-
-    def test_the_list_is_grouped_and_says_how_to_fix_each_miss(self):
-        res = check_setup.CheckResult(items=[
-            check_setup.CheckItem("nasm", False, "not found", group="tests", brew_pkg="nasm"),
-            check_setup.CheckItem("clang", True, "/usr/bin/clang", hint="xcode-select --install"),
-            check_setup.CheckItem("container (Apple)", True, "not started", group="graphics", hint="container system start", warn=True),
-        ])
-        self.assertEqual(res.lines(), [
-            "natemu", "  ✓ clang: /usr/bin/clang",
-            "3D graphics", "  ! container (Apple): not started", "      container system start",
-            "Tests", "  ✗ nasm: not found", "      brew install nasm",
-        ])
-        self.assertEqual(res.lines("build", "tests", found=False), ["Tests", "  ✗ nasm: not found", "      brew install nasm"])
-        self.assertTrue(res.build_ok())
-        self.assertFalse(res.ok())
+        RULE = "─" * 64
+        with patch.object(check_setup.shutil, "which", return_value="/brew"):
+            self.assertEqual(check_setup.text(res.lines(short=True) + res.fixes()).splitlines(), [
+                "For natemu", "  [✗] cargo is missing", "  [✗] rustup is missing", "  [✗] pkg-config is missing", "  [✓] clang, git", RULE,
+                "For some VMs", "  [!] qemu-img is missing: only qcow2 needs it", "  [!] firmware is missing", RULE,
+                "For Windows guests", "  [✗] disc: not chosen", RULE,
+                "For natemu's own tests", "  [✗] nasm is missing", "", "═" * 64,
+                "Run:", "  brew install nasm pkgconf qemu", RULE,
+                "Download:", "  rustup", "    https://rustup.rs", "  d.iso", "    https://d", RULE,
+                "Then say where they are:", "  tools/workspace config files.d=PATH"])
+            self.assertIn("  [✓] clang: /usr/bin/clang", check_setup.text(res.lines()))
+            self.assertNotIn("config", check_setup.text(res.fixes(page=True)), "the page has a field for the path")
+            self.assertEqual(check_setup.CheckResult([res.items[1]]).fixes(), [])
+        with patch.object(check_setup.shutil, "which", return_value=None):
+            self.assertIn("https://brew.sh", check_setup.text(res.fixes()))
+        self.assertFalse(res.build_ok())
+        self.assertTrue(set(style for line in res.lines() + res.fixes() for _, style in line) <= {"", *check_setup.ANSI})
 
     def test_check_all_includes_tests_only_when_requested(self):
         with patch.object(check_setup.shutil, "which", return_value=None), \
@@ -121,7 +118,7 @@ class SetupChecks(unittest.TestCase):
         res, items = self.items(lambda argv: (None, check_setup.NO_ANSWER), tests=True)
         self.assertEqual([i.label for i in res.missing()], [])
         for label in ("C compiler", "macOS SDK", "macOS SDK version", "Rust version", "libslirp", "python3 (>= 3.11)", "container (Apple)", "glib"):
-            self.assertEqual(items[label].lines(), [f"  ! {label}: {check_setup.NO_ANSWER}"])
+            self.assertEqual(check_setup.text(items[label].lines()), f"  [!] {label}: {check_setup.NO_ANSWER}")
         res, items = self.items(lambda argv: (None, "exit 1: no"))
         self.assertFalse(items["macOS SDK"].ok, "a definite miss")
 

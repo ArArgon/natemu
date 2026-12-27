@@ -118,9 +118,10 @@ class WindowsTests(unittest.TestCase):
         self.unsigned = ["arch"]
         missing = [i.label for i in self.items().values() if not i.ok]
         self.assertEqual(missing, ["llvm@22", "lld@22", "llvm@15", "Rosetta"])
-        lines = "\n".join(line for i in self.items(files__virtio_iso="", files__microsoft_wdk="").values() for line in i.lines())
-        for text in ("Windows has no network", check_setup.VIRTIO_WIN, "https://www.nuget.org/packages/Microsoft.wdk/1.2", "brew install llvm@15",
-                     "softwareupdate --install-rosetta", "config files.microsoft_wdk=PATH"):
+        res = check_setup.CheckResult(list(self.items(files__virtio_iso="", files__microsoft_wdk="").values()))
+        lines = check_setup.text([*res.lines(), *res.fixes()])
+        for text in ("Windows has no network", check_setup.VIRTIO_WIN, "https://www.nuget.org/packages/Microsoft.wdk/1.2", "brew install llvm@22 lld@22 llvm@15\n",
+                     "softwareupdate --install-rosetta", "config files.virtio_iso=PATH files.microsoft_wdk=PATH"):
             self.assertIn(text, lines)
         self.macos = "15.7"
         self.assertEqual([i.group for i in setup_lib.check_windows(self.repo, None, {**setup_lib.read_settings(self.ws), **self.settings()}) if i.label == "macOS 26"][-1:], ["d3dmetal"])

@@ -13,8 +13,9 @@ from pathlib import Path
 import sys
 from typing import List, Optional, Tuple
 
+from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Grid, Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, RadioButton, RadioSet, Select, Static
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -44,6 +45,11 @@ DISK_MODE_OPTIONS: List[Tuple[str, str]] = [
     ("Use in place (no copy)", "use"),
     ("Thin qcow2 overlay (keep original untouched)", "overlay"),
     ("Copy into VM folder", "copy"),
+]
+COMPRESSION_OPTIONS: List[Tuple[str, str]] = [
+    ("None (copied at once, takes no extra room at first)", "none"),
+    ("zstd (smaller; faster to read than zlib)", "zstd"),
+    ("zlib (smaller; for older tools)", "zlib"),
 ]
 ISO_MEDIA_OPTIONS: List[Tuple[str, str]] = [
     ("SATA CD-ROM (recommended, Linux & Windows)", "cdrom"),
@@ -83,6 +89,10 @@ class SetupApp(App):
         margin-top: 1;
         margin-bottom: 0;
     }
+    .section, .group-title {
+        width: 100%;
+        border-top: solid $surface-lighten-2;
+    }
     .group-title {
         text-style: bold;
         color: $accent;
@@ -115,16 +125,35 @@ class SetupApp(App):
     .file {
         height: auto;
     }
-    .route-name {
-        width: 26;
+    #kind-select, #set-windows {
+        margin-bottom: 1;
     }
-    .route-direct3d {
-        width: 1fr;
-        padding: 1 1 0 0;
+    #routes {
+        grid-size: 3;
+        grid-columns: 26 3fr 2fr;
+        grid-rows: auto;
+        grid-gutter: 1;
+        keyline: thin $surface-lighten-3;
+        height: auto;
+        padding: 1;
+        margin-bottom: 1;
     }
-    .route-supply {
-        width: 26;
-        padding-top: 1;
+    #routes Static {     /* a cell is as high as its row, or the lines between them break */
+        width: 100%;
+        height: 100%;
+        padding: 1;
+    }
+    #routes Vertical {
+        height: 100%;
+    }
+    #routes Checkbox {     /* one of textual's Statics */
+        width: 100%;
+        height: auto;
+        padding: 0 1;
+    }
+    #routes .head {
+        text-style: bold;
+        padding: 0 1;
     }
     .file-state {
         margin: 0 0 1 22;
@@ -224,20 +253,18 @@ class SetupApp(App):
         self.query_one("#set-risk").display = bool(risky)
         for item in items:
             if item.setting:
-                link = f"\n{item.hint.splitlines()[0]}" if item.hint and not item.ok else ""
-                state = "✓ the right one" if item.ok and not item.warn else f"{'!' if item.ok else '✗'} {item.detail}{link}"
+                state = Text("✓ the right one", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
                 self.query_one("#state-" + item.setting.replace(".", "-"), Static).update(state)
 
         groups = ("build", "guided", "vms", *(["graphics"] if graphics else []))
         found = setup_lib.check_setup.CheckResult([i for i in self.prereqs.items if i.group in groups] + items)
-        shown = setup_lib.check_setup.CheckResult([i for i in found.items if not i.setting])     # a file's state is under its field
-        lines = shown.lines(found=False)
+        lines = [*found.lines(short=True), *found.fixes(page=True)]
         if not found.build_ok():
-            lines.append("natemu cannot be built without what is marked ✗ under natemu.")
+            lines += [[], [("natemu cannot be built without what is marked ✗ under natemu.", "red")]]
         elif found.missing("graphics", "windows", "driver", "dxmt", "d3dmetal"):
-            lines.append("You can go on: a part is left out until what is marked ✗, here and above, is there.")
+            lines += [[], [("You can go on: a part is left out until what is marked ✗ is there.", "yellow")]]
         box = self.query_one("#prereq", Static)
-        box.update("\n".join(["Nothing was found missing." if found.ok() else "Something is missing:", *lines]))
+        box.update(Text("\n").join(Text.assemble(*line) for line in lines))
         box.set_class(not found.ok(), "bad")
 
     def _compose_windows(self) -> ComposeResult:
@@ -248,7 +275,7 @@ class SetupApp(App):
                 yield Input(value=self.settings[key], placeholder="its path; may stay empty for now", id=name, classes="field-input")
             yield Static("", id=f"state-{name}", classes="file-state", markup=False)
 
-        yield Label("Windows guests", classes="section-title")
+        yield Label("Windows guests", classes="section-title section")
         yield Checkbox("I want Windows guests", value=self.settings["windows.enabled"], id="set-windows")
         with Vertical(id="group-windows"):
             yield from file("files.virtio_iso")
@@ -256,14 +283,14 @@ class SetupApp(App):
             with Vertical(id="group-direct3d"):
                 yield Label("Direct3D in Windows: one or more, or none", classes="group-title")
                 yield Static(setup_lib.ROUTES_NOTE, classes="hint")
-                with Horizontal(classes="row"):
-                    for text, css in (("", "route-name"), ("Direct3D", "route-direct3d"), ("You supply", "route-supply")):
-                        yield Label(text, classes=css)
-                for name, route in OFFERED.items():
-                    with Horizontal(classes="row"):
-                        yield Checkbox(route.title, value=name in self._routes_for(self.settings), id=f"route-{name}", classes="route-name")
-                        yield Static(route.direct3d, classes="route-direct3d")
-                        yield Static(route.you_supply, classes="route-supply")
+                with Grid(id="routes"):
+                    for text in ("Route", "Direct3D", "You supply"):
+                        yield Static(text, classes="head")
+                    for name, route in OFFERED.items():
+                        with Vertical():
+                            yield Checkbox(route.title, value=name in self._routes_for(self.settings), id=f"route-{name}")
+                        yield Static(route.direct3d)
+                        yield Static(route.you_supply)
                 with Vertical(id="group-driver"):
                     yield from file("files.microsoft_wdk")
                     yield from file("files.microsoft_sdk")
@@ -277,15 +304,15 @@ class SetupApp(App):
         with VerticalScroll(id="body"):
             yield Static(title, classes="section-title")
             if self.mode == "init":
-                yield Label("Workspace directory", classes="section-title")
+                yield Label("Workspace directory", classes="section-title section")
                 yield Static("Holds built binaries (bin/, lib/), shared images (resources/), and VMs (vms/).", classes="hint")
                 yield Input(value=str(self.initial_workspace), id="ws-input")
             if self.mode != "vm":
-                yield Label("3D graphics", classes="section-title")
+                yield Label("3D graphics", classes="section-title section")
                 yield Static("Programs in the guests draw on the Mac's GPU. Building its part takes several minutes more.", classes="hint")
                 yield Checkbox("I want 3D graphics", value=self.settings["graphics.enabled"], id="set-3d")
                 yield from self._compose_windows()
-                yield Label("What this Mac has", classes="section-title")
+                yield Label("What this Mac has", classes="section-title section")
                 yield Static("", id="prereq", markup=False)
             else:
                 yield from self._compose_vm()
@@ -300,7 +327,7 @@ class SetupApp(App):
         yield Footer()
 
     def _compose_vm(self) -> ComposeResult:
-        yield Label("VM type", classes="section-title")
+        yield Label("VM type", classes="section-title section")
         with RadioSet(id="kind-select"):
             yield RadioButton("Debian 13 cloud image (direct Linux boot)", value=True, id="kind-debian")
             yield RadioButton("Install Linux or Windows from an ISO (UEFI)", id="kind-iso")
@@ -334,6 +361,11 @@ class SetupApp(App):
                 with Horizontal(classes="row", id="row-disk-mode"):
                     yield Label("Disk mode", classes="field-label")
                     yield Select(DISK_MODE_OPTIONS, value="use", allow_blank=False, id="vm-disk-mode", classes="field-input")
+                with Horizontal(classes="row", id="row-compress"):
+                    yield Label("Compression", classes="field-label")
+                    with Vertical(classes="checks"):
+                        yield Select(COMPRESSION_OPTIONS, value="none", allow_blank=False, id="vm-compress")
+                        yield Static("The copy is made as a compressed qcow2, which takes minutes for a large disk. What the guest writes later is not compressed.", id="compress-note", classes="hint")
                 with Horizontal(classes="row", id="row-disk-format"):
                     yield Label("Disk format", classes="field-label")
                     yield Select(FORMAT_OPTIONS_DEBIAN, value="raw", allow_blank=False, id="vm-disk-format", classes="field-input")
@@ -498,7 +530,7 @@ class SetupApp(App):
         elif sid == "vm-system":
             self._apply_system()
             self._sync_visibility()
-        elif sid in ("vm-disk-format", "vm-direct3d"):
+        elif sid in ("vm-disk-format", "vm-disk-mode", "vm-compress", "vm-direct3d"):
             self._sync_visibility()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -553,6 +585,9 @@ class SetupApp(App):
         self.query_one("#vm-advanced").display = is_full
         self.query_one("#row-existing-disk").display = kind == "disk"
         self.query_one("#row-disk-mode").display = kind == "disk"
+        copied = kind == "disk" and self.query_one("#vm-disk-mode", Select).value == "copy"
+        self.query_one("#row-compress").display = copied
+        self.query_one("#compress-note").display = copied and self.query_one("#vm-compress", Select).value != "none"
         self.query_one("#row-disk-format").display = kind in ("debian", "iso")
         self.query_one("#row-disk-size").display = kind in ("debian", "iso")
         self.query_one("#group-uefi").display = kind in ("iso", "disk")
@@ -739,9 +774,13 @@ class SetupApp(App):
             if not disk_path.is_file():
                 raise setup_lib.SetupError(f"Disk image not found: {disk_path}")
             disk_mode = setup_lib.normalize_disk_import_mode(str(self.query_one("#vm-disk-mode", Select).value))
+            compress = str(self.query_one("#vm-compress", Select).value) if disk_mode == "copy" else "none"
+            if compress != "none" and not self.has_qemu_img:
+                raise setup_lib.SetupError("A compressed copy needs qemu-img: brew install qemu")
             vm_payload.update({
                 "disk": str(disk_path),
                 "disk_mode": disk_mode,
+                "compress": compress,
             })
         return vm_payload
 

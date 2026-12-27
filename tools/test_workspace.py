@@ -39,7 +39,7 @@ def setup_page(mode, folder):
         def prevent(self, *_):
             return contextlib.nullcontext()
 
-    stubs = {name: MagicMock() for name in ("textual", "textual.app", "textual.containers", "textual.widgets")}
+    stubs = {name: MagicMock() for name in ("rich", "rich.text", "textual", "textual.app", "textual.containers", "textual.widgets")}
     stubs["textual.app"].App = App
     with patch.dict(sys.modules, stubs):
         import setup_ui
@@ -524,6 +524,29 @@ class SetupLibTests(unittest.TestCase):
             self.assertIn('media = "cdrom"', tpl_txt)
             self.assertIn('bus = "sata"', tpl_txt)
 
+    @unittest.skipUnless(setup_lib.find_qemu_img(), "needs qemu-img")
+    def test_a_copied_disk_can_be_compressed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = setup_lib.init_workspace(Path(tmp) / "repo", Path(tmp) / "ws")
+            src = Path(tmp) / "src.raw"
+            src.write_bytes(b"natemu " * 600000 + bytes(8 << 20))
+            os.truncate(src, 16 << 20)
+            make = lambda name, **kw: setup_lib.create_disk_vm(ws, name, str(src), display="none", **kw)
+            with patch.object(setup_lib, "find_ovmf", return_value={}), patch.object(setup_lib, "stage_ovmf", return_value={"kind": "image", "image": "f"}):
+                for kind in ("zstd", "zlib"):
+                    disk = make(kind, disk_mode="copy", compress=kind).parent / "disk.qcow2"
+                    info = json.loads(subprocess.check_output(["qemu-img", "info", "--output=json", str(disk)]))
+                    self.assertEqual((info["format"], info["format-specific"]["data"]["compression-type"]), ("qcow2", kind))
+                    self.assertLess(disk.stat().st_size, 2 << 20)
+                    subprocess.run(["qemu-img", "compare", "-q", str(src), str(disk)], check=True)
+                    self.assertIn('path = "disk.qcow2"', (ws / "vms" / kind / "vm.toml").read_text())
+                for options in ({"compress": "zstd"}, {"disk_mode": "copy", "compress": "lz4"}):
+                    with self.assertRaises(setup_lib.SetupError):
+                        make("bad", **options)
+                with patch.object(setup_lib, "_run", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    make("cut", disk_mode="copy", compress="zstd")
+                self.assertFalse((ws / "vms/cut/disk.qcow2").exists() or (ws / "vms/bad").exists())
+
     def test_update_runs_the_tool_by_the_name_the_revision_has(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -555,7 +578,7 @@ class SetupLibTests(unittest.TestCase):
                 self.assertEqual(container(None), ["graphics"], "3D is on in the settings")
                 firmware = next(i for i in setup_lib.check(repo, ws).items if i.label == "UEFI firmware")
                 self.assertTrue(firmware.ok and firmware.warn and "42 times" in firmware.detail)
-                self.assertIn("  ! UEFI firmware", firmware.lines()[0])
+                self.assertIn("  [!] UEFI firmware", check_setup.text(firmware.lines()))
                 with patch.object(check_setup, "macos_version", return_value="15.7"):
                     self.assertEqual([container(True), container(True, tests=True)], [[], ["tests"]])
                 (Path(tmp) / "config.toml").write_text('[build]\nbuilder = "ssh:u@h"\n')
