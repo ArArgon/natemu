@@ -286,6 +286,12 @@
 [fw-shell/fw-shell-natemu-virtio-gpu-window]
   fw-shell
 
+[fw-shell/fw-shell-natemu-windows7]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-windows7-qemu-edk2]
+  fw-shell
+
 [kvm-unit-tests/kut-kvm]
   smptest-kvm N=1
   smptest-kvm N=2

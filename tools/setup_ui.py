@@ -60,12 +60,12 @@ DISPLAY_OPTIONS: List[Tuple[str, str]] = [
     ("Bochs (fixed 1024x768)", "bochs"),
     ("None (headless serial)", "none"),
 ]
-SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows", "windows")]
+SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows 10 or 11", "windows"), ("Windows 7, 64-bit", "windows7")]
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
-         "files.apple_toolkit": "D3DMetal.framework"}
-ASKED = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
-         "files.apple_toolkit": "the D3DMetal.framework folder, or the folder it is in"}
+         "files.apple_toolkit": "Game Porting Toolkit"}
+ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
+         "files.apple_toolkit": "Game_Porting_Toolkit_3.0.dmg, as downloaded"}
 FP_OPTIONS: List[Tuple[str, str]] = [
     ("Fast (default)", "fast"),
     ("Accurate (strict x87/SSE)", "accurate"),
@@ -236,7 +236,7 @@ class SetupApp(App):
         """Bring the whole settings part up to date with its answers: what is asked, each file's state, and what is missing."""
         answers = self._answers()
         routes, graphics, windows = setup_lib.direct3d_routes(answers), answers["graphics.enabled"], answers["windows.enabled"]
-        items = setup_lib.check_windows(setup_lib.REPO, self.initial_workspace, answers)
+        items = setup_lib.check_windows(setup_lib.REPO, answers)
         risky = next((i.confirm for i in items if i.confirm), None)
         if risky and risky != self.risky:     # a yes is for one version only
             self.risky = risky
@@ -244,7 +244,7 @@ class SetupApp(App):
                 self.query_one("#set-risk", Checkbox).value = False
         if risky and self.query_one("#set-risk", Checkbox).value:
             answers["graphics.unsupported_toolkit"] = risky
-            items = setup_lib.check_windows(setup_lib.REPO, self.initial_workspace, answers)
+            items = setup_lib.check_windows(setup_lib.REPO, answers)
         self.answers, self.windows_items = answers, items
 
         self.query_one("#group-windows").display = windows
@@ -254,8 +254,11 @@ class SetupApp(App):
         self.query_one("#group-d3dmetal").display = "d3dmetal" in routes
         self.query_one("#set-risk").display = bool(risky)
         for item in items:
+            if item.image:     # what is left to do comes after this page
+                item.ok, item.warn, item.hint = True, True, None
             if item.setting:
-                state = Text("✓ the right one", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
+                good = "the workspace has it; the download may go" if f"/{setup_lib.SUPPLIED}/" in item.detail else "the right one"
+                state = Text(f"✓ {good}", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
                 self.query_one("#state-" + item.setting.replace(".", "-"), Static).update(state)
 
         groups = ("build", "guided", "vms", *(["graphics"] if graphics else []))
@@ -344,6 +347,7 @@ class SetupApp(App):
             with Horizontal(classes="row", id="row-system"):
                 yield Label("System", classes="field-label")
                 yield Select(SYSTEM_OPTIONS, value="linux", allow_blank=False, id="vm-system", classes="field-input")
+            yield Static(setup_lib.WINDOWS7_NOTE, id="windows7-note", classes="hint")
 
             with Vertical(id="vm-advanced"):
                 yield Label("Compute & storage", classes="group-title")
@@ -356,7 +360,7 @@ class SetupApp(App):
                     yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
                 with Horizontal(classes="row", id="row-hyperv"):
                     yield Label("Hyper-V", classes="field-label")
-                    yield Checkbox("Enlightenments (uncheck for Windows 7 UEFI)", value=True, id="vm-hyperv")
+                    yield Checkbox("Enlightenments", value=True, id="vm-hyperv")
                 with Horizontal(classes="row", id="row-existing-disk"):
                     yield Label("Existing disk", classes="field-label")
                     yield Input(value="", placeholder="/path/to/disk.qcow2 or disk.raw", id="vm-existing-disk", classes="field-input")
@@ -434,8 +438,11 @@ class SetupApp(App):
         else:
             self._sync_visibility()
 
+    def _system(self) -> str:
+        return str(self.query_one("#vm-system", Select).value) if self.selected_kind in ("iso", "disk") else "linux"
+
     def _is_windows(self) -> bool:
-        return self.selected_kind in ("iso", "disk") and self.query_one("#vm-system", Select).value == "windows"
+        return self._system() != "linux"
 
     def _virtio_iso(self) -> Tuple[str, Optional[str]]:
         """virtio-win.iso from the settings; "" when it is no good, with what to say then."""
@@ -448,8 +455,8 @@ class SetupApp(App):
         windows = self._is_windows()
         name, size = self.query_one("#vm-name", Input), self.query_one("#vm-disk-size", Input)
         self.query_one("#vm-disk-bus", Select).value = "sata" if windows else "virtio"
-        if name.value in ("linux", "windows"):
-            name.value = "windows" if windows else "linux"
+        if name.value in setup_lib.SYSTEMS:
+            name.value = self._system()
         if size.value in ("20G", "64G"):
             size.value = "64G" if windows else "20G"
         if windows:
@@ -476,7 +483,7 @@ class SetupApp(App):
             fmt_sel = self.query_one("#vm-disk-format", Select)
             disp_sel = self.query_one("#vm-display", Select)
 
-            default_names = ("debian", "linux", "windows", "imported", "my-vm", "")
+            default_names = ("debian", *setup_lib.SYSTEMS, "imported", "my-vm", "")
             if kind == "debian":
                 if name_in.value in default_names:
                     name_in.value = "debian"
@@ -574,7 +581,7 @@ class SetupApp(App):
         return not self._is_windows() and self.query_one("#vm-display", Select).value == "virtio-gpu"
 
     def _vm_can_have_direct3d(self) -> bool:
-        return self._is_windows() and bool(self.vm_routes) and self.query_one("#vm-display", Select).value == "virtio-gpu"
+        return self._system() == "windows" and bool(self.vm_routes) and self.query_one("#vm-display", Select).value == "virtio-gpu"
 
     def _vm_has_direct3d(self) -> bool:
         return self._vm_can_have_direct3d() and self.query_one("#vm-direct3d", Select).value != setup_lib.NO_ROUTE
@@ -597,7 +604,10 @@ class SetupApp(App):
         self.query_one("#row-forwards").display = is_full and net_on
         self.query_one("#row-3d").display = self._vm_can_have_3d()
         windows, (virtio, why), disc = self._is_windows(), self._virtio_iso(), self._vm_has_direct3d()
+        windows7 = self._system() == "windows7"
         self.query_one("#row-system").display = kind in ("iso", "disk")
+        self.query_one("#windows7-note").display = windows7
+        self.query_one("#row-hyperv").display = is_full and not windows7
         self.query_one("#row-iso-media").display = kind == "iso" and not windows
         self.query_one("#row-direct3d").display = self._vm_can_have_direct3d()
         self.query_one("#row-discs").display = windows and (bool(virtio) or disc)
@@ -748,7 +758,7 @@ class SetupApp(App):
             vm_payload.update({
                 "uefi": uefi_raw,
                 "driver_iso": driver_iso,
-                "system": "windows" if windows else "linux",
+                "system": self._system(),
             })
             if windows:
                 has_3d = self._vm_has_direct3d()

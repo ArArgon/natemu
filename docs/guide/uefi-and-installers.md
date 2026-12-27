@@ -87,13 +87,13 @@ An install takes minutes, not hours: on a rented M4 the offline Debian netinst i
 
 ## Windows
 
-Windows guests are experimental. `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
+Windows guests are experimental. For Windows 10 and 11, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
 the guided `tools/workspace vm` asks for the system too:
 
 - A SATA disk of 64 GB, which Windows installs to without a driver. Give another size with `--disk-size`.
 - `virtio-win.iso` as a second CD-ROM. Without its drivers Windows has no network, because natemu's only network card is a virtio one. Download it
   from [Fedora](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) and name it once with
-  `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`. After the installation, run `virtio-win-guest-tools.exe` on
+  `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`; the tool copies it into the workspace. After the installation, run `virtio-win-guest-tools.exe` on
   that disc in Windows. `--driver-iso none` leaves the disc out. When the file is not chosen or no longer there, the tool makes the VM without it
   and says what to add to `vm.toml` later.
 - With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
@@ -101,6 +101,20 @@ the guided `tools/workspace vm` asks for the system too:
   is left turned off in `vm.toml`; the build that makes it says what to change there.
 
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
+
+### Windows 7
+
+64-bit Windows 7 starts from a disk it is installed on: `tools/workspace vm disk NAME --disk PATH --os windows7`, or choose Windows 7 in the
+guided `tools/workspace vm`. The disk needs no change: `windows7 = true` in the VM's `vm.toml` gives the firmware what Windows 7 expects
+([configuration](configuration.md#booting-through-uefi)). To a VM you already have, add that line under `[boot.uefi]`. If you once put UefiSeven on
+the disk by hand, it can stay.
+
+- There is no Direct3D on the Mac's GPU for Windows 7, and the VM has none.
+- The drivers for the network card are on `virtio-win.iso` too, in the folders called `w7`.
+- `tools/workspace vm iso NAME --iso PATH --os windows7` makes a VM to install Windows 7 from its disc. The installation is untested.
+- 32-bit Windows 7 does not start: it has no UEFI boot.
+
+### 3D graphics
 
 Direct3D on the Mac's GPU, what it needs and how to install its driver: [3D graphics in Windows 10](windows-3d.md).
 

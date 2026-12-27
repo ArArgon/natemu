@@ -1,17 +1,22 @@
 """Core workspace, build, update, and VM creation helpers for tools/workspace (Python 3.9+, stdlib only)."""
 from __future__ import annotations
 
+import contextlib
+import filecmp
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+import textwrap
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 try:
     import boot_files
@@ -38,7 +43,8 @@ ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
-SYSTEMS = ("linux", "windows")
+SYSTEMS = ("linux", "windows", "windows7")
+WINDOWS7_NOTE = "Windows 7 has no Direct3D on the Mac's GPU, and Hyper-V is off, which it needs."
 NO_ROUTE = "none"
 
 # What `config` asks and sets, kept in workspace.toml: [graphics] enabled is "graphics.enabled". Each with its value when the file has none,
@@ -48,11 +54,15 @@ SETTINGS: Dict[str, Tuple[Any, str]] = {
     "graphics.windows": ([], "what draws Direct3D for Windows guests, one or more: dxmt, d3dmetal; empty for none"),
     "graphics.unsupported_toolkit": ("", "the version of Apple's toolkit that you use at your own risk, such as 4.0 beta 4"),
     "windows.enabled": (False, "Windows guests: check for what they need"),
-    "files.apple_toolkit": ("", "D3DMetal.framework from Apple's Game Porting Toolkit"),
+    "files.apple_toolkit": ("", "Apple's Game Porting Toolkit: its disk image as downloaded, or a D3DMetal.framework folder"),
     "files.virtio_iso": ("", "virtio-win.iso, the drivers for Windows guests"),
     "files.microsoft_wdk": ("", "Microsoft's package Microsoft.Windows.WDK.x64, a .nupkg file"),
     "files.microsoft_sdk": ("", "Microsoft's package Microsoft.Windows.SDK.CPP, a .nupkg file"),
 }
+# The workspace's own copies of the files that those settings name (take_in), so that the downloads can go.
+SUPPLIED = "resources/supplied"
+KEPT = {"files.apple_toolkit": "D3DMetal.framework", "files.virtio_iso": "virtio-win.iso",
+        "files.microsoft_wdk": "Microsoft.Windows.WDK.x64.nupkg", "files.microsoft_sdk": "Microsoft.Windows.SDK.CPP.nupkg"}
 
 
 class Route(NamedTuple):
@@ -576,6 +586,11 @@ def read_settings(workspace: Path) -> Dict[str, Any]:
             raise SetupError(f"{manifest}: {exc}") from None
         if key == "graphics.enabled" and name not in data.get(table, {}):
             out[key] = (workspace / "lib" / "renderer").is_dir()
+        if key.startswith("files.") and out[key]:
+            out[key] = str(workspace.resolve() / out[key])
+    built = workspace.resolve() / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework"     # in a workspace from before take_in, the only copy
+    if not os.path.exists(out["files.apple_toolkit"]) and built.is_dir() and not (workspace / SUPPLIED / built.name).exists():
+        out["files.apple_toolkit"] = str(built)
     return out
 
 
@@ -621,7 +636,8 @@ def write_settings(workspace: Path, settings: Dict[str, Any]) -> Dict[str, Any]:
     manifest = workspace / "workspace.toml"
     before, data = read_settings(workspace), _load_file(manifest)
     given = lambda key: key.split(".")[1] in data.get(key.split(".")[0], {})
-    lines = {k: None if v == "" else v for k, v in settings.items() if given(k) or v != SETTINGS[k][0] or v != before[k]}
+    inside = f"{workspace.resolve()}/"     # a file in the workspace is named from there, so that the folder can move
+    lines = {k: None if v == "" else v[len(inside):] if k.startswith("files.") and v.startswith(inside) else v for k, v in settings.items() if given(k) or v != SETTINGS[k][0] or v != before[k]}
     _atomic_write_text(manifest, edited_toml(manifest, lines))
     return {k: v for k, v in settings.items() if v != before[k]}
 
@@ -643,6 +659,10 @@ def write_workspace_manifest(workspace: Path, *, profile: str, commit: str) -> N
 
 
 # ---- Build & update ------------------------------------------------------------------------------
+
+def in_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
 
 def _run(cmd: List[str], *, cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> None:
     r = subprocess.run(cmd, cwd=cwd, env=env)
@@ -669,14 +689,18 @@ def _codesign_natemu(repo: Path, binary: Path) -> None:
     _run(["codesign", "--force", "--sign", "-", "--entitlements", str(entitlements), str(binary)])
 
 
-def check_windows(repo: Path, workspace: Optional[Path], settings: Dict[str, Any]) -> List[check_setup.CheckItem]:
-    """What these settings need for Windows guests. Without `workspace`, or for another toolkit than the one it has saved, the user's own must be there."""
+def check_windows(repo: Path, settings: Dict[str, Any]) -> List[check_setup.CheckItem]:
+    """What these settings need for Windows guests."""
     if not settings["windows.enabled"]:
         return []
     packages = _load_file(repo / "tools" / "windows-driver" / "pins.toml").get("packages", {})
-    saved = workspace and settings["files.apple_toolkit"] == read_settings(workspace)["files.apple_toolkit"]
-    copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework" if saved else None
-    return check_setup.check_windows(settings, packages, direct3d_routes(settings), copy if copy and copy.is_dir() else None, check_setup.macos_version())
+    return check_setup.check_windows(settings, packages, direct3d_routes(settings), check_setup.macos_version())
+
+
+def check_files(repo: Path, settings: Dict[str, Any]) -> List[check_setup.CheckItem]:
+    """Every file that the settings name, also one that nothing they turn on needs."""
+    everything = {**settings, "graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
+    return [i for i in check_windows(repo, everything) if i.setting and settings[i.setting]]
 
 
 def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, Any]] = None, *, tests: bool = False) -> check_setup.CheckResult:
@@ -684,7 +708,7 @@ def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, An
     wanted = read_settings(workspace) if workspace else {key: default for key, (default, _) in SETTINGS.items()}
     wanted.update(settings or {})
     res = check_setup.check_all(tests, graphics=wanted["graphics.enabled"], container=_builds_linux_here(repo))
-    res.items += check_windows(repo, workspace, wanted)
+    res.items += check_windows(repo, wanted)
     for name in chosen_parts(wanted) if workspace else []:
         lacking = [i for i in _missing_for(res, name) if not (i.always or i.confirm)]
         if lacking and not any(i.label.startswith("python3") for i in lacking) and part_is_current(repo, workspace, name):
@@ -705,6 +729,184 @@ def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, An
     return res
 
 
+# ---- The files the user gives, into the workspace ------------------------------------------------
+
+Ask = Callable[[str], Optional[bool]]     # a question whose answer is no unless the user says yes; None when nobody can answer
+
+
+class Declined(SetupError):
+    """The user said no to a licence, or to a version that natemu does not support."""
+
+
+def take_in(repo: Path, workspace: Path, ask: Ask) -> None:
+    """Copy the files that the settings name into the workspace and name the copies there. It comes before a build, because Apple's disk image has
+    questions for the user. A file that is not there or not the right one is left to the check, which says so."""
+    settings = read_settings(workspace)
+    for item in check_files(repo, settings):
+        key, given, kept = item.setting, Path(settings[item.setting]), workspace.resolve() / SUPPLIED / KEPT[item.setting]
+        if not (item.ok or item.image or item.confirm):
+            continue
+        if item.image and not in_terminal():
+            print(check_setup.text(item.lines()))
+            continue
+        try:
+            if key == "files.apple_toolkit":
+                done = _take_toolkit(workspace, given, kept, ask)
+            else:
+                done = given == kept or _take_file(given, kept)
+        except Declined as exc:
+            print(f"{exc} This toolkit is not used." + (" The one that the workspace has stays." if kept.exists() else " Direct3D with D3DMetal is left out, and the rest goes on.")
+                  + f"\nTo be asked again: {command(repo, workspace, f'config {key}={shlex.quote(str(given))}')}")
+            write_settings(workspace, {key: str(kept) if kept.exists() else ""})
+            continue
+        except (SetupError, OSError) as exc:
+            print(f"{given} could not be copied into the workspace: {exc}")
+            continue
+        if done and given != kept:
+            write_settings(workspace, {key: str(kept)})
+            users = [str(f) for f in sorted((workspace / "vms").glob("*/vm.toml")) if json.dumps(str(given)) in f.read_text(encoding="utf-8", errors="replace")]
+            print(f"The workspace has its own copy now: {kept}")
+            if users:
+                print("\n  ".join([f"These VMs still use {given}. Keep it, or write the new path in:", *users]))
+            elif workspace.resolve() not in given.parents:
+                print(f"natemu does not need {given} any more.")
+
+
+def _take_file(given: Path, kept: Path) -> bool:
+    if not (kept.is_file() and filecmp.cmp(given, kept)):
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        new = kept.with_name(f".{kept.name}.new")     # a copy that was stopped is never taken for a good one
+        new.unlink(missing_ok=True)
+        try:
+            _clone_raw_disk(given, new)
+            os.replace(new, kept)
+        finally:
+            new.unlink(missing_ok=True)
+    return True
+
+
+def _take_toolkit(workspace: Path, given: Path, kept: Path, ask: Ask) -> bool:
+    """D3DMetal.framework alone, from Apple's disk image or a folder. False when a question has nobody to answer it."""
+    note = kept.with_name(f"{kept.name}.from")     # which disk image it came from, so that the same one is not opened again
+    image = _sha256(given)
+    if image and kept.is_dir() and note.is_file() and note.read_text(encoding="utf-8") == image:
+        return True
+    with _toolkit_in(given, ask) if image else contextlib.nullcontext(given) as framework:
+        item = check_setup.toolkit_item(str(framework), read_settings(workspace)["graphics.unsupported_toolkit"], str(given))
+        if item.confirm:
+            yes = ask(f"{item.detail} Proceed at your own risk?")
+            if yes is None:
+                print(check_setup.text(item.lines()))
+                return False
+            if not yes:
+                raise Declined(f"You chose not to go on with {item.confirm}.")
+            write_settings(workspace, {"graphics.unsupported_toolkit": item.confirm})
+        elif not item.ok:
+            raise SetupError(item.detail)
+        if framework == kept:
+            return True
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        new, old = kept.with_name(f".{kept.name}.new"), kept.with_name(f".{kept.name}.old")
+        try:
+            for left in (new, old):
+                shutil.rmtree(left, ignore_errors=True)
+            _run(["ditto", str(framework), str(new)])
+            note.unlink(missing_ok=True)
+            if kept.exists():
+                kept.rename(old)
+            new.rename(kept)
+            if image:
+                _atomic_write_text(note, image)
+        finally:
+            if old.exists() and not kept.exists():
+                old.rename(kept)     # stopped between the two renames
+            for left in (new, old):
+                shutil.rmtree(left, ignore_errors=True)
+    return True
+
+
+@contextlib.contextmanager
+def _toolkit_in(image: Path, ask: Ask, nested: bool = True) -> Iterator[Path]:
+    """D3DMetal.framework in Apple's disk image, or in the image inside that one, for as long as the images are open."""
+    with _opened(image, ask) as folder:
+        found = next((Path(top, name) for top, names, _ in os.walk(folder) for name in names if name == "D3DMetal.framework"), None)
+        inner = sorted(folder.glob("*.dmg"), key=lambda p: (not p.name.startswith("Evaluation environment"), p.name)) if nested else []
+        if found:
+            yield found
+        elif inner:
+            with _toolkit_in(inner[0], ask, nested=False) as framework:
+                yield framework
+        else:
+            raise SetupError(f"there is no D3DMetal.framework in {image.name}")
+
+
+def _where_open(image: Path) -> Optional[Tuple[str, str]]:
+    """The device and the folder of a disk image that is open; the folder is "" when it shows none."""
+    r = subprocess.run(["hdiutil", "info", "-plist"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    for one in plistlib.loads(r.stdout)["images"] if r.returncode == 0 else []:
+        if os.path.realpath(one.get("image-path", "")) == os.path.realpath(image) and one.get("system-entities"):
+            return min((e["dev-entry"] for e in one["system-entities"]), key=lambda d: (len(d), d)), next((e["mount-point"] for e in one["system-entities"] if e.get("mount-point")), "")
+    return None
+
+
+@contextlib.contextmanager
+def _opened(image: Path, ask: Ask) -> Iterator[Path]:
+    """What is in a disk image, as a folder: read-only, not shown in the Finder, and closed at the end whatever happens. One that the user has open is used
+    as it is and stays open."""
+    there = _where_open(image)
+    if there and there[1]:
+        yield Path(there[1])
+        return
+    licence = _agree(image, ask)
+    print(f"Opening {image.name} ...", flush=True)
+    folder = Path(tempfile.mkdtemp(prefix="natemu-image-")).resolve()
+    try:
+        # With a licence hdiutil gets the terminal, because it may ask as well. (No checksums: what counts is Apple's signature on the framework.)
+        r = subprocess.run(["hdiutil", "attach", str(image), "-readonly", "-nobrowse", "-noautoopen", "-noverify", "-mountpoint", str(folder)],
+                           stdin=None if licence else subprocess.DEVNULL, stdout=None if licence else subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if "attach canceled" in r.stderr:
+            raise Declined(f"You did not agree to the licence of {image.name}.")
+        if r.returncode or not os.path.ismount(folder):
+            raise SetupError(f"{image.name} cannot be opened: {(r.stderr.strip().splitlines() or ['no reason given'])[-1]}")
+        yield folder
+    finally:
+        before = signal.signal(signal.SIGINT, signal.SIG_IGN)     # a second Ctrl-C must not leave it open
+        try:
+            left = _where_open(image)
+            if left and subprocess.run(["hdiutil", "detach", left[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                subprocess.run(["hdiutil", "detach", "-force", left[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        finally:
+            signal.signal(signal.SIGINT, before)
+
+
+def _agree(image: Path, ask: Ask) -> bool:
+    """Whether the image has a licence. hdiutil shows one in plain text and asks. One in RTF alone, such as Apple's, it passes over without a word
+    (macOS 27.3), so that one is shown and asked about here; and an image whose licence cannot be shown is not opened."""
+    with open(image, "rb") as f:
+        f.seek(-512, os.SEEK_END)
+        end = f.read(512)
+        f.seek(int.from_bytes(end[216:224], "big"))
+        try:
+            parts = plistlib.loads(f.read(int.from_bytes(end[224:232], "big")))["resource-fork"]
+        except (ValueError, KeyError, plistlib.InvalidFileException):
+            raise SetupError(f"{image.name}: cannot tell whether it has a licence") from None
+    if "TEXT" in parts or not {"LPic", "RTF "} & set(parts):
+        return "TEXT" in parts
+    texts = [subprocess.run(["textutil", "-stdin", "-stdout", "-format", "rtf", "-convert", "txt", "-encoding", "UTF-8"], input=p["Data"], stdout=subprocess.PIPE).stdout.decode()
+             for p in parts.get("RTF ", [])]
+    if not texts or not all(t.strip() for t in texts):
+        raise SetupError(f"{image.name} has a licence that cannot be shown here. Open it in the Finder, and give the D3DMetal.framework folder that is in it")
+    print(f"{image.name} comes with a licence. Read it (space: the next page, q: the end), then say whether you agree.", flush=True)
+    text = "\n".join(textwrap.fill(line, 78) for t in texts for line in t.splitlines()) + "\n"
+    if subprocess.run("${PAGER:-more}", shell=True, input=text, text=True).returncode:
+        print(text)
+    if ask("Do you agree to this licence?") is not True:
+        raise Declined(f"You did not agree to the licence of {image.name}.")
+    return True
+
+
 def _builds_linux_here(repo: Path) -> bool:
     """Whether the Linux build steps run in this Mac's `container`, not on another machine (testkit.artifacts.container_builder)."""
     builder = os.environ.get("NATEMU_CONTAINER_BUILDER")
@@ -714,17 +916,13 @@ def _builds_linux_here(repo: Path) -> bool:
 
 
 def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: bool = True, source_note: str = "",
-          new: bool = False, ask: Callable[[str], Optional[bool]] = lambda question: None) -> Optional[str]:
+          new: bool = False) -> Optional[str]:
     """Check, then build natemu and what the workspace's settings ask for. Returns why a chosen part is not there, None when all is; without
     natemu itself it raises. `is_workspace`: False for a build into the checkout, which has no settings and gets natemu alone.
-    `new`: init's build, which starts with a summary. `ask`: whether to go on at one's own risk; None when nobody can answer."""
+    `new`: init's build, which starts with a summary."""
     if is_workspace:
         _manifest_with(workspace, profile="", commit="")     # a file it cannot change stops it now, not after the build
     chk = check(repo, workspace if is_workspace else None)
-    version = next((i.confirm for i in chk.items if i.confirm), None)
-    if version and ask(f"{check_setup.toolkit_warning(version)} Proceed at your own risk?"):
-        write_settings(workspace, {"graphics.unsupported_toolkit": version})
-        chk = check(repo, workspace)
     if chk.missing(*(g for g in check_setup.GROUPS if g not in ("guided", "vms", "tests"))):
         print(check_setup.text([*chk.lines(short=True), *chk.fixes()]))
     if not chk.build_ok():
@@ -843,17 +1041,11 @@ def _framework(repo: Path, *args: str) -> Optional[str]:
     return r.stdout.splitlines()[-1] if r.returncode == 0 else None
 
 
-def _toolkit(workspace: Path) -> Path:
-    """The user's copy of Apple's framework, or the workspace's when that is gone, such as a disk image that is no longer open."""
-    given = read_settings(workspace)["files.apple_toolkit"]
-    copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework"
-    return Path(given) if os.path.exists(given) or not copy.is_dir() else copy
-
-
 def _part_key(repo: Path, workspace: Path, name: str) -> Optional[str]:
     """What the part would be made from now, as the test framework sums it up."""
     kind = _renderer_kind() if name == "renderer" else name
-    return _framework(repo, "key", kind, *([str(_toolkit(workspace))] if name == "d3dmetal" else []))
+    toolkit = [read_settings(workspace)["files.apple_toolkit"]] if name == "d3dmetal" else []
+    return _framework(repo, "key", kind, *toolkit) if all(toolkit) else None
 
 
 def _sha256(path: Path) -> str:
@@ -971,7 +1163,7 @@ def build_direct3d(repo: Path, workspace: Path, route: str) -> None:
     out, key = workspace / "lib" / PARTS[route].path, _part_key(repo, workspace, route)     # the key first: a change during the build counts
     if key is None:
         raise SetupError("the reason is above")
-    source = check_setup.homebrew("llvm@15") if route == "dxmt" else _toolkit(workspace)
+    source = check_setup.homebrew("llvm@15") if route == "dxmt" else read_settings(workspace)["files.apple_toolkit"]
     with tempfile.TemporaryDirectory(prefix=f"natemu-{route}-") as work:
         _run_script(repo, route, ["sh", repo / "tools" / "renderer" / f"{route}.sh", work, out, source])
     _write_fingerprint(out, key)
@@ -1506,6 +1698,7 @@ def _write_uefi_vm(
     use_control: bool,
     fp_mode: str,
     hyperv: bool = True,
+    windows7: bool = False,
 ) -> Path:
     lines = [
         f"# {clean}: {header_comment}. Relative paths resolve from this file's folder.",
@@ -1534,6 +1727,8 @@ def _write_uefi_vm(
         lines.append(f'code = {json.dumps(ovmf["code"])}')
         lines.append(f'vars = {json.dumps(ovmf["vars"])}')
     lines.append('nvram = "nvram.bin"')
+    if windows7:
+        lines.append("windows7 = true               # what Windows 7 needs from the firmware, and no other system")
 
     if iso is not None:
         lines.extend([
@@ -1551,7 +1746,7 @@ def _write_uefi_vm(
         lines.extend([
             "",
             "# Optional driver ISO (remove once guest drivers are installed).",
-            *_cdrom("drivers", str(driver_iso)),
+            *_cdrom("drivers", os.path.relpath(driver_iso, vm_dir.resolve()) if workspace.resolve() in driver_iso.parents else str(driver_iso)),
         ])
 
     lines.extend([*discs, "", "[[disk]]", 'id = "root"'])
@@ -1578,14 +1773,18 @@ def _write_uefi_vm(
     return vm_toml
 
 
-def _is_windows(system: str, three_d: bool, direct3d: Optional[str]) -> bool:
+def _is_windows(system: str, three_d: bool, direct3d: Optional[str], driver_disc: Optional[bool], display_dev: str) -> bool:
     if system not in SYSTEMS:
         raise SetupError(f"invalid system {system!r}; expected one of: {', '.join(SYSTEMS)}")
+    if system == "windows7" and (three_d or driver_disc or direct3d not in (None, NO_ROUTE)):
+        raise SetupError("Windows 7 gets no 3D graphics from natemu: neither --3d nor --direct3d nor --3d-disc goes with --os windows7")
+    if system == "windows7" and display_dev == "none":
+        raise SetupError("Windows 7 does not start without a display")
     if three_d and system == "windows":
         raise SetupError("--3d is for Linux guests; for Windows: --direct3d " + "|".join(name for name, r in ROUTES.items() if r.offered))
     if direct3d not in (None, NO_ROUTE) and system != "windows":
         raise SetupError("--direct3d is for Windows guests (--os windows); for Linux: --3d")
-    return system == "windows"
+    return system != "linux"
 
 
 def no_network(virtio_iso: str) -> Optional[str]:
@@ -1642,7 +1841,9 @@ def create_iso_vm(
     driver_disc: Optional[bool] = None,
 ) -> Path:
     parse_size(ram)
-    windows = _is_windows(system, three_d, direct3d)
+    display_dev = normalize_display(display, default="virtio-gpu")
+    windows = _is_windows(system, three_d, direct3d, driver_disc, display_dev)
+    hyperv = hyperv and system != "windows7"
     target_bytes = parse_size(disk_size or ("64G" if windows else "20G"))
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
@@ -1657,7 +1858,6 @@ def create_iso_vm(
     media = normalize_iso_media(iso_media)
     if windows and media != "cdrom":
         raise SetupError("Windows starts its installer only from a CD-ROM (--iso-media cdrom)")
-    display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
@@ -1669,7 +1869,9 @@ def create_iso_vm(
     if not iso.is_file():
         raise SetupError(f"ISO file not found: {iso}")
     drv, no_drivers = _driver_iso(workspace, driver_iso, windows, net)
-    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
+    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if system == "windows" else WindowsParts()
+    if system == "windows7":
+        extra = extra._replace(next_steps=[WINDOWS7_NOTE, *(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if drv else [])])
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
     if use_control:
@@ -1709,6 +1911,7 @@ def create_iso_vm(
         use_control=use_control,
         fp_mode=fp_mode,
         hyperv=hyperv,
+        windows7=system == "windows7",
     )
 
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
@@ -1760,7 +1963,9 @@ def create_disk_vm(
     parse_size(ram)
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
-    windows = _is_windows(system, three_d, direct3d)
+    display_dev = normalize_display(display, default="virtio-gpu")
+    windows = _is_windows(system, three_d, direct3d, driver_disc, display_dev)
+    hyperv = hyperv and system != "windows7"
     bus = normalize_disk_bus(disk_bus or ("sata" if windows else None), uefi=True)
     mode = normalize_disk_import_mode(disk_mode)
     if compress not in COMPRESSIONS:
@@ -1769,7 +1974,6 @@ def create_disk_vm(
         raise SetupError("only a copy of the disk can be compressed: --disk-mode copy")
     if compress != "none" and not find_qemu_img():
         raise SetupError("A compressed copy needs qemu-img: brew install qemu")
-    display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
@@ -1781,7 +1985,9 @@ def create_disk_vm(
     if not src_disk.is_file():
         raise SetupError(f"Disk image not found: {src_disk}")
     drv, no_drivers = _driver_iso(workspace, driver_iso, windows, net)
-    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
+    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if system == "windows" else WindowsParts()
+    if system == "windows7":
+        extra = extra._replace(next_steps=[WINDOWS7_NOTE, *(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if drv else [])])
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
     if use_control:
@@ -1829,6 +2035,7 @@ def create_disk_vm(
         use_control=use_control,
         fp_mode=fp_mode,
         hyperv=hyperv,
+        windows7=system == "windows7",
     )
 
     print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
@@ -1851,7 +2058,7 @@ def create_template_vm(workspace: Path, name: str = "my-vm") -> Path:
 ram = "4G"
 vcpus = 4
 # tablet = true                                                # virtio absolute pointer (no mouse capture)
-# hyperv = false                                               # disable Hyper-V enlightenments (needed for Win7 UEFI SMP)
+# hyperv = false                                               # disable Hyper-V enlightenments
 # transport = {{ disk = "mmio", nic = "mmio", rng = "mmio" }}    # kernel boot only; UEFI uses PCI
 
 # [engine]
@@ -1870,6 +2077,7 @@ cmdline = "root=/dev/vda1 ro console=ttyS0 consoleblank=0"
 # [boot.uefi]
 # image = "../../resources/OVMF.fd"
 # nvram = "nvram.bin"
+# windows7 = true                                              # for Windows 7, and no other system
 
 # Optional installer / driver CD-ROMs (ATAPI over SATA; works for Linux and Windows):
 # [[disk]]

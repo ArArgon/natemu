@@ -183,8 +183,8 @@ Anything missing refuses the launch, never a run without 3D. `renderer.pins` hol
 `tools/renderer/build.sh` builds from it and copies it into the folder, and a different copy is refused. A guest that does not use 3D
 keeps its 2D display.
 The same virglrenderer build also has Neptune, Direct3D for Windows guests, on what `lib/renderer/neptune` holds: `dxmt/` (`tools/renderer/dxmt.sh`: the
-DXMT library, LGPL and so never linked into natemu) and `d3dmetal/` (`tools/renderer/d3dmetal.sh`: Apple's D3DMetal.framework as the user downloaded it, 3.0 or
-later, UTM's connector to it, and a render server for both processors, since D3DMetal 3.0 is Intel code and runs under Rosetta). Each script
+DXMT library, LGPL and so never linked into natemu) and `d3dmetal/` (`tools/renderer/d3dmetal.sh`: Apple's D3DMetal.framework, 3.0 or later, unchanged, which
+`tools/workspace` takes from the disk image that the user downloaded, UTM's connector to it, and a render server for both processors, since D3DMetal 3.0 is Intel code and runs under Rosetta). Each script
 builds one folder, from its commits in `tools/renderer/neptune.pins` and, for the render server, `renderer.pins`; the folder's `pins` names them. A build that
 fails leaves the folder that was there. The guest's driver and the renderer are a pair: their protocol has changed without its version number changing, so
 virglrenderer moves only together with the Windows driver.

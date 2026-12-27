@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ import setup_lib
 
 def _ask(question: str, default: bool = True) -> Optional[bool]:
     """Yes or no; None without a terminal."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not setup_lib.in_terminal():
         return None
     answer = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
     return answer in ("y", "yes") or default and not answer
@@ -63,12 +64,13 @@ def _config(repo: Path, ws: Path, args: argparse.Namespace) -> None:
     if args.settings:
         settings = setup_lib.parse_settings(args.settings)
         _check_files(repo, ws, settings)
-    elif sys.stdin.isatty() and sys.stdout.isatty():
+    elif setup_lib.in_terminal():
         settings = _run_guided_ui("config", workspace=ws)["settings"]
     else:
         raise setup_lib.SetupError("the questions need a terminal; without one: tools/workspace config KEY=VALUE, or config --show")
     changed = setup_lib.write_settings(ws, settings)
     print(f"Saved in {ws / 'workspace.toml'}: " + (", ".join(f"{k} = {setup_lib.format_toml_value(v)}" for k, v in changed.items()) or "nothing changed"))
+    setup_lib.take_in(repo, ws, _ask_risk)
     if args.build if args.build is not None else _ask("Build now?"):
         _fail_if(setup_lib.build(repo, ws))
     else:
@@ -76,17 +78,10 @@ def _config(repo: Path, ws: Path, args: argparse.Namespace) -> None:
 
 
 def _check_files(repo: Path, ws: Path, settings: dict) -> None:
-    """Refuse a file that is not there or not the right one before it is saved. A version of Apple's toolkit that natemu does not support is asked about."""
-    everything = {**setup_lib.read_settings(ws), **settings, "graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
-    for item in setup_lib.check_windows(repo, None, everything):
-        if not settings.get(item.setting) or item.ok:
-            continue
-        if not item.confirm:
+    """Refuse a file that is not there or not the right one before it is saved. What Apple's toolkit has to ask comes after that."""
+    for item in setup_lib.check_files(repo, {**setup_lib.read_settings(ws), **settings}):
+        if settings.get(item.setting) and not (item.ok or item.image or item.confirm):
             raise setup_lib.SetupError(f"{item.setting}: {item.detail}")
-        if _ask_risk(f"{item.detail} Proceed at your own risk?"):
-            settings["graphics.unsupported_toolkit"] = item.confirm
-        else:
-            print(setup_lib.check_setup.text(item.lines()))
 
 
 def _dispatch_vm(ws: Path, choice: dict) -> None:
@@ -245,14 +240,14 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
         "--hyperv",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Hyper-V enlightenments (default: enabled; use --no-hyperv for Windows 7 UEFI SMP)",
+        help="Hyper-V enlightenments (default: enabled; always off with --os windows7)",
     )
 
 
 def _add_windows_args(p: argparse.ArgumentParser) -> None:
     routes = [name for name, route in setup_lib.ROUTES.items() if route.offered]
     p.add_argument("--os", dest="system", choices=setup_lib.SYSTEMS, default="linux",
-                   help="the guest's system; windows takes a SATA disk and attaches the driver discs the workspace has (default: linux)")
+                   help="the guest's system; windows (10 and 11) takes a SATA disk and attaches the driver discs the workspace has; windows7 (64-bit) takes a SATA disk and has no 3D (default: linux)")
     p.add_argument("--driver-iso", help="a second CD-ROM with drivers, or none (default: for Windows virtio-win.iso from the settings, else none)")
     p.add_argument("--direct3d", choices=(*routes, setup_lib.NO_ROUTE), default=None,
                    help="for Windows: what draws Direct3D on the Mac's GPU (default: the first one the workspace has, if any)")
@@ -390,12 +385,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.path and ws_arg:
                 parser.error("init DIR and --path: give one of them")
             initial_ws = Path(args.path or ws_arg or setup_lib.DEFAULT_WORKSPACE).expanduser()
-            if not args.no_guide and sys.stdin.isatty() and sys.stdout.isatty():
+            if not args.no_guide and setup_lib.in_terminal():
                 choice = _run_guided_ui("init", workspace=initial_ws)
                 ws = setup_lib.init_workspace(repo, Path(choice["workspace"]))
                 setup_lib.write_settings(ws, choice["settings"])
             else:
                 ws = setup_lib.init_workspace(repo, initial_ws)
+            setup_lib.take_in(repo, ws, _ask_risk)
             problem = setup_lib.build(repo, ws, debug=args.debug, new=True)
             print(f"\nnatemu is ready in {ws}. To create a VM:\n  tools/workspace vm")
             _fail_if(problem)
@@ -404,8 +400,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "build":
             ws, note = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)
             if known_ws:
-                setup_lib.require_workspace(ws)
-            _fail_if(setup_lib.build(repo, ws, debug=args.debug, is_workspace=known_ws, source_note=note, ask=_ask_risk))
+                setup_lib.take_in(repo, setup_lib.require_workspace(ws), _ask_risk)
+            _fail_if(setup_lib.build(repo, ws, debug=args.debug, is_workspace=known_ws, source_note=note))
             return 0
 
         if args.command == "update":
@@ -417,7 +413,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "vm":
             ws = _known_workspace(repo, ws_arg)
             if args.vm_kind is None:
-                if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                if not setup_lib.in_terminal():
                     parser.parse_args(["vm", "--help"])
                     return 2
                 choice = _run_guided_ui("vm", workspace=ws)
@@ -487,9 +483,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     except setup_lib.SetupError as exc:
         print(f"workspace: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("\nworkspace: stopped", file=sys.stderr)
+        return 130
     return 0
 
 
 if __name__ == "__main__":
+    for sig in (signal.SIGHUP, signal.SIGTERM):     # a closed terminal ends the tool as Ctrl-C does, so that it closes the disk images it opened
+        if signal.getsignal(sig) == signal.SIG_DFL:
+            signal.signal(sig, lambda number, _: sys.exit(128 + number))
     sys.stdout.reconfigure(line_buffering=True)     # in order with the builds' own output, and nothing lost when `update` starts the new version
     raise SystemExit(main())

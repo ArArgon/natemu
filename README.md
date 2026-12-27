@@ -18,8 +18,10 @@ natemu is experimental. What works today:
 - **3D graphics:** Linux programs can draw on the Mac's GPU. This is new and off by default
   ([3D graphics](docs/guide/graphics.md)). There is an experiment for games and other 3D programs in Windows 10 too
   ([3D graphics in Windows 10](docs/guide/windows-3d.md)).
+- **Windows, as an experiment:** Windows 10 and 64-bit Windows 7 start from a disk they are installed on
+  ([Windows guests](docs/guide/uefi-and-installers.md#windows)).
 
-Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
+Not yet supported: a tested Windows installation, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
 AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get
 slightly less precise results than on a PC ([floating point](docs/guide/floating-point.md)).
 
@@ -76,7 +78,7 @@ self-contained and does not depend on the source checkout:
   bin/                 # natemu, natemu-viewer, natemu-run
   lib/                 # fexc, natemu-runtime and, with 3D, renderer (natemu-run passes them to natemu);
                        # windows/ has the disc with the 3D driver for Windows
-  resources/           # shared base images and UEFI firmware files
+  resources/           # shared base images and UEFI firmware files; supplied/ has copies of the files you gave
   vms/<name>/vm.toml   # one self-contained folder per VM
 ```
 
@@ -123,8 +125,10 @@ tools/workspace config --show                   # prints them all, with what eac
 ```
 
 Some answers need files that you download, such as Windows drivers. The page has a field for each, or set it with
-`tools/workspace config files.virtio_iso=/path/to/virtio-win.iso`; the file is checked at once. You can leave a file for later: the tool
-then builds everything else and says what it left out.
+`tools/workspace config files.virtio_iso=/path/to/virtio-win.iso`. Give each file as you downloaded it. The tool checks it and copies it into
+the workspace, in `resources/supplied`, before it builds anything; it then tells you that you can delete the download. You can leave a file
+for later: the tool then builds everything else and says what it left out. Emptying a field makes the tool forget the file; the copy stays
+until you delete it, because a VM may still use it.
 
 `tools/workspace path` prints the remembered workspace and `tools/workspace path DIR` switches to another one you have. To use
 another one for a single command, add `--path DIR`. `tools/workspace --help` lists every command. (Until December 2026 the tool was called
@@ -134,8 +138,8 @@ Create more VMs anytime with `tools/workspace vm` (guided), or directly:
 
 ```sh
 tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
-tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
-tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows] [--disk-mode use|overlay|copy] [--compress zstd|zlib] [--disk-bus virtio|sata]
+tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows|windows7] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
+tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows|windows7] [--disk-mode use|overlay|copy] [--compress zstd|zlib] [--disk-bus virtio|sata]
 tools/workspace vm template [NAME]
 ```
 
