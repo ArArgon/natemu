@@ -2715,6 +2715,21 @@ class Slice1X87Commit(unittest.TestCase):
         self.assertGreater(stale, mapped // 2)
 
 
+    def test_every_x87_instruction_alone_needs_no_spill_slot(self):
+        # (the host refuses a block with one: with one instruction left there is nothing to retry, and the program gets #UD)
+        forms = [bytes((op, modrm)).hex() for op in range(0xd8, 0xe0) for modrm in (*range(0, 0x40, 8), *range(0xc0, 0x100)) if modrm & 7 in (0, 1, 5)
+                 or op in (0xd9, 0xdb)]
+        seen = 0
+        for bits in ('64', '32'):
+            for mode in ([], ['--x87-80']):
+                for unmasked in ([], ['--x87-unmasked', '0x3f']):
+                    for form in forms:
+                        d, rc = run(form, RIP, '--bitness', bits, *mode, *unmasked, '--max-insts', '1')
+                        if rc: continue   # (a form that is not an instruction)
+                        seen += 1
+                        self.assertEqual(d['code']['layout']['spill_bytes'], 0, (form, bits, mode, unmasked))
+        self.assertGreater(seen, 1500)
+
     def test_a_restarted_compile_keeps_no_x87_map_of_the_first_attempt(self):
         # (The review of M2 task 4's map.) FEX's JIT starts a unit over when its code outgrows the buffer or a branch's
         # reach; what the x87 hooks recorded for the first attempt (the maps, the slots of a map not yet closed) must go
