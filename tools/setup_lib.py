@@ -1543,8 +1543,9 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
         if not there:
             notes.append(f"The disc with natemu's 3D driver for Windows is not built yet. Run {build_first}")
         elif route != NO_ROUTE:
-            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D. It asks, turns on test-signing\n"
-                         "  mode, which lowers the security of this Windows, and restarts Windows twice.")
+            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D: of the two files that the\n"
+                         "  Explorer calls install, the one of type Windows Command Script. It asks, turns on test-signing mode, which lowers\n"
+                         "  the security of this Windows, and restarts Windows twice.")
         else:
             notes.append("This VM has the disc with the 3D driver, but no Direct3D, so installing that driver brings it nothing.")
     return WindowsParts(acceleration, discs, [*notes, *(["In Windows, once it is installed:", *steps] if steps else [])])
@@ -1780,7 +1781,7 @@ def _write_uefi_vm(
     if iso is not None:
         lines.extend([
             "",
-            "# Remove this ISO block once installation finishes so the VM boots from the target disk.",
+            "# The installer's disc. Once the system is installed, remove this block: the VM does not start when the ISO file is gone, and some systems start the installer again.",
             "[[disk]]",
             'id = "iso"',
             f"path = {json.dumps(str(iso))}",
@@ -1988,6 +1989,14 @@ def create_iso_vm(
         print("  (add --no-viewer to run without opening natemu-viewer)")
     extra_hint = ' (and id = "drivers")' if drv is not None else ""
     if filled.virtio_disc:
+        print('Press a key when the screen says "Press any key to boot from CD or DVD": that is about 2 seconds after the start, for 3 seconds.\n'
+              'If it says "Start PXE" instead, press Ctrl-A, then x in the terminal and start the VM again.')
+    if system == "windows":
+        if net:
+            print('Windows asks for a network before it has the driver for one: choose "I don\'t have internet", then "Continue with limited setup".')
+        print("Windows then starts from its disk, also with the ISO still attached. Before you move or delete the ISO file, remove the\n"
+              '[[disk]] id = "iso" block from vm.toml: without the file the VM does not start.')
+    elif filled.virtio_disc:
         print('Once Windows is installed, remove the [[disk]] id = "iso" block from vm.toml' + (', and id = "drivers" after its drivers are in.' if drv else "."))
     else:
         print(

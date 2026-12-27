@@ -94,7 +94,7 @@ P2 and P3 features shipped and explicitly defer the rest.
 | CPU and multiprocessor startup | P1 | Partial | PREFETCHW, MCE/MCA, required MSRs and INIT/SIPI support Windows 10. Verify the Windows 11 CPU requirements. |
 | [PAT and MTRRs](../tests/system/run_m2.py) | P1 | Built | Guest page and physical range settings determine effective memory types. |
 | [Timers and interrupts](design/interrupts-smp.md) | P1 | Built | APIC, RTC, ACPI PM timer and Hyper-V synthetic timers, interrupts and remote TLB flushes. |
-| Windows 10 installation | P1 | Partial | An installed IoT Enterprise LTSC guest runs. Reproduce a clean install through first reboot and document the steps. |
+| Windows 10 installation | P1 | Partial | A clean install of Enterprise LTSC 2021 from its disc, through the drivers to Direct3D 11, worked once; [the steps](guide/uefi-and-installers.md#windows). Record install and boot times with a repeatable case. |
 | Windows 11 installation | P1 | Open | Establish the stock-media path and document TPM and Secure Boot checks, installation options and limitations. |
 | Signed virtio-win drivers | P1 | Partial | On both versions, check SATA and virtio storage, load drivers from a second ISO and verify networking, resize and tablet input after removing it. |
 | 32-bit and 64-bit application execution | P1 | Partial | [Both run on Windows 10](work/windows-performance.md#application-startup). Verify both on Windows 11 with networking, audio and input active. |
