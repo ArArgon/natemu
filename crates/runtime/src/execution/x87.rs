@@ -345,12 +345,12 @@ fn helper80(function: u64, fcw: u64) -> bool {
     if unsafe { natemu_f80_helper(function as u32, fcw as u32, &mut e) } == 0 {
         return false;
     }
-    // I5c: an unmasked stack fault, IE or ZE leaves TOP and the operands unchanged, setting only its flags (and C1 for the
+    // I5c: an unmasked stack fault, IE, DE or ZE leaves TOP and the operands unchanged, setting only its flags (and C1 for the
     // stack fault: SDM Vol.1 8.5.1-8.5.3).
-    use natemu_abi::x87::flag::{IE, SF, ZE};
+    use natemu_abi::x87::flag::{DE, IE, SF, ZE};
     let unmasked = fpsr_bits(x87_unmasked(fcw)) as u32;
-    let pre = e.flags & if e.flags & SF != 0 { IE | SF } else { IE | ZE };
-    if pre & unmasked & (IE | ZE) != 0 {
+    let pre = e.flags & if e.flags & SF != 0 { IE | SF } else { IE | DE | ZE };
+    if pre & unmasked & (IE | DE | ZE) != 0 {
         let c1 = if e.flags & SF != 0 { e.c[1] } else { -1 };
         e = Effect { c: [-1, c1, -1, -1], flags: pre, ..Default::default() };
     }

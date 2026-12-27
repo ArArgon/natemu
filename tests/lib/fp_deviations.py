@@ -38,21 +38,20 @@ CLASSES = {
 }
 
 
-# The x87 deviations that do not depend on the mode (docs/design/floating-point.md, "x87 deviations on every Mac" and the lists after it):
-# registered here by name so a runner or a known-bugs entry can cite them; no runner case is judged by them today (the doubles
-# items are the campaigns' expected failures; the two flag items lie outside what the x87 runners compare: UE and PE are not
-# judged there, and no case computes on a register that holds a denormal double).
+# The other x87 deviations of fast mode (docs/design/floating-point.md, "x87 deviations of fast mode on every Mac" and the list after
+# it; accurate mode computes in 80 bits): registered here by name so a runner or a known-bugs entry can cite them; no runner case is
+# judged by them today (the doubles items are the campaigns' expected failures; the two flag items lie outside what the x87 runners
+# compare: UE and PE are not judged there, and no case computes on a register that holds a denormal double).
 # name: (where it applies, description)
 X87_OTHER = {
-    'x87-doubles': ('every Mac, both modes', 'x87 registers hold 64-bit doubles, not the 80-bit format: `long double` has the precision and range of `double` (the list above)'),
-    'x87-band-ue-flag': ('Macs without FEAT_AFP, both modes', 'with UE masked, an x87 result just below the smallest normal number of its format that rounds up to it sets the status word\'s UE flag: FST/FSTP m32 below the smallest normal float, arithmetic below the smallest normal double (Arm judges tininess before rounding)'),
-    'x87-register-de': ('Macs with FEAT_AFP, both modes', 'an x87 instruction on a register that holds a denormal double sets the status word\'s DE flag; on x86 the register holds a normal 80-bit number and DE stays clear'),
+    'x87-doubles': ('every Mac', 'x87 registers hold 64-bit doubles, not the 80-bit format: `long double` has the precision and range of `double` (the list above)'),
+    'x87-band-ue-flag': ('Macs without FEAT_AFP', 'with UE masked, an x87 result just below the smallest normal number of its format that rounds up to it sets the status word\'s UE flag: FST/FSTP m32 below the smallest normal float, arithmetic below the smallest normal double (Arm judges tininess before rounding)'),
+    'x87-register-de': ('Macs with FEAT_AFP', 'an x87 instruction on a register that holds a denormal double sets the status word\'s DE flag; on x86 the register holds a normal 80-bit number and DE stays clear'),
 }
 
 # The modes each deviation is seen in (testkit/harness/campaign.py kept_in_accurate reads it): every class only in fast mode,
-# since accurate mode fixes each (FIXED_BY below); the X87_OTHER items in both, as their first field says.
-MODES = {**{name: ('fast',) for name in CLASSES},
-         'x87-doubles': ('fast', 'accurate'), 'x87-band-ue-flag': ('fast', 'accurate'), 'x87-register-de': ('fast', 'accurate')}
+# since accurate mode fixes each (FIXED_BY below; the X87_OTHER items by its 80-bit x87).
+MODES = {name: ('fast',) for name in (*CLASSES, *X87_OTHER)}
 
 
 # Which mode fixes each class on a host without AFP (plan section 3, "fixed by"): accurate mode, in the chunk named; fast mode never,
@@ -61,8 +60,8 @@ FIXED_BY = {'masked-sse-de': 'accurate (chunk 2)', 'nan-results': 'accurate (chu
             'fma-invalid-flag': 'accurate (chunk 4: the handler removes the IOC of infinity times zero beside a QNaN addend)',
             'band-ue-flag': 'accurate (chunk 3: UFE trap, handler)', 'daz-ftz-band': 'accurate (chunk 5: FZ = 0 with UFE under DAZ + FTZ, row 4\'s input flush, the handler gives x86\'s flushed result)',
             'ftz-band': 'accurate (chunk 3: the handler flushes the band lane under FTZ alone)',
-            'x87-nan-results': 'accurate (the per-operation x87 wrapper and its NaN fix-up)',
-            'masked-x87-de': 'accurate (the per-operation x87 wrapper and its software test of the memory operand)'}
+            'x87-nan-results': 'accurate (80-bit x87)',
+            'masked-x87-de': 'accurate (80-bit x87)'}
 assert FIXED_BY.keys() == CLASSES.keys()
 assert MODES.keys() == CLASSES.keys() | X87_OTHER.keys()
 assert all(('accurate' in MODES[n]) == ('both modes' in X87_OTHER[n][0]) for n in X87_OTHER)

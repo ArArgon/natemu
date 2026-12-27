@@ -33,6 +33,8 @@ static int issnan(reg r) { return isnan80(r) && !(r.m >> 62 & 1); }
 static int isinf80(reg r) { return expo(r) == 0x7fff && !(r.m << 1); }
 static int iszero(reg r) { return !expo(r) && !r.m; }
 static int denormal(reg r) { return !expo(r) && r.m; }
+// An underflow the program unmasked is reported for an exact tiny result too (SDM Vol.1 4.9.1.5).
+static unsigned tiny(reg r, unsigned fcw) { return !(fcw >> 4 & 1) && denormal(r) && !(r.m >> 63) ? UE : 0; }
 
 // An operation of f80.S (its function number) in full generality; returns its flags. The result in out->m for an integer or
 // compare, in out->m's low bits for a stored double or float.
@@ -94,6 +96,7 @@ unsigned natemu_f80_op(unsigned function, unsigned fcw, const reg* pa, const reg
     break;
   }
   }
+  if (function <= 5) extra |= tiny(*out, fcw);
   return flags(&s) | extra;
 }
 
@@ -354,6 +357,9 @@ unsigned natemu_f80_helper(unsigned fn, unsigned fcw, effect* e) {
   }
   default: return 0;
   }
+  if (e->write0) f |= tiny(e->st0, fcw);
+  if (e->write1) f |= tiny(e->st1, fcw);
+  if (e->push) f |= tiny(e->pushed, fcw);
   e->flags = f;
   return 1;
 }

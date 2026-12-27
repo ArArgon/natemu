@@ -237,6 +237,7 @@ pub mod flag {
     pub const UE: u32 = 8;
     pub const PE: u32 = 0x10;
     pub const SF: u32 = 0x40;
+    pub const DE: u32 = 0x80;
 }
 use flag::*;
 

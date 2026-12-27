@@ -520,7 +520,8 @@ inline FexcMapT<uint64_t, uint8_t> fexc_ldmxcsr_length;
 inline std::set<uint64_t> fexc_x87_quiet;
 // The x87 lowering's check operands per guest RIP (I5c; IR nodes, FEX's Ref): stack fault, stack overflow, invalid operand
 // (FST m64's SNaN, FIST's out-of-range value) and exact tiny (FST m64), each a 0/1 value or null.
-struct FexcX87Extras { void* fault {}; void* overflow {}; void* invalid {}; void* tiny {}; };
+// fist_*: FISTP m64's nodes that hold what is converted, the result, the result or the kept integer, and what is stored.
+struct FexcX87Extras { void *fault {}, *overflow {}, *invalid {}, *tiny {}, *fist_double {}, *fist_converted {}, *fist_either {}, *fist_stored {}; };
 inline FexcMapT<uint64_t, FexcX87Extras> fexc_x87_extra;
 // Filled when the checks are placed (I5c): guest RIP of each instruction given a SIMD exception check.
 inline FexcSetT<uint64_t> fexc_simd_checked;

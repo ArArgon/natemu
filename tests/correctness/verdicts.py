@@ -164,8 +164,8 @@ def ltp32(name, f, extra):
 def libm32(name, f, extra, mode=None):
     """run-libm.sh on the i686 build of glibc's math tests: judged as libm, against the x86 reference machine's status
     (tests/correctness/libm32.txt; the image run there in a chroot, testkit/harness/campaign.py native). A failure must
-    also be the one recorded for natemu in this floating-point mode (libm32-fails-MODE.txt, MODE afp, noafp or
-    noafp-accurate; `NAME fails=N fp=HASH`: run-libm.sh's count of the test's `Failure:` lines and hash of its whole
+    also be the one recorded for natemu's fast mode (libm32-fails-MODE.txt, MODE afp or noafp; accurate mode fails
+    none; `NAME fails=N fp=HASH`: run-libm.sh's count of the test's `Failure:` lines and hash of its whole
     output and exit status, test-nan-payload's long double lines left out: they memcmp two long doubles that natemu
     leaves equal but for the format's two padding bytes, stack garbage), else it is `changed`, a failure whether
     `expected` lists it or not: an expected whole program cannot hide a new failure inside it, nor a case that fails
