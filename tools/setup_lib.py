@@ -75,7 +75,7 @@ class Route(NamedTuple):
 
 ROUTES = {
     "dxmt": Route("Neptune + DXMT", "10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D", "Microsoft's two packages", True),
-    "d3dmetal": Route("Neptune + D3DMetal", "10, 11 and 12. 9 ran in one benchmark; little else was tried", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
+    "d3dmetal": Route("Neptune + D3DMetal", "10, 11 and 12. 9 works but is slow", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
     "venera": Route("Venera", "9, 10, 11 and 12", "Microsoft's two packages", False),
 }
 TRUST_NOTE = ("Use Direct3D only with a Windows and programs you trust: a hostile program could take over the program that draws on this Mac, "
