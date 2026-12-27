@@ -542,25 +542,34 @@ class WindowsTests(unittest.TestCase):
         self.assertRegex(out, "has changed, and these VMs have its disc: has-disc\n.*run install.cmd on the disc NATEMU3D in Windows again")
         self.assertIn(other, out)
 
-    def test_a_vm_made_before_the_parts_is_told_what_to_change(self):
+    def test_a_vm_made_before_the_parts_gets_3d_from_the_build(self):
         setup_lib.write_settings(self.ws, self.settings(microsoft_wdk=""))
         file, keys = self.ws / "vms/w/vm.toml", {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
         self.vm("w", "--os", "windows")
         self.assertNotIn(str(file), self.build(keys)[2], "the disc is still missing")
         setup_lib.write_settings(self.ws, self.settings())
-        change = f"  {file}: take the # off the five lines of the disk natemu3d, and set enabled = true under [display.acceleration.neptune]\n"
-        for _ in range(2):
-            out = self.build(keys)[2]
-            self.assertIn(change, out, "at every build until it is done")
-            self.assertNotIn("have its disc", out)
-        lines = [f"# {line}" for line in setup_lib.DRIVER_DISC]
-        text = file.read_text()
-        self.assertIn("\n".join(lines), text)
-        file.write_text(text.replace("\n".join(lines), "\n".join(setup_lib.DRIVER_DISC)))
-        out = self.build(keys)[2]
-        self.assertIn(f"  {file}: set enabled = true under", out)
-        file.write_text(file.read_text().replace("enabled = false", "enabled = true"))
-        self.assertNotIn("VMs", self.build(keys)[2])
+        before = file.read_text().replace("cpus = 4", "cpus = 3     # mine")
+        file.write_text(before)
+        self.assertIn("now turned on in the VMs that waited for it: w\n", self.build(keys)[2])
+        after = file.read_text()
+        import tomllib
+        table = tomllib.loads(after)
+        self.assertEqual(table["display"]["acceleration"]["neptune"], {"enabled": True, "backend": "dxmt"})
+        self.assertIn("natemu3d", [d["id"] for d in table["disk"]])
+        self.assertIn("cpus = 3     # mine", after)
+        changed = set(before.splitlines()) - set(after.splitlines())
+        self.assertTrue(all(line.startswith(("# ", "enabled = false")) for line in changed), changed)
+        self.assertNotIn("VMs", self.build(keys)[2], "said once")
+
+    def test_linux_3d_names_the_macs_driver(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        self.assertEqual(self.vm("m", "--3d=moltenvk")[1]["display"]["acceleration"], {"venus": {"enabled": True, "backend": "moltenvk"}})
+        with patch.object(check_setup, "macos_version", return_value="26.1"):
+            self.assertEqual(self.vm("k", "--3d=kosmickrisp")[1]["display"]["acceleration"], {"venus": {"enabled": True}})
+        with patch.object(check_setup, "macos_version", return_value="15.7"):
+            self.assertEqual(setup_lib.linux_drivers(), ["moltenvk"])
+            with self.assertRaisesRegex(setup_lib.SetupError, "macOS 26"):
+                setup_lib.venus("kosmickrisp")
 
     def test_init_says_which_parts_are_left_out(self):
         setup_lib.write_settings(self.ws, self.settings(virtio_iso="", microsoft_wdk=""))
@@ -603,7 +612,7 @@ class WindowsTests(unittest.TestCase):
         _, cfg, out = self.vm("w2", "--os", "windows", "--direct3d", "d3dmetal", "--driver-iso", "none", "--no-3d-disc", "--disk-size", "80G", "--disk-bus", "virtio")
         self.assertEqual([d["id"] for d in cfg["disk"]], ["iso", "root"])
         self.assertEqual(cfg["display"]["acceleration"]["neptune"], {"enabled": False, "backend": "d3dmetal"}, "not built: the VM starts all the same")
-        self.assertIn("this VM starts without 3D. Run tools/workspace build, which then says what to change", out)
+        self.assertIn("this VM starts without 3D. Run tools/workspace build, which then turns it on", out)
         _, cfg, out = self.vm("w3", "--os", "windows", "--direct3d", "none")
         self.assertNotIn(setup_lib.TRUST_NOTE, out)
         self.assertNotIn("acceleration", cfg["display"])
@@ -692,7 +701,7 @@ class WindowsTests(unittest.TestCase):
     def page(self, system="windows", three_d="none"):
         app, boxes = setup_page("vm", self.ws)
         app.selected_kind = "iso"
-        for name, value in (("system", system), ("3d", three_d), ("net", True), ("driver-iso", ""), ("name", "linux"), ("disk-size", "20G"), ("3d-disc", False)):
+        for name, value in (("system", system), ("3d", three_d), ("net", True), ("driver-iso", ""), ("name", "linux"), ("disk-size", "20G")):
             boxes[f"#vm-{name}"] = SimpleNamespace(id=f"vm-{name}", value=value, display=None)
 
         def pick(box, value):
@@ -700,12 +709,10 @@ class WindowsTests(unittest.TestCase):
             app.on_select_changed(SimpleNamespace(select=boxes[box], value=value))
         return app, boxes, pick
 
-    def test_the_vm_page_ticks_the_disc_with_direct3d_and_says_which_drivers_are_missing(self):
+    def test_the_vm_page_says_which_drivers_are_missing(self):
         setup_lib.write_settings(self.ws, self.settings())
         app, boxes, pick = self.page()
-        for route, ticked in (("d3dmetal", True), ("none", False), ("dxmt", True), ("venus", False)):
-            pick("#vm-3d", route)
-            self.assertEqual(boxes["#vm-3d-disc"].value, ticked, route)
+        app._sync_visibility()
         self.assertFalse(boxes["#no-network"].display)
         self.iso.unlink()
         app._sync_visibility()
@@ -731,7 +738,6 @@ class WindowsTests(unittest.TestCase):
             self.assertEqual([d["id"] for d in cfg["disk"]], ids)
             self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["legacy_video"], cfg["machine"]["hyperv"]), ("sata", True, False))
             self.assertEqual(cfg["display"], {"device": "virtio-gpu"})
-            self.assertIn(setup_lib.WINDOWS7_NOTE, text)
             self.assertNotIn("install.cmd", text)
         self.assertNotIn("legacy_video", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
 
@@ -739,10 +745,10 @@ class WindowsTests(unittest.TestCase):
         setup_lib.write_settings(self.ws, self.settings())
         app, boxes, pick = self.page()
         shown = None
-        for system, filled in (("windows", ("windows", "sata", "64G", True, False, True, "dxmt", True)), ("windows7", ("windows7", "sata", "64G", False, True, True, "none", False)),
-                               ("linux", ("linux", "virtio", "20G", True, False, False, "none", False))):
+        for system, filled in (("windows", ("windows", "sata", "64G", True, False, str(self.iso), "dxmt")), ("windows7", ("windows7", "sata", "64G", False, True, str(self.iso), "none")),
+                               ("linux", ("linux", "virtio", "20G", True, False, "", "none"))):
             pick("#vm-system", system)
-            self.assertEqual(tuple(boxes["#vm-" + n].value for n in ("name", "disk-bus", "disk-size", "hyperv", "legacy-video", "virtio", "3d", "3d-disc")), filled)
+            self.assertEqual(tuple(boxes["#vm-" + n].value for n in ("name", "disk-bus", "disk-size", "hyperv", "legacy-video", "driver-iso", "3d")), filled)
             rows = {name: box.display for name, box in boxes.items() if name.startswith("#row-") and isinstance(box.display, bool)}
             self.assertEqual(rows, shown or rows, "the same rows for every template")
             shown = rows
@@ -750,8 +756,8 @@ class WindowsTests(unittest.TestCase):
 
     def test_the_vm_page_always_has_3d_and_says_what_the_workspace_lacks(self):
         off = {"graphics.enabled": False, "windows.enabled": False}
-        for settings, chosen, text in ((self.settings(), "dxmt", ""), (self.settings(), "venus", ""), (off, "none", ""),
-                                       (off, "dxmt", "config graphics.windows=dxmt"), (off, "venus", "config graphics.enabled=true")):
+        for settings, chosen, text in ((self.settings(), "dxmt", "install.cmd"), (self.settings(), "moltenvk", "graphics.md"), (off, "none", ""),
+                                       (off, "dxmt", "config graphics.windows=dxmt"), (off, "moltenvk", "config graphics.enabled=true")):
             for system in setup_lib.SYSTEMS:
                 with self.subTest(system=system, chosen=chosen, text=text):
                     setup_lib.write_settings(self.ws, settings)
@@ -778,7 +784,6 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(cfg["display"]["acceleration"]["neptune"]["backend"], "dxmt")
         self.assertNotIn("hyperv", cfg["machine"])
         self.assertNotIn("legacy_video", cfg["boot"]["uefi"])
-        self.assertIn(setup_lib.WINDOWS7_NOTE, out)
         self.assertEqual(self.vm("b", "--direct3d", "dxmt", "--legacy-video")[1]["boot"]["uefi"]["legacy_video"], True)
         self.assertEqual(self.vm("c", "--os", "windows", "--3d")[1]["display"]["acceleration"], {"venus": {"enabled": True}})
         text, _, out = self.vm("d", "--os", "windows", "--direct3d", "d3dmetal")      # not chosen in this workspace: the VM waits for it
