@@ -121,15 +121,16 @@ fn has_metal4(macos: &str) -> bool {
     macos.split('.').next().and_then(|v| v.parse().ok()).is_some_and(|v: u32| v >= 26)
 }
 
-/// Whether the program `path` has a part for Apple silicon (a universal file, or one for it alone).
-fn runs_arm64(path: &Path) -> bool {
-    const ARM64: u32 = 0x0100_000c;
+const INTEL: u32 = 0x0100_0007;
+const APPLE_SILICON: u32 = 0x0100_000c;
+/// Whether the program `path` has a part for this processor (a universal file, or one for it alone).
+fn runs_on(path: &Path, processor: u32) -> bool {
     let mut head = [0; 4096];
     let len = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
     let be = |at: usize| if at + 4 <= len { u32::from_be_bytes(head[at..at + 4].try_into().unwrap()) } else { 0 };
     match be(0) {
-        0xcafe_babe => (0..be(4).min(8) as usize).any(|i| be(8 + 20 * i) == ARM64),
-        0xcffa_edfe => be(4).swap_bytes() == ARM64,
+        0xcafe_babe => (0..be(4).min(8) as usize).any(|i| be(8 + 20 * i) == processor),
+        0xcffa_edfe => be(4).swap_bytes() == processor,
         _ => false,
     }
 }
@@ -178,7 +179,7 @@ pub fn find(folder: Option<&Path>, wants: &Acceleration, macos: &str) -> crate::
         // (With those there are, as the setting names all.)
         let all: Vec<_> = Direct3d::ALL.into_iter().filter(|b| *b == chosen || b.files().iter().all(|f| has(f))).map(Direct3d::name).collect();
         return Err(format!(
-            "display.acceleration.neptune.backend: {} is not built (no {}): add it with tools/workspace config graphics.windows={} (and venera, if you use it)",
+            "display.acceleration.neptune.backend: {} is not built (no {}): add it with tools/workspace config graphics.windows={}",
             chosen.name(),
             folder.join(file).display(),
             all.join(",")
@@ -189,11 +190,26 @@ pub fn find(folder: Option<&Path>, wants: &Acceleration, macos: &str) -> crate::
         if !Path::new(ROSETTA).exists() {
             return Err("display.acceleration.neptune.backend: d3dmetal needs Rosetta: install it with softwareupdate --install-rosetta".into());
         }
-        // One program is every context's: Venus needs its Apple silicon part, D3DMetal its Intel one.
-        if driver.is_some() && !runs_arm64(&found.server()) {
+        // Built on its own (tools/renderer/d3dmetal.sh), so it can be older than the renderer around it, whose library its server must match.
+        let built = std::fs::read_to_string(found.folder.join("neptune/d3dmetal/pins")).unwrap_or_default();
+        let [has, needs] = [&built, PINS].map(|pins| pin(pins, "virglrenderer"));
+        if has != needs {
+            return Err(format!(
+                "display.acceleration.neptune.backend: d3dmetal was built for another version of natemu (virglrenderer {has}; this natemu needs {needs}): build it again with tools/workspace build"
+            ));
+        }
+        // One program is every context's: D3DMetal needs its Intel part, Venus its Apple silicon one.
+        let server = found.server();
+        if !runs_on(&server, INTEL) {
+            return Err(format!(
+                "display.acceleration.neptune.backend: {} has no part for Intel, which d3dmetal needs: build it again with tools/workspace build",
+                server.display()
+            ));
+        }
+        if driver.is_some() && !runs_on(&server, APPLE_SILICON) {
             return Err(format!(
                 "display.acceleration: {} is for Intel alone, so Venus cannot run beside d3dmetal: turn one of them off, or build it again with tools/workspace build",
-                found.server().display()
+                server.display()
             ));
         }
     }
@@ -290,37 +306,63 @@ mod tests {
         // Not built: the command that adds it names what is there too.
         let missing = |b| find(Some(&d), &direct3d(b), "26.0").unwrap_err();
         let e = missing(Direct3d::D3dMetal);
-        assert!(e.starts_with("display.acceleration.neptune.backend: d3dmetal is not built") && e.contains("tools/workspace config graphics.windows=dxmt,d3dmetal "), "{e}");
+        assert!(e.starts_with("display.acceleration.neptune.backend: d3dmetal is not built") && e.ends_with("tools/workspace config graphics.windows=dxmt,d3dmetal"), "{e}");
         std::fs::remove_dir_all(d.join("neptune")).unwrap();
         let e = missing(Direct3d::Dxmt);
-        assert!(e.starts_with("display.acceleration.neptune.backend: dxmt is not built") && e.contains("tools/workspace config graphics.windows=dxmt "), "{e}");
+        assert!(e.starts_with("display.acceleration.neptune.backend: dxmt is not built") && e.ends_with("tools/workspace config graphics.windows=dxmt"), "{e}");
         std::fs::remove_dir_all(d).unwrap();
     }
     #[test]
-    fn d3dmetal_has_its_own_server_which_venus_can_only_share_when_it_is_for_both_processors() {
+    fn d3dmetal_has_its_own_server_of_this_version_for_the_processors_it_needs() {
         let d = folder("d3dmetal");
         for f in Direct3d::D3dMetal.files() {
             std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
             std::fs::write(d.join(f), "").unwrap();
         }
-        let both = Acceleration { neptune: direct3d(Direct3d::D3dMetal).neptune, ..vulkan(Backend::Auto) };
+        let alone = direct3d(Direct3d::D3dMetal);
+        let both = Acceleration { neptune: alone.neptune, ..vulkan(Backend::Auto) };
         if !Path::new(ROSETTA).exists() {
             assert!(find(Some(&d), &both, "26.0").unwrap_err().contains("softwareupdate --install-rosetta"));
             return;
         }
-        let server = d.join("neptune/d3dmetal/virgl_render_server");
-        assert_eq!(find(Some(&d), &direct3d(Direct3d::D3dMetal), "26.0").unwrap().server(), server.canonicalize().unwrap());
-        let (intel, arm) = (0x0100_0007u32, 0x0100_000cu32);
+        let (server, pins) = (d.join("neptune/d3dmetal/virgl_render_server"), d.join("neptune/d3dmetal/pins"));
+        let (intel, arm) = (INTEL, APPLE_SILICON);
         let thin = |cpu: u32| [0xfeed_facfu32.to_le_bytes(), cpu.to_le_bytes()].concat();
         let fat = |cpus: &[u32]| {
             let parts = cpus.iter().flat_map(|c| [*c, 0, 0, 0, 0]);
             [0xcafe_babe, cpus.len() as u32].into_iter().chain(parts).flat_map(u32::to_be_bytes).collect::<Vec<u8>>()
         };
-        for (program, runs) in [(thin(intel), false), (fat(&[intel]), false), (vec![], false), (thin(arm), true), (fat(&[intel, arm]), true)] {
+        let virglrenderer = PINS.lines().find(|l| l.starts_with("virglrenderer ")).unwrap();
+        std::fs::write(&pins, format!("{virglrenderer}\nd3dmetal-native 0\n")).unwrap();
+        // What each program can serve: D3DMetal alone, and Venus beside it.
+        let no_intel = Some("no part for Intel");
+        let no_arm = Some("Venus cannot run beside d3dmetal");
+        for (program, says_alone, says_both) in [
+            (thin(intel), None, no_arm),
+            (fat(&[intel]), None, no_arm),
+            (fat(&[intel, arm]), None, None),
+            (thin(arm), no_intel, no_intel),
+            (fat(&[arm]), no_intel, no_intel),
+            (vec![], no_intel, no_intel),
+        ] {
             std::fs::write(&server, &program).unwrap();
-            let found = find(Some(&d), &both, "26.0");
-            assert_eq!(found.is_ok(), runs, "{program:x?}: {found:?}");
-            assert!(runs || found.unwrap_err().contains("Venus cannot run beside d3dmetal"));
+            for (wants, says) in [(&alone, says_alone), (&both, says_both)] {
+                match (find(Some(&d), wants, "26.0"), says) {
+                    (Ok(found), None) => assert_eq!(found.server(), server.canonicalize().unwrap()),
+                    (Err(e), Some(says)) => assert!(e.contains(says) && e.contains("tools/workspace build"), "{e}"),
+                    (found, _) => panic!("{program:x?}: {found:?}, not {says:?}"),
+                }
+            }
+        }
+        // Left from another natemu, though the renderer around it is this one's.
+        std::fs::write(&server, fat(&[intel, arm])).unwrap();
+        for (stale, has) in [(Some(virglrenderer.replace(' ', " 0")), "virglrenderer 0"), (Some("d3dmetal-native 0\n".into()), "virglrenderer none"), (None, "virglrenderer none")] {
+            match stale {
+                Some(text) => std::fs::write(&pins, text).unwrap(),
+                None => std::fs::remove_file(&pins).unwrap(),
+            }
+            let e = find(Some(&d), &alone, "26.0").unwrap_err();
+            assert!(e.contains("d3dmetal") && e.contains(has) && e.contains("build it again with tools/workspace build"), "{e}");
         }
         std::fs::remove_dir_all(d).unwrap();
     }

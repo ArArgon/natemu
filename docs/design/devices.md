@@ -193,7 +193,8 @@ Windows through the Neptune driver: the same device and renderer with the capabi
 are enabled; one that is off is refused, by number and for a context, before the library hears of it. Neptune's `backend` is a library in
 `neptune/` of the renderer's folder, which the render server's process for each context loads: `dxmt/libdxmt-native.dylib`, or
 `d3dmetal/libd3dmetal-native.dylib` beside Apple's framework. That one is Intel code, so its folder has a render server of its own, which natemu
-then starts. One program is every context's process, so with Venus on too it must hold both processors' code: the server picks the
+then starts. That folder is built on its own, so natemu also compares the virglrenderer line of its `pins`: the server must match the library that
+talks to it. One program is every context's process: it must hold Intel code, and with Venus on too both processors' code; the server picks the
 Intel half for Neptune's contexts. natemu gives the choice to the server and the library in `NPT_` variables, and
 drops those it was started with. The owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
