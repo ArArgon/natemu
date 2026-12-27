@@ -27,11 +27,11 @@
 // (third_party/uefiseven).
 
 /*
- * The Windows 7 start helper ([boot.uefi] windows7, docs/design/boot.md): an EFI program that natemu gives the firmware,
+ * The legacy video helper ([boot.uefi] legacy_video, docs/design/boot.md): an EFI program that natemu gives the firmware,
  * which runs it at every start of the machine before it looks at a boot option.
  *
- * Windows 7's boot video driver sets its first screen mode through the old video BIOS call, INT 10h, which UEFI firmware
- * for virtual machines does not provide; without it Windows stops at "Starting Windows". The program
+ * It provides the old video BIOS call, INT 10h, which UEFI firmware for virtual machines does not. Windows 7's boot video
+ * driver sets its first screen mode through it; without it Windows 7 stops at "Starting Windows". The program
  *   1. makes C0000H-C7FFFH, where a video BIOS lives, writable memory (i440FX register PAM1),
  *   2. sets the screen to 1024x768 and puts a small INT 10h handler there that offers exactly that mode,
  *   3. points interrupt vector 10h (address 40H) at it, keeps that page out of the free memory, and returns.
@@ -182,7 +182,7 @@ static uint32_t far(uint32_t offset) { return (ROM >> 4) << 16 | offset; }
 static STATUS fail(SYSTEM *st, const CHAR16 *why, STATUS s) {
     st->out->OutputString(st->out, u"natemu: ");
     st->out->OutputString(st->out, why);
-    st->out->OutputString(st->out, u"; Windows 7 will not start\r\n");
+    st->out->OutputString(st->out, u"; the old video BIOS call is missing\r\n");
     return FAILED(s) ? s : UNSUPPORTED;
 }
 
@@ -246,6 +246,6 @@ STATUS API efi_main(HANDLE image, SYSTEM *st) {
     volatile uint32_t *vector = (volatile uint32_t *)(uintptr_t)0x40;   /* interrupt 10h */
     __asm__("" : "+r"(vector));
     *vector = far(HANDLER);
-    st->out->OutputString(st->out, u"natemu: ready for Windows 7\r\n");
+    st->out->OutputString(st->out, u"natemu: the old video BIOS call is ready\r\n");
     return 0;
 }

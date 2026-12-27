@@ -1,5 +1,5 @@
 """The low memory of a machine as the EFI shell prints it (`dmem`, `memmap`), and what the interrupt 10h handler in it answers: run_fw_shell.py's
-checks of the Windows 7 start helper (crates/host/src/boot/windows7.c). `call` executes the handler's 16-bit code here, as Windows 7 does in the
+checks of the legacy video helper (crates/host/src/boot/legacy_video.c). `call` executes the handler's 16-bit code here, as Windows 7 does in the
 emulator of its hal.dll: natemu itself never runs it (docs/design/interpreter.md lists the 16-bit instructions natemu has; INT and IRET are not among them)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import re
@@ -70,7 +70,7 @@ def far(mem: dict, block: bytes, at: int) -> int:
     return seg * 16 + off
 
 
-def differences(text: str, windows7: bool, display: int | None) -> list:
+def differences(text: str, legacy_video: bool, display: int | None) -> list:
     """What the three commands' answers in `text` show that they should not: with the helper, its handler, the vector, the handler's answers for
     the display's frame buffer at `display`, and page 0 taken; without it, none of that."""
     mem = memory(text)
@@ -80,7 +80,7 @@ def differences(text: str, windows7: bool, display: int | None) -> list:
     if not first: return [f'`memmap` lists nothing at address 0: {ranges[:3]}']
     vector = struct.unpack('<HH', bytes(mem[0x40 + i] for i in range(4)))
     sign = bytes(mem[ROM + i] for i in range(4))
-    if not windows7:
+    if not legacy_video:
         return [f'without the helper: {what}' for what, there in (
             (f'interrupt 10h leads to {vector[1]:X}:{vector[0]:X}', vector[1] == ROM >> 4), (f'{sign} at C0000H', sign == b'VESA'),
             (f'page 0 is taken: {first}', first[0] != 'Available')) if there]

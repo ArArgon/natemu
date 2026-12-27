@@ -1698,7 +1698,7 @@ def _write_uefi_vm(
     use_control: bool,
     fp_mode: str,
     hyperv: bool = True,
-    windows7: bool = False,
+    legacy_video: bool = False,
 ) -> Path:
     lines = [
         f"# {clean}: {header_comment}. Relative paths resolve from this file's folder.",
@@ -1727,8 +1727,8 @@ def _write_uefi_vm(
         lines.append(f'code = {json.dumps(ovmf["code"])}')
         lines.append(f'vars = {json.dumps(ovmf["vars"])}')
     lines.append('nvram = "nvram.bin"')
-    if windows7:
-        lines.append("windows7 = true               # what Windows 7 needs from the firmware, and no other system")
+    if legacy_video:
+        lines.append("legacy_video = true           # the old video BIOS call, which Windows 7 needs")
 
     if iso is not None:
         lines.extend([
@@ -1911,7 +1911,7 @@ def create_iso_vm(
         use_control=use_control,
         fp_mode=fp_mode,
         hyperv=hyperv,
-        windows7=system == "windows7",
+        legacy_video=system == "windows7",
     )
 
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
@@ -2035,7 +2035,7 @@ def create_disk_vm(
         use_control=use_control,
         fp_mode=fp_mode,
         hyperv=hyperv,
-        windows7=system == "windows7",
+        legacy_video=system == "windows7",
     )
 
     print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
@@ -2077,7 +2077,7 @@ cmdline = "root=/dev/vda1 ro console=ttyS0 consoleblank=0"
 # [boot.uefi]
 # image = "../../resources/OVMF.fd"
 # nvram = "nvram.bin"
-# windows7 = true                                              # for Windows 7, and no other system
+# legacy_video = true                                          # the old video BIOS call: for Windows 7, which also needs hyperv = false under [machine]
 
 # Optional installer / driver CD-ROMs (ATAPI over SATA; works for Linux and Windows):
 # [[disk]]

@@ -30,8 +30,8 @@ Pass:
   it, decodes: natemu's
   `natemu: mapped` report shows its region enabled at that base (a firmware boot keeps a 32-bit BAR0 at any size,
   crates/host/src/display/bochs.rs `requests`);
-- with `low_memory`, the shell's `dmem` and `memmap` show the Windows 7 start helper's work, or none of it, as the launch's
-  `boot.uefi.windows7` says (int10.py), after a restart too; with the setting, COM1 has the helper's word before the
+- with `low_memory`, the shell's `dmem` and `memmap` show the legacy video helper's work, or none of it, as the launch's
+  `boot.uefi.legacy_video` says (int10.py), after a restart too; with the setting, COM1 has the helper's word before the
   first boot option runs (the shell is one);
 - the run ends as `--end` says: `quit`, the runner's quit (`stopped: cancelled`, `natemu: Cancelled`, exit status 2);
   `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
@@ -162,22 +162,22 @@ def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> li
     return d
 
 
-HELPER = 'natemu: ready for Windows 7'
+HELPER = 'natemu: the old video BIOS call is ready'
 
 
-def check_low_memory(debug: str, serial: str, notes: dict, windows7: bool) -> list:
-    """What `dmem` and `memmap` showed after each start of the machine, with and without `boot.uefi.windows7`."""
+def check_low_memory(debug: str, serial: str, notes: dict, legacy_video: bool) -> list:
+    """What `dmem` and `memmap` showed after each start of the machine, with and without `boot.uefi.legacy_video`."""
     d, slots = [], DISPLAY.findall(debug)
     bar0 = [int(m.group(1), 16) for l in debug.splitlines() if slots and f'Owner = PCI [{slots[0]}:10]' in l and (m := BAR_BASE.search(l))]
-    for i, text in enumerate(notes['low_memory'], 1): d += [f'start {i}: {x}' for x in int10.differences(text, windows7, bar0[-1] if bar0 else None)]
+    for i, text in enumerate(notes['low_memory'], 1): d += [f'start {i}: {x}' for x in int10.differences(text, legacy_video, bar0[-1] if bar0 else None)]
     starts = len(notes['low_memory'])
-    if (n := serial.count(HELPER)) != starts * windows7: d.append(f'COM1 shows {HELPER!r} {n} times in {starts} starts')
-    if windows7 and HELPER in serial and serial.index(HELPER) > serial.find(PROMPT): d.append('the helper ran after a boot option')
+    if (n := serial.count(HELPER)) != starts * legacy_video: d.append(f'COM1 shows {HELPER!r} {n} times in {starts} starts')
+    if legacy_video and HELPER in serial and serial.index(HELPER) > serial.find(PROMPT): d.append('the helper ran after a boot option')
     return d
 
 
 def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '',
-          window: tuple = window64(3 * GIB), high_bar: bool = False, windows7: bool = False) -> list:
+          window: tuple = window64(3 * GIB), high_bar: bool = False, legacy_video: bool = False) -> list:
     """Differences from the pass (empty: pass)."""
     d = []
     snap = notes.get('snapshot')
@@ -186,7 +186,7 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
     for cmd in ('ver', 'time', 'date'):
         if (notes.get(cmd) or {}).get('by') != 'ps2' and PROMPT in serial: d.append(f'`{cmd}` typed on the PS/2 keyboard: {notes.get(cmd)!r}')
     d += check_window64(debug, window, high_bar, stderr)
-    if 'low_memory' in notes: d += check_low_memory(debug, serial, notes, windows7)
+    if 'low_memory' in notes: d += check_low_memory(debug, serial, notes, legacy_video)
     if BDS not in debug: d.append(f'the debug log never reached BDS (no {BDS} line); its last line: {debug.strip().splitlines()[-1:]}')
     if end == 'reset':
         # The machine started again in the same process: one natemu, two boot managers and two prompts on COM1, the debug
@@ -409,7 +409,7 @@ class FwShell(testkit_driver.Driver):
         countdown_esc_com1: bool = False        # send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it
         countdown_bounds: str | None = None     # LO,HI seconds the countdown must take (with countdown)
         high_bar: bool = False                  # some function's BAR is in the 64-bit window (debug.io.mapped_testdev, or the display's memory window)
-        low_memory: bool = False                # look at what the Windows 7 start helper leaves, or does not (see the module doc)
+        low_memory: bool = False                # look at what the legacy video helper leaves, or does not (see the module doc)
 
     def groups(self, ctx, case):
         yield testkit_driver.Group('fw-shell')
@@ -458,7 +458,7 @@ class FwShell(testkit_driver.Driver):
         stderr = (out / 'stderr.log').read_text(errors='replace')
         last = (stderr.strip().splitlines() or [''])[-1]
         diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar,
-                      lf.get('boot.uefi.windows7', False))
+                      lf.get('boot.uefi.legacy_video', False))
         if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
             diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
         notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),

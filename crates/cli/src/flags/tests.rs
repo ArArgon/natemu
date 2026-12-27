@@ -1613,26 +1613,26 @@ fn uefi_boot() {
     assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
 }
 
-/// `boot.uefi.windows7`, in the file or by --set: refused where no firmware runs; Hyper-V is off with it unless asked for.
+/// `boot.uefi.legacy_video`, in the file or by --set: refused where no firmware runs; it changes nothing else (Hyper-V stays on).
 #[test]
-fn uefi_boot_of_windows7() {
+fn uefi_boot_with_legacy_video() {
     let _env = lock();
     let built = |c: Config| to_boot(&c, "rt".into(), vec![], None).unwrap();
     let launch = |machine: &str, value: &str| {
         let text = format!("[engine]\nfexc = \"f\"\n[machine]\n{machine}\n[boot.uefi]\nimage = \"i\"\n{value}\n");
         let boot = built(load_file(&text, &[]).1.unwrap());
-        (boot.windows7, boot.hyperv)
+        (boot.legacy_video, boot.hyperv)
     };
     assert_eq!(launch("", ""), (false, true));
-    assert_eq!(launch("", "windows7 = false"), (false, true));
-    assert_eq!(launch("", "windows7 = true"), (true, false));
-    assert_eq!(launch("hyperv = true", "windows7 = true"), (true, true));
-    let set = |args: &[&str]| load_args(&[&["--fexc", "f", "--set", "boot.uefi.windows7=true"][..], args].concat());
+    assert_eq!(launch("", "legacy_video = false"), (false, true));
+    assert_eq!(launch("", "legacy_video = true"), (true, true));
+    assert_eq!(launch("hyperv = false", "legacy_video = true"), (true, false));
+    let set = |args: &[&str]| load_args(&[&["--fexc", "f", "--set", "boot.uefi.legacy_video=true"][..], args].concat());
     let boot = built(set(&["--uefi", "a"]).unwrap());
-    assert_eq!((boot.windows7, boot.hyperv), (true, false));
+    assert_eq!((boot.legacy_video, boot.hyperv), (true, true));
     for other in [&["--kernel", "k"][..], &["--firmware", "fw"], &[]] {
         let e = err(set(other));
-        assert!(e.contains("boot.uefi.windows7 is for a VM that starts through UEFI"), "{e}");
+        assert!(e.contains("boot.uefi.legacy_video is for a VM that starts through UEFI"), "{e}");
     }
 }
 

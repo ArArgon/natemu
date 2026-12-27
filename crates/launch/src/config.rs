@@ -114,9 +114,8 @@ pub struct Config {
     /// `[boot.uefi] nvram`: the VM's variables file, which natemu creates from the image's variables on first use and
     /// writes whenever the machine stops; `None`: the variables live in guest memory only.
     pub uefi_nvram: Option<PathBuf>,
-    /// `[boot.uefi] windows7`: the machine starts Windows 7 ([`natemu::linux::Boot::windows7`]); `machine.hyperv` is then
-    /// off unless given.
-    pub uefi_windows7: bool,
+    /// `[boot.uefi] legacy_video`: the firmware provides the old video BIOS call ([`natemu::linux::Boot::legacy_video`]).
+    pub uefi_legacy_video: bool,
     pub uefi_table: bool,
     /// What a guest reset does (`machine.on_reset`); `None`: by the boot method ([`Config::restarts`]).
     pub on_reset: Option<OnReset>,
@@ -238,7 +237,7 @@ impl Config {
             uefi_code: None,
             uefi_vars: None,
             uefi_nvram: None,
-            uefi_windows7: false,
+            uefi_legacy_video: false,
             uefi_table: false,
             on_reset: None,
             initrd: None,
@@ -499,7 +498,7 @@ struct FUefi {
     code: Option<PathBuf>,
     vars: Option<PathBuf>,
     nvram: Option<PathBuf>,
-    windows7: Option<bool>,
+    legacy_video: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -762,7 +761,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
             cfg.uefi_code = u.code.map(|p| rel(base, &p));
             cfg.uefi_vars = u.vars.map(|p| rel(base, &p));
             cfg.uefi_nvram = u.nvram.map(|p| rel(base, &p));
-            cfg.uefi_windows7 = u.windows7.unwrap_or_default();
+            cfg.uefi_legacy_video = u.legacy_video.unwrap_or_default();
         }
         if let Some(k) = b.kernel {
             cfg.kernel_table = true;
@@ -906,7 +905,7 @@ pub const KEYS: [&str; 48] = [
     "boot.uefi.code",
     "boot.uefi.vars",
     "boot.uefi.nvram",
-    "boot.uefi.windows7",
+    "boot.uefi.legacy_video",
     "control.socket",
     "display.device",
     "display.vram_mib",
@@ -1045,7 +1044,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "boot.uefi.code" => cfg.uefi_code = Some(path()),
         "boot.uefi.vars" => cfg.uefi_vars = Some(path()),
         "boot.uefi.nvram" => cfg.uefi_nvram = Some(path()),
-        "boot.uefi.windows7" => cfg.uefi_windows7 = boolish(text)?,
+        "boot.uefi.legacy_video" => cfg.uefi_legacy_video = boolish(text)?,
         "control.socket" if text.is_empty() => return Err("an empty path".into()),
         "control.socket" => cfg.control_socket = Some(path()),
         "display.device" => set_display_device(cfg, display_device(text)?),
@@ -1212,9 +1211,9 @@ pub fn validate_boot(cfg: &Config) -> Res<()> {
             }
         });
     }
-    if cfg.uefi_windows7 && !uefi {
+    if cfg.uefi_legacy_video && !uefi {
         return Err(format!(
-            "{who}: boot.uefi.windows7 is for a VM that starts through UEFI ([boot.uefi] or --uefi), and this one does not"
+            "{who}: boot.uefi.legacy_video is for a VM that starts through UEFI ([boot.uefi] or --uefi), and this one does not"
         ));
     }
     let methods = usize::from(cfg.kernel.is_some()) + usize::from(cfg.firmware.is_some()) + usize::from(uefi);
@@ -1328,9 +1327,8 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
     boot.ps2 = cfg.ps2;
     boot.tablet = cfg.tablet;
     boot.host_info = cfg.host_info;
-    // Windows 7 on several processors does not start with the Hyper-V interface on.
-    boot.hyperv = cfg.hyperv && (!cfg.uefi_windows7 || cfg.gave("machine.hyperv"));
-    boot.windows7 = cfg.uefi_windows7;
+    boot.hyperv = cfg.hyperv;
+    boot.legacy_video = cfg.uefi_legacy_video;
     boot.mailbox = cfg.mailbox;
     if let Some(pages) = cfg.shadow_pool_pages {
         boot.shadow_pool_pages = pages;

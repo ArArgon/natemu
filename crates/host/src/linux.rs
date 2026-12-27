@@ -719,9 +719,9 @@ pub struct Boot {
     /// boot's with the PCI bus always present, every virtio device on it (`mmio` is refused), the machine type's chipset
     /// functions and the firmware's PCI window ([`crate::pci::chipset`]); `rsdp` and `mailbox` are not read.
     pub firmware: Option<boot::firmware::Firmware>,
-    /// A firmware boot of Windows 7: the firmware runs [`boot::windows7::PROGRAM`] at every start before its boot
-    /// options. Default off.
-    pub windows7: bool,
+    /// A firmware boot with the old video BIOS call: the firmware runs [`boot::legacy_video::PROGRAM`], which provides it,
+    /// at every start before its boot options. Default off.
+    pub legacy_video: bool,
 }
 
 impl Boot {
@@ -774,7 +774,7 @@ impl Boot {
             audio: false,
             profile: None,
             firmware: None,
-            windows7: false,
+            legacy_video: false,
         }
     }
 
@@ -1124,8 +1124,8 @@ impl Boot {
                 let host = self.host_info.then(crate::host_info::host_info);
                 fw.add_smbios(&boot::smbios::for_firmware(self.vcpus, layout, host))?;
             }
-            if self.windows7 {
-                fw.set_first(boot::windows7::PROGRAM);
+            if self.legacy_video {
+                fw.set_first(boot::legacy_video::PROGRAM);
             }
             fw.install(&mut devices)?;
         }

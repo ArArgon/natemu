@@ -644,11 +644,11 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual((self.ws / "vms/i/disk.raw").stat().st_size, 64 << 30)
         for cfg, ids, text in ((existing, ["drivers", "root"], printed), (installed, ["iso", "drivers", "root"], out)):
             self.assertEqual([d["id"] for d in cfg["disk"]], ids)
-            self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["windows7"], cfg["machine"]["hyperv"]), ("sata", True, False))
+            self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["legacy_video"], cfg["machine"]["hyperv"]), ("sata", True, False))
             self.assertEqual(cfg["display"], {"device": "virtio-gpu"})
             self.assertIn(setup_lib.WINDOWS7_NOTE, text)
             self.assertNotIn("install.cmd", text)
-        self.assertNotIn("windows7", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
+        self.assertNotIn("legacy_video", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
 
     def test_the_vm_page_offers_windows_7_without_direct3d(self):
         setup_lib.write_settings(self.ws, self.settings())

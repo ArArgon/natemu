@@ -95,6 +95,7 @@ batch = 8
 
 [[suite]]
 name = "python-timed"
+uses = ["rust"]
 # test_vm_lock sleeps and test_check_setup has a 50 ms deadline: performance cores only.
 kind = "units"
 harness = "units"
