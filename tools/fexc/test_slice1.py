@@ -2591,6 +2591,9 @@ class Slice1X87Commit(unittest.TestCase):
         ['fld qword ptr [rbx+24]', 'fld qword ptr [rbx+200]', 'fxch st(1)', 'fstp qword ptr [rbx+64]', 'fld qword ptr [rbx]', 'fld qword ptr [rbx+208]',
          'fstp qword ptr [rbx+72]', 'fstp qword ptr [rbx+80]', 'fstp qword ptr [rbx+88]'],
         ['fld qword ptr [rbx+40]', 'fld qword ptr [rbx+216]', 'fstp qword ptr [rbx+64]', 'fstp qword ptr [rbx+72]'],   # (infinity, -0)
+        # 64-bit integers that no double holds: exact in both register halves until arithmetic or another load replaces them
+        ['fild qword ptr [rbx+200]', 'fild qword ptr [rbx+208]', 'fld qword ptr [rbx]', 'fxch st(2)', 'fld st(1)', 'fistp qword ptr [rbx+64]',
+         'fistp qword ptr [rbx+72]', 'fild qword ptr [rbx+200]', 'fadd st, st(2)', 'fistp qword ptr [rbx+80]', 'fistp qword ptr [rbx+88]'],
         # MMX between x87 instructions: two MMX instructions in a row (the top and tags set once), EMMS, x87 again
         ['fld1', 'fld qword ptr [rbx]', 'movq mm1, qword ptr [rbx+16]', 'paddb mm1, mm1', 'movq qword ptr [rbx+64], mm1', 'emms', 'fldz',
          'fadd qword ptr [rbx+8]', 'fstp qword ptr [rbx+72]'],
@@ -2608,7 +2611,7 @@ class Slice1X87Commit(unittest.TestCase):
             word |= (buf[0x412] if buf[0x412] & 0x20 else fpsr) & 0x9f
         word |= buf[0x410] & 1   # (FSW.IE is the IE byte or the word's bit 0: either may hold it)
         flags = bytes(buf[0x410 + k] for k in (5, 6, 8, 9, 10, 11, 14))   # PE SF C0 C1 C2 TOP C3
-        return [buf[0x420 + 16 * i:0x428 + 16 * i].hex() for i in range(8)], flags.hex(), buf[0x4b2], hex(word), buf[0x1000:0x1100].hex()
+        return [buf[0x420 + 16 * i:0x430 + 16 * i].hex() for i in range(8)], flags.hex(), buf[0x4b2], hex(word), buf[0x1000:0x1100].hex()
 
     def x87_run(self, d, cut, buf, ptr, patch=(), fpcr=6, maps=None, insn=None):
         """Runs the code of compile `d` up to the word at `cut` on `buf`; (buf after, FPSR). Branches to stubs fall through."""
@@ -2630,7 +2633,7 @@ class Slice1X87Commit(unittest.TestCase):
             # The x87 map of the instruction (the code wrote nothing of the x87 state before it): as the resident rebuilds
             # the page from it when it banks the state at one of the instruction's fault points (runtime x87::rebuild).
             for r, reg in enumerate(m['regs']):
-                if reg != 255: out[0x420 + 16 * r:0x428 + 16 * r] = (v[reg] & (1 << 64) - 1).to_bytes(8, 'little')
+                if reg != 255: out[0x420 + 16 * r:0x430 + 16 * r] = v[reg].to_bytes(16, 'little')
             out[0x41b], out[0x4b2] = m['top'], m['tags']
         return out, x[0]
 

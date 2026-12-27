@@ -978,6 +978,7 @@
   fild-fistp/branch/32
   fild-fistp/bulk-branch/32
   fild-fistp/beside-arithmetic/32
+  fild-fistp/duplicate-bulk/32
   fild-fistp/fxsave/32
   fild-fistp/fnsave/32
   fild-fistp/environment/32
@@ -995,6 +996,7 @@
   fild-fisttp/branch/32
   fild-fisttp/bulk-branch/32
   fild-fisttp/beside-arithmetic/32
+  fild-fisttp/duplicate-bulk/32
   fild-fisttp/fxsave/32
   fild-fisttp/fnsave/32
   fild-fisttp/environment/32
@@ -1012,6 +1014,7 @@
   m80/branch/32
   m80/bulk-branch/32
   m80/beside-arithmetic/32
+  m80/duplicate-bulk/32
   m80/fxsave/32
   m80/fnsave/32
   m80/environment/32
@@ -1020,6 +1023,24 @@
   fild-fistp/trap-under/32
   fild-fistp/trap-stored/32
   fild-fistp/trap-mmx/32
+  fild-fistp/sum-of-integer/32
+  fild-fistp/sum-of-integer-unmasked/32
+  fild-fistp/sum-under-of-integer/32
+  fild-fistp/sum-under-of-integer-unmasked/32
+  fild-fistp/difference-of-integer/32
+  fild-fistp/difference-of-integer-unmasked/32
+  fild-fistp/product-of-integer/32
+  fild-fistp/product-of-integer-unmasked/32
+  fild-fistp/quotient-of-integer/32
+  fild-fistp/quotient-of-integer-unmasked/32
+  fild-fistp/negated-of-integer/32
+  fild-fistp/negated-of-integer-unmasked/32
+  fild-fistp/absolute-of-integer/32
+  fild-fistp/absolute-of-integer-unmasked/32
+  fild-fistp/rounded-of-integer/32
+  fild-fistp/rounded-of-integer-unmasked/32
+  fild-fistp/replaced-of-integer/32
+  fild-fistp/replaced-of-integer-unmasked/32
   fild-fistp/pair/64
   fild-fistp/apart/64
   fild-fistp/bulk-2/64
@@ -1033,6 +1054,7 @@
   fild-fistp/branch/64
   fild-fistp/bulk-branch/64
   fild-fistp/beside-arithmetic/64
+  fild-fistp/duplicate-bulk/64
   fild-fistp/fxsave/64
   fild-fistp/fnsave/64
   fild-fistp/environment/64
@@ -1050,6 +1072,7 @@
   fild-fisttp/branch/64
   fild-fisttp/bulk-branch/64
   fild-fisttp/beside-arithmetic/64
+  fild-fisttp/duplicate-bulk/64
   fild-fisttp/fxsave/64
   fild-fisttp/fnsave/64
   fild-fisttp/environment/64
@@ -1067,6 +1090,7 @@
   m80/branch/64
   m80/bulk-branch/64
   m80/beside-arithmetic/64
+  m80/duplicate-bulk/64
   m80/fxsave/64
   m80/fnsave/64
   m80/environment/64
@@ -1075,6 +1099,24 @@
   fild-fistp/trap-under/64
   fild-fistp/trap-stored/64
   fild-fistp/trap-mmx/64
+  fild-fistp/sum-of-integer/64
+  fild-fistp/sum-of-integer-unmasked/64
+  fild-fistp/sum-under-of-integer/64
+  fild-fistp/sum-under-of-integer-unmasked/64
+  fild-fistp/difference-of-integer/64
+  fild-fistp/difference-of-integer-unmasked/64
+  fild-fistp/product-of-integer/64
+  fild-fistp/product-of-integer-unmasked/64
+  fild-fistp/quotient-of-integer/64
+  fild-fistp/quotient-of-integer-unmasked/64
+  fild-fistp/negated-of-integer/64
+  fild-fistp/negated-of-integer-unmasked/64
+  fild-fistp/absolute-of-integer/64
+  fild-fistp/absolute-of-integer-unmasked/64
+  fild-fistp/rounded-of-integer/64
+  fild-fistp/rounded-of-integer-unmasked/64
+  fild-fistp/replaced-of-integer/64
+  fild-fistp/replaced-of-integer-unmasked/64
 
 [x87-exact-long/x87-exact-long]
   fsin/nearest/64

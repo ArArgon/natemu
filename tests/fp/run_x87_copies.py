@@ -2,7 +2,8 @@
 """Data moved through the x87 registers arrives unchanged, in fast mode too, whose registers hold doubles: 64-bit integers
 loaded with FILD and stored with FISTP or FISTTP, 80-bit values loaded and stored with FLD and FSTP m80, in every order, with
 exchanges, duplicates, branches and state saves between. The `trap` patterns load an integer and then put an
-equal double in the same register another way: the store must give that double, not the integer that was there."""
+equal double in the same register another way: the store must give that double, not the integer that was there. The `result`
+patterns compute with a loaded integer: the store must give the result, in fast mode the one doubles have."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import pathlib
 import random
@@ -49,6 +50,10 @@ def pattern(name, load, store, pop='fstp st(0)'):
     if name == 'branch': return each(lambda i: [L(i), f'jmp 7f', '7:', S(i)])
     if name == 'bulk-branch': return [L(i) for i in range(8)] + ['jmp 7f', '7:'] + [S(i) for i in reversed(range(8))]
     if name == 'beside-arithmetic': return each(lambda i: ['fld1', 'fld1', L(i), 'fxch st(1)', 'fadd st(0), st(2)', 'fxch st(1)', S(i), pop, pop])
+    if name == 'duplicate-bulk':
+        # (four values twice, saved and restored; one set is stored and four more loaded while the other set lives)
+        down = lambda *r: [S(i) for i in reversed(range(*r))]
+        return [L(i) for i in range(4)] + ['fld st(3)'] * 4 + [f'fxsave [{SAVE}]', 'fninit', f'fxrstor [{SAVE}]'] + down(4) + [L(i) for i in range(4, 8)] + down(4, 8) + down(4)
     if name == 'fxsave': return [L(i) for i in range(8)] + [f'fxsave [{SAVE}]', 'fninit', f'fxrstor [{SAVE}]'] + [S(i) for i in reversed(range(8))]
     if name == 'fnsave': return [L(i) for i in range(8)] + [f'fnsave [{SAVE}]', f'frstor [{SAVE}]'] + [S(i) for i in reversed(range(8))]
     if name == 'environment': return each(lambda i: [L(i), f'fnstenv [{SAVE}]', f'fldenv [{SAVE}]', S(i)])
@@ -63,8 +68,20 @@ TRAPS = {
     'trap-stored': lambda i: [f'fild qword ptr {src(i)}', f'fstp qword ptr [{SAVE + 0xa00}]', f'fld qword ptr [{SAVE + 0xa00}]'],
     'trap-mmx': lambda i: [f'fild qword ptr {src(i)}', f'movq mm7, qword ptr [{SAVE + 0x900 + 8 * i}]', 'emms', 'fstp st(0)', f'fld qword ptr [{SAVE + 0x900 + 8 * i}]'],
 }
+# What an operation makes of the loaded integer: (code between the load and the store, the exact result).
+RESULTS = {
+    'sum': (['fldz', 'fxch st(1)', 'fadd st(0), st(1)'], lambda v: v),
+    'sum-under': (['fldz', 'faddp st(1), st(0)', 'fld st(0)'], lambda v: v),
+    'difference': (['fldz', 'fxch st(1)', 'fsub st(0), st(1)'], lambda v: v),
+    'product': (['fld1', 'fxch st(1)', 'fmul st(0), st(1)'], lambda v: v),
+    'quotient': (['fld1', 'fxch st(1)', 'fdiv st(0), st(1)'], lambda v: v),
+    'negated': (['fchs', 'fld st(0)'], lambda v: -v),
+    'absolute': (['fabs', 'fld st(0)'], abs),
+    'rounded': (['frndint', 'fld st(0)'], lambda v: v),
+    'replaced': (['fstp st(0)', 'fld1', f'fld dword ptr [{SAVE + 0x980}]'], lambda v: 2),   # (1.5)
+}
 NAMES = ['pair', 'apart', 'bulk-2', 'bulk-8', 'exchange', 'exchange-far', 'duplicate', 'duplicate-kept', 'move', 'conditional-move', 'branch',
-         'bulk-branch', 'beside-arithmetic', 'fxsave', 'fnsave', 'environment', 'rounding-changed']
+         'bulk-branch', 'beside-arithmetic', 'duplicate-bulk', 'fxsave', 'fnsave', 'environment', 'rounding-changed']
 FORMS = {'fild-fistp': (lambda a: f'fild qword ptr {a}', lambda a: f'fistp qword ptr {a}'),
          'fild-fisttp': (lambda a: f'fild qword ptr {a}', lambda a: f'fisttp qword ptr {a}'),
          'm80': (lambda a: f'fld tbyte ptr {a}', lambda a: f'fstp tbyte ptr {a}')}
@@ -73,19 +90,30 @@ FORMS = {'fild-fistp': (lambda a: f'fild qword ptr {a}', lambda a: f'fistp qword
 def signed(v): return v - M if v >> 63 else v
 
 
-def through_double(v):
-    """FISTP m64 of the double nearest to the integer `v`."""
-    d = int(float(signed(v)))
+def stored(d):
+    """What FISTP m64 stores for the integral value `d`."""
     return d % M if -2**63 <= d < 2**63 else 2**63
+
+
+def expected(name, v, fast):
+    """The item FISTP or FSTP stores for the loaded item `v`."""
+    if name in TRAPS: return (stored(int(float(signed(v)))),)
+    if '-of-' in name: return (stored((lambda x: int(float(x)) if fast else x)(RESULTS[name.split('-of-')[0]][1](signed(v)))),)
+    return v if isinstance(v, tuple) else (v,)
 
 
 def program(bits, form, name, values):
     lines = TRAPS[name] if name in TRAPS else None
-    code = [x for i in range(8) for x in (*lines(i), f'fistp qword ptr {dst(i)}')] if lines else pattern(name, *FORMS[form])
+    if '-of-' in name:
+        between, control = RESULTS[name.split('-of-')[0]][0], 0x808 if name.endswith('unmasked') else 0x800
+        code = [f'fldcw word ptr [{SAVE + control}]'] + [x for i in range(8) for x in (f'fild qword ptr {src(i)}', *between, f'fistp qword ptr {dst(i)}', 'fstp st(0)')]
+    else:
+        code = [x for i in range(8) for x in (*lines(i), f'fistp qword ptr {dst(i)}')] if lines else pattern(name, *FORMS[form])
     text = '\n'.join([f'.code{bits}', 'fninit', *code, f'fnstsw word ptr [{SAVE + 0xb00}]'])
     item = lambda v: struct.pack('<QHxxxxxx', *v) if isinstance(v, tuple) else struct.pack('<QQ', v, 0)
     save = bytearray(4096)
-    struct.pack_into('<4H', save, 0x800, *(0x37f | rc << 10 for rc in range(4)))
+    struct.pack_into('<5H', save, 0x800, *(0x37f | rc << 10 for rc in range(4)), 0x377)     # (the last: overflow unmasked)
+    struct.pack_into('<f', save, 0x980, 1.5)
     if not isinstance(values[0], tuple): struct.pack_into('<8d', save, 0x900, *(float(signed(v)) for v in values))
     return program_judge.description({
         'code': ref.assemble(text).hex(), 'rip': '0x100000', 'gpr': ['0x0'] * 16, 'rflags': '0x2', 'sse': True,
@@ -101,13 +129,13 @@ class X87Copies(Driver):
         max_block: int          # 1: one instruction per translated block
 
     def groups(self, ctx, case):
-        for bits, form, name in [(b, *x) for b in (32, 64) for x in [(f, n) for f in FORMS for n in NAMES] + [('fild-fistp', n) for n in TRAPS]]:
+        for bits, form, name in [(b, *x) for b in (32, 64) for x in [(f, n) for f in FORMS for n in NAMES] + [('fild-fistp', n) for n in (*TRAPS, *(f'{x}-of-{y}' for x in RESULTS for y in ('integer', 'integer-unmasked')))]]:
             values = REGISTERS if form == 'm80' else INTEGERS
             parts = [values[i:i + 8] for i in range(0, len(values), 8)]
-            yield Group(f'{form}/{name}/{bits}', (), tuple(Run(f'part-{i}', program(bits, form, name, p), (*program_harness.CODE_SHAPE, *(('--max-block', '1') if case.params.max_block else ()))) for i, p in enumerate(parts)), parts)
+            yield Group(f'{form}/{name}/{bits}', (), tuple(Run(f'part-{i}', program(bits, form, name, p), (*program_harness.CODE_SHAPE, *(('1',) if case.params.max_block else ()))) for i, p in enumerate(parts)), parts)
 
     def judge(self, ctx, case, group, results):
-        problems, name = [], group.name.split('/')[1]
+        problems, (form, name, _), fast = [], group.name.split('/'), case.launch.get('engine.fp') == 'fast'
         for i, values in enumerate(group.data):
             run = results[f'part-{i}']
             vm = run.report or {}
@@ -117,8 +145,10 @@ class X87Copies(Driver):
             page = lambda at: next(bytes.fromhex(m['data']) for m in vm['memory'] if ref.num(m['addr']) == at)
             for k, v in enumerate(values):
                 got = struct.unpack_from('<QH' if isinstance(v, tuple) else '<Q', page(DST), 16 * k)
-                want = v if isinstance(v, tuple) else (through_double(v),) if name in TRAPS else (v,)
+                want = expected(name, v, fast)
                 if got != want: problems.append(f'{[hex(x) for x in want]} arrived as {[hex(x) for x in got]}')
             status = struct.unpack_from('<H', page(SAVE), 0xb00)[0]
-            if name not in TRAPS and 'm80' not in group.name and status & 0x7f: problems.append(f'part {i}: exception flags {status & 0x7f:#x} from exact copies')
+            # (Fast mode: PE at the load of an integer no double holds, where hardware sets it when a value is rounded.)
+            flags = status & (0x5f if fast else 0x7f)
+            if name not in TRAPS and '-of-' not in name and form != 'm80' and flags: problems.append(f'part {i}: exception flags {flags:#x} from exact copies')
         yield Check(group.name, 'fail' if problems else 'match', problems[:12], f'{len(problems)} wrong' if problems else '')
