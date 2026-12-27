@@ -18,6 +18,8 @@ New-Item -ItemType Directory -Force $work | Out-Null
 Start-Transcript -Append "$work\install.log" | Out-Null
 function Done($code, $text) { Write-Host $text; Stop-Transcript | Out-Null; if (-not $Yes) { Read-Host 'Press Enter to close' }; exit $code }
 function Native { $c = $args[0]; $r = $args[1..($args.Count - 1)]; $o = & $c $r 2>&1 | Out-String; Write-Host "$c $r -> $LASTEXITCODE`n$o"; return $LASTEXITCODE }
+function Certificates($stores) { foreach ($s in $stores) { Get-ChildItem "Cert:\LocalMachine\$s" | Where-Object { $_.Subject -eq $subject } } }
+function Sign($file) { $r = Set-AuthenticodeSignature "$pkg\$file" $cert -HashAlgorithm SHA256; Write-Host "$file signature: $($r.Status)"; if ($r.Status -ne 'Valid') { throw "$file could not be signed: $($r.StatusMessage)" } }
 function Restart { Write-Host 'Windows restarts now.'; Stop-Transcript | Out-Null; & shutdown.exe /r /t 5; exit 0 }
 
 try {
@@ -60,20 +62,23 @@ try {
     # a copy that can be signed (the disc cannot be written)
     $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; Copy-Item -Recurse $src $pkg
     Get-ChildItem $pkg | ForEach-Object { $_.IsReadOnly = $false }
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(20)
-    foreach ($s in 'Root', 'TrustedPublisher') {
-        $t = New-Object Security.Cryptography.X509Certificates.X509Store $s, 'LocalMachine'; $t.Open('ReadWrite')
-        $t.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 @(, $cert.RawData))); $t.Close()
+    $cert = $null; $taken = $false
+    try {
+        try {
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(20)
+            foreach ($s in 'Root', 'TrustedPublisher') {
+                $t = New-Object Security.Cryptography.X509Certificates.X509Store $s, 'LocalMachine'; $t.Open('ReadWrite')
+                $t.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 @(, $cert.RawData))); $t.Close()
+            }
+            foreach ($f in 'viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vgpusrv.exe', 'viogpuap.exe') { Sign $f }
+            New-FileCatalog -Path $pkg -CatalogFilePath "$work\viogpu3d.cat" -CatalogVersion 2.0 | Out-Null
+            Move-Item -Force "$work\viogpu3d.cat" "$pkg\viogpu3d.cat"; Sign 'viogpu3d.cat'
+        } finally { Certificates My | ForEach-Object { Remove-Item $_.PSPath -DeleteKey } }      # and the key of a run that was cut off: nothing else can be signed with them
+        $e = Native pnputil.exe /add-driver "$pkg\viogpu3d.inf" /install
+        $taken = $e -in 0, 3010
+    } finally {      # one stays: the new one with the new driver, else the one from before (CA: Windows itself puts a copy there)
+        Certificates Root, TrustedPublisher, CA | Where-Object { ($_.Thumbprint -eq $cert.Thumbprint) -ne $taken } | ForEach-Object { Remove-Item $_.PSPath }
     }
-    foreach ($f in 'viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vgpusrv.exe', 'viogpuap.exe') {
-        $r = Set-AuthenticodeSignature "$pkg\$f" $cert -HashAlgorithm SHA256; Write-Host "$f signature: $($r.Status)"; if ($r.Status -ne 'Valid') { Done 1 $r.StatusMessage }
-    }
-    New-FileCatalog -Path $pkg -CatalogFilePath "$work\viogpu3d.cat" -CatalogVersion 2.0 | Out-Null
-    Move-Item -Force "$work\viogpu3d.cat" "$pkg\viogpu3d.cat"
-    $r = Set-AuthenticodeSignature "$pkg\viogpu3d.cat" $cert -HashAlgorithm SHA256; Write-Host "viogpu3d.cat signature: $($r.Status)"; if ($r.Status -ne 'Valid') { Done 1 $r.StatusMessage }
-    Remove-Item "Cert:\LocalMachine\My\$($cert.Thumbprint)" -DeleteKey      # nothing else can be signed with it
-
-    $e = Native pnputil.exe /add-driver "$pkg\viogpu3d.inf" /install
     if ($e -notin 0, 3010, 259) { Done 1 "Windows refused the driver (pnputil $e). See $work\install.log." }
     if ($e -eq 259) { Done 0 'Windows kept the driver it has: it is this version or a newer one.' }
     Restart
