@@ -627,6 +627,8 @@ that only builds natemu fetches none of it:
   `third_party/mesa` name. These submodules stay empty (`update = none`); the build fetches the one commit. To move to another commit, change
   the submodule entry (`git update-index --cacheinfo 160000,COMMIT,third_party/mesa`) and its line in
   `crates/host/src/display/renderer.pins`, and commit both; the build stops when they differ. natemu refuses a renderer built from other commits.
+  It is built again when the commits, the script, the compiler or the macOS SDK change: `renderer_key` in `testkit/artifacts.py` is the one list,
+  and `tools/workspace` asks it too.
 - **What needs LLVM** in the driver's build comes from the amd64 builder (`tools/renderer/opencl`).
 - **The guests** (`tests/graphics/guest`): one Mesa for all; KDE uses the desktop benchmark's disk. The conformance program's sources, 2.3 GB, stay
   in the builder's container.
