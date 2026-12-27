@@ -82,7 +82,7 @@ PARTS = {
     "renderer": Part("3D graphics", "renderer", ("graphics",)),
     "dxmt": Part("Direct3D with DXMT", "renderer/neptune/dxmt", ("dxmt",)),
     "d3dmetal": Part("Direct3D with D3DMetal", "renderer/neptune/d3dmetal", ("d3dmetal",)),
-    "driver": Part("The disc with the 3D driver for Windows", "windows/natemu-neptune.iso", ("driver",)),
+    "driver": Part("3D driver disc for Windows", "windows/natemu-neptune.iso", ("driver",)),
 }
 # Run by the test framework's Python, which has the renderer's recipe and the one list of what each part is made from.
 FRAMEWORK = """
@@ -873,7 +873,8 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
                 raise SetupError("the 3D graphics it belongs to are not built")
             {"renderer": build_renderer, "driver": build_driver_disc}.get(name, build_direct3d)(repo, workspace, *([name] if name in ROUTES else []))
         except SetupError as exc:
-            problems.append(f"{part.title}: not built: {exc}." + (" The one from before stays, but natemu may refuse it." if path.exists() else ""))
+            problems.append(f"{part.title}: not built: {exc}." + ("" if not path.exists() else " The one from before stays." if name == "driver" else
+                                                                      " The one from before stays, but natemu may refuse it."))
             problems += [line for i in missing for line in i.lines()]
     if not problems:
         return None
@@ -1225,8 +1226,8 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
         discs = ["", "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it."]
         if there:
             discs += block
-            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D. It asks, turns on test-signing mode, which lowers the security of this\n"
-                         "  Windows, and restarts Windows twice.")
+            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D. It asks, turns on test-signing\n"
+                         "  mode, which lowers the security of this Windows, and restarts Windows twice.")
         else:
             discs += ["# It is not built yet. Once it is, take the # off these lines:", *(f"# {line}" for line in block)]
             steps.append("  For 3D, Windows needs natemu's driver, whose disc is not built yet. Run tools/workspace build, then see vm.toml.")
@@ -1631,10 +1632,13 @@ def create_iso_vm(
     if display_dev != "none" and use_control:
         print("  (add --no-viewer to run without opening natemu-viewer)")
     extra_hint = ' (and id = "drivers")' if drv is not None else ""
-    print(
-        "During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
-        f'then remove the [[disk]] id = "iso"{extra_hint} block from vm.toml when finished.'
-    )
+    if windows:
+        print('Once Windows is installed, remove the [[disk]] id = "iso" block from vm.toml' + (', and id = "drivers" after its drivers are in.' if drv else "."))
+    else:
+        print(
+            "During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
+            f'then remove the [[disk]] id = "iso"{extra_hint} block from vm.toml when finished.'
+        )
     if extra.next_steps:
         print("\n".join(extra.next_steps))
     return vm_toml

@@ -258,7 +258,7 @@ class WindowsTests(unittest.TestCase):
         chk = check_setup.CheckResult(setup_lib.check_windows(self.repo, self.ws, setup_lib.read_settings(self.ws)))
         text = "\n".join(setup_lib.summary(self.ws, chk, "none"))
         for line in ("3D graphics: yes, built after", "Direct3D with DXMT: yes, but not built for now; missing: llvm@15\n", "Direct3D with D3DMetal: yes, built after",
-                     "3D driver for Windows: yes, but not built for now; missing: Microsoft's WDK package", "Windows guests: yes, but without a network for now"):
+                     "3D driver disc for Windows: yes, but not built for now; missing: Microsoft's WDK package", "Windows guests: yes, but without a network for now"):
             self.assertIn(line, text)
 
     # ---- VMs
