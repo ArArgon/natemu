@@ -90,6 +90,8 @@ pub mod format {
     pub const B8G8R8X8: u32 = 2;
     pub const A8R8G8B8: u32 = 3;
     pub const X8R8G8B8: u32 = 4;
+    pub const R8G8B8A8: u32 = 67;
+    pub const R8G8B8X8: u32 = 134;
 }
 /// `struct virtio_gpu_ctrl_hdr`'s length.
 pub const HDR: usize = 24;
@@ -383,6 +385,8 @@ pub struct Layout {
     pub stride: u32,
     pub offset: u32,
     pub big_endian: bool,
+    /// Red is each pixel's first byte: the copy to the present object, which has no such order, swaps red and blue.
+    pub red_first: bool,
 }
 impl Layout {
     /// Where the picture ends in the blob.
@@ -502,6 +506,9 @@ impl Screen {
             }
             for _ in 0..(BAND / row).max(1).min(u64::from(end - y)) {
                 memory.read(u64::from(s.layout.offset) + u64::from(y) * stride + u64::from(s.area.x) * 4, &mut buf);
+                if s.layout.red_first {
+                    buf.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                }
                 self.present.write_pixels(s.area.x - s.rect.x, y - s.rect.y, &buf);
                 y += 1;
             }
@@ -927,12 +934,13 @@ impl VirtioGpu {
             return Ok(());
         }
         let Some(size) = v.blob_size(id) else { return refuse(cmd::ERR_INVALID_RESOURCE_ID, format!("no blob {id}")) };
-        let big_endian = match format {
-            format::B8G8R8A8 | format::B8G8R8X8 => false,
-            format::A8R8G8B8 | format::X8R8G8B8 => true,
+        let (big_endian, red_first) = match format {
+            format::B8G8R8A8 | format::B8G8R8X8 => (false, false),
+            format::A8R8G8B8 | format::X8R8G8B8 => (true, false),
+            format::R8G8B8A8 | format::R8G8B8X8 => (false, true),
             _ => return refuse(cmd::ERR_INVALID_PARAMETER, format!("format {format}")),
         };
-        let l = Layout { width: word(24), height: word(28), stride: word(40), offset: word(56), big_endian };
+        let l = Layout { width: word(24), height: word(28), stride: word(40), offset: word(56), big_endian, red_first };
         let sides = (1..=MAX_SIDE).contains(&l.width) && (1..=MAX_SIDE).contains(&l.height);
         if !sides || l.stride % 4 != 0 || l.offset % 4 != 0 || l.stride < l.width * 4 || l.end() > size {
             return refuse(cmd::ERR_INVALID_PARAMETER, format!("{l:?} in blob {id} of {size:#x} bytes"));

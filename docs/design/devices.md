@@ -195,7 +195,7 @@ and one more per context: when one dies its commands get errors and the VM goes 
 do a library call of over 60 s and a context that cannot be made: every 3D context is then lost, not the VM. If a renderer process
 survives the kill and keeps the call waiting 20 s more, the run ends with an error; at a run's end natemu exits without it. At most 272 commands, the
 two queues' sizes together, wait for their answers; a guest that resets a queue to send more is told it is out of memory. Guest-memory
-blobs and virgl are refused. `SET_SCANOUT_BLOB` shows a blob's picture (32-bit, linear; its size, stride and offset checked against the
+blobs and virgl are refused. `SET_SCANOUT_BLOB` shows a blob's picture (32-bit, linear, blue, alpha or red first; its size, stride and offset checked against the
 blob's length): at each flush the 3D thread copies the damaged rows from the blob's shared memory into the present object, 1 MiB at a time
 under a lock that a scanout change or a reset takes to end what is still queued (whoever waits for it, a cursor move too, goes first at
 the next MiB); a queued flush that a later one covers is skipped. Linux

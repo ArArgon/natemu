@@ -1565,7 +1565,7 @@ mod tests {
         for (at, value, right) in [
             (11, end, true), (11, end + 4, false), (11, 13, false), (11, u32::MAX - 3, false),
             (10, 400, true), (10, 396, false), (10, 442, false), (10, u32::MAX - 3, false),
-            (8, 4, true), (8, 67, false), (8, 0, false), (4, 1, false),
+            (8, 4, true), (8, 67, true), (8, 134, true), (8, 68, false), (8, 0, false), (4, 1, false),
             (6, 0, false), (6, 16385, false), (7, 0, false), (7, u32::MAX, false),
             (0, 1, false), (0, u32::MAX, false), (2, 0, false), (3, 51, false),
         ] {
@@ -1610,6 +1610,22 @@ mod tests {
         s.settle();
         assert_eq!((s.header(field::ENABLED), s.pixel(80, 39)), (1, word(80, 39)));
         assert_ne!(s.flush(7, ALL), None, "no such resource");
+        s.finish(thread);
+    }
+    #[test]
+    fn a_red_first_blob_is_shown_with_its_colours() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        for i in 0..Screened::LEN / 8 {
+            s.words.word(i).store(0x4433_2211_4433_2211, Relaxed);
+        }
+        assert_eq!(s.send(blob(1, 7, 1 << 20)), None);
+        let thread = s.start();
+        for (format, pixel) in [(67, 0x4411_2233), (2, 0x4433_2211), (134, 0x4411_2233)] {
+            assert_eq!((s.set([0, 0, 100, 50, 0, 7, 100, 50, format, 0, 440, 12]), s.flush(7, ALL)), (Some(OK), None));
+            s.settle();
+            assert_eq!([s.pixel(0, 0), s.pixel(99, 49)], [pixel; 2], "format {format}");
+        }
         s.finish(thread);
     }
     #[test]
