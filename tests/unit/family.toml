@@ -68,7 +68,7 @@ needs = { cores = "all" }
 
 [[suite]]
 name = "rust-renderer"
-# natemu's 3D device with the real renderer library and no VM: resets, a server that dies, a process out of descriptors. #[ignore]d in the
+# natemu's 3D device with the real renderer library and no VM: resets, a server that dies, a process out of descriptors; Neptune beside Venus. #[ignore]d in the
 # rust suites, which do not build the renderer; with MoltenVK, so that every Mac runs it.
 uses = ["renderer-moltenvk"]
 kind = "units"

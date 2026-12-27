@@ -635,7 +635,8 @@ that only builds natemu fetches none of it:
   in the builder's container.
 
 KosmicKrisp needs macOS 26. An older Mac runs `vulkan-moltenvk` alone; the other cases are not-runnable there. The unit suite `rust-renderer`
-takes natemu's 3D device through resets, a dead server and a lack of descriptors with the real library, without a VM, on every Mac.
+takes natemu's 3D device through resets, a dead server and a lack of descriptors with the real library, without a VM, on every Mac, and
+has a Neptune context beside a Venus one. No case draws with Direct3D: that needs Windows and its driver.
 
 A case also fails when natemu says on its standard error that a fence never came, or that the renderer hung or was started again: the guest may
 have gone on all the same.

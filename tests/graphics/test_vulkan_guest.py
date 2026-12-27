@@ -22,7 +22,7 @@ class Judge(unittest.TestCase):
     def test_what_natemu_says(self):
         said = ['natemu: venus: SUBMIT_3D of context 2 refused (0x1200): its fence never came (ring 1)', 'natemu: venus: the renderer has not answered for 60s',
                 'natemu: venus: the renderer starts anew: every 3D context there was is lost']
-        self.assertEqual(v.complaints('\n'.join(['stop: Power(1)', *said, 'natemu: venus: SUBMIT_3D of context 2 refused (0x1204): no such Venus context'])), said)
+        self.assertEqual(v.complaints('\n'.join(['stop: Power(1)', *said, 'natemu: venus: SUBMIT_3D of context 2 refused (0x1204): no such 3D context'])), said)
 
     def test_faults(self):
         for name, serial, stop in [('a step missing', GOOD.replace('VENUS-OK triangle-image t=1.0s\r\n', ''), 'Power(1)'),

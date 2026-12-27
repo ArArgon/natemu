@@ -121,8 +121,10 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `vram_mib` | `32` (`64` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 | | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
-| `[display.acceleration]` | `enabled` | `false` | virtio-gpu only: programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
+| `[display.acceleration.venus]` | `enabled` | `false` | virtio-gpu only: Vulkan and OpenGL programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
 | | `backend` | `"auto"` | The Mac's Vulkan driver: `"kosmickrisp"` (macOS 26 and later), `"moltenvk"`, or `"auto"` for the better one this macOS can run |
+| `[display.acceleration.neptune]` | `enabled` | `false` | virtio-gpu only, macOS 26 and later: Direct3D programs in Windows 10 draw on the Mac's GPU ([3D graphics](graphics.md#direct3d-in-windows)). It and Venus may both be on |
+| | `backend` | `"dxmt"` | What carries out Direct3D on the Mac: `"dxmt"` (Direct3D 10 and 11) or `"d3dmetal"` (9 to 12; needs Rosetta) |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
@@ -578,8 +580,13 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
 | `c.toml: display.max_width, display.max_height: 800 x 600: at least display.width x display.height (1024 x 768) and a mode the EDID can describe (...)` | virtio-gpu's largest size is below the preferred size, or too large |
-| `c.toml: display.acceleration.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display |
-| `display.acceleration.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
+| `c.toml: display.acceleration.venus.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display; the same for `neptune` |
+| `c.toml: display.acceleration.enabled and display.acceleration.backend are now keys of [display.acceleration.venus]. Remove them and write: ...` | The file is from before December 2026. The message ends with the lines to write; `--set` says the same of its own |
+| `display.acceleration.neptune.backend: d3dmetal is not built (no FILE): add it with tools/workspace config graphics.windows=dxmt,d3dmetal (and venera, if you use it)` | The renderer has no such backend. The command names the ones that are built too, because the setting is the whole list |
+| `display.acceleration.neptune: needs macOS 26 or later, and this is macOS 15.7` | Neptune on an older macOS |
+| `display.acceleration.neptune.backend: d3dmetal needs Rosetta: install it with softwareupdate --install-rosetta` | D3DMetal is an Intel program |
+| `display.acceleration: FILE is for Intel alone, so Venus cannot run beside d3dmetal: ...` | Both are on, and D3DMetal's render server was built without its Apple silicon part |
+| `display.acceleration.venus.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
 | `display.acceleration: there is no 3D renderer: build it with tools/workspace config graphics.enabled=true and start the VM with natemu-run, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
 | `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/workspace config graphics.enabled=true` | natemu was updated and the renderer was not; the command turns 3D on in the workspace's settings, if it is off, and offers to build. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver this launch uses` (it was built on an older macOS) and `cannot load ...` |
 | `--set bad: expected key=value` | `--set` without `=` |

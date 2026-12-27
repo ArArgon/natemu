@@ -827,7 +827,7 @@ impl Boot {
     /// The display's memory window: `debug.display.memory_window_mib`, or 3D's.
     fn memory_window_mib(&self) -> u64 {
         match (self.debug.display.memory_window_mib, &self.display) {
-            (0, Some(d)) if d.three_d => crate::display::renderer::WINDOW_MIB,
+            (0, Some(d)) if d.acceleration.on() => crate::display::renderer::WINDOW_MIB,
             (mib, _) => mib,
         }
     }
@@ -1170,10 +1170,10 @@ impl Boot {
                             .filter(|&len| len != 0)
                             .map(|len| Arc::new(crate::pci::live::Window::new(backing.live_table(), len)));
                         let venus = match &window {
-                            Some(w) if spec.three_d => {
+                            Some(w) if spec.acceleration.on() => {
                                 let macos = renderer::macos()?;
-                                let found = renderer::find(self.renderer.as_deref(), spec.backend, &macos)?;
-                                let says = renderer::describe(&found.driver, &macos);
+                                let found = renderer::find(self.renderer.as_deref(), &spec.acceleration, &macos)?;
+                                let says = renderer::describe(&found, &macos);
                                 let venus = Venus::new(found, w.len(), debug.venus_log)?;
                                 eprintln!("{says}");
                                 Some(venus)
@@ -2774,16 +2774,20 @@ mod tests {
     /// `display.acceleration` gives the display its window, and a launch whose renderer cannot be used is refused, not run without 3D.
     #[test]
     fn a_launch_with_3d_needs_its_renderer() {
-        use crate::display::{Device, Spec, renderer::WINDOW_MIB};
+        use crate::display::{Device, Spec, renderer::{Acceleration, Route, WINDOW_MIB}};
         let resident = std::env::temp_dir().join(format!("natemu-linux-3d-{}.elf", std::process::id()));
         std::fs::write(&resident, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
-        let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
-        (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
-        boot.display = Some(Spec { device: Device::VirtioGpu, three_d: true, ..Default::default() });
-        assert_eq!(boot.memory_window_mib(), WINDOW_MIB);
-        let refused = boot.prepare().err().expect("no renderer");
+        let venus = Acceleration { venus: Route { enabled: true, ..Default::default() }, ..Default::default() };
+        let neptune = Acceleration { neptune: Route { enabled: true, ..Default::default() }, ..Default::default() };
+        for acceleration in [venus, neptune] {
+            let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+            (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+            boot.display = Some(Spec { device: Device::VirtioGpu, acceleration, ..Default::default() });
+            assert_eq!(boot.memory_window_mib(), WINDOW_MIB);
+            let refused = boot.prepare().err().expect("no renderer");
+            assert!(refused.starts_with("display.acceleration"), "{refused}");
+        }
         std::fs::remove_file(&resident).unwrap();
-        assert!(refused.starts_with("display.acceleration: there is no 3D renderer"), "{refused}");
     }
 
     /// R2's blocker: the chipset must post into the guest memory of the `Prepared` it ends up in, after `prepare`

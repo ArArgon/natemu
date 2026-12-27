@@ -1131,12 +1131,12 @@ impl Model for VirtioGpu {
     fn accepts(&self, _: u64) -> bool {
         true
     }
-    /// `events_read`, `events_clear` (reads 0), `num_scanouts` 1, `num_capsets` 0 (1 with 3D).
+    /// `events_read`, `events_clear` (reads 0), `num_scanouts` 1, `num_capsets` 0 (with 3D, one for each of Venus and Neptune that is on).
     fn config(&self) -> Vec<u8> {
         let mut c = vec![0u8; 16];
         c[..4].copy_from_slice(&self.events.load(SeqCst).to_le_bytes());
         c[8..12].copy_from_slice(&1u32.to_le_bytes());
-        c[12] = self.venus.is_some().into();
+        c[12] = self.venus.as_ref().map_or(0, |v| v.capsets().len() as u8);
         c
     }
     /// `events_clear` (offset 4): each 1 bit written clears that bit of `events_read`; other fields are read-only.

@@ -6,7 +6,7 @@
 //! the working directory). The debug settings are [`natemu::debug::Settings`] (`[debug.<group>]` tables, `--set
 //! debug.<group>.<key>`, [`crate::debug`]). [`validate_settings`] checks what every launch needs, [`validate_boot`] what
 //! a boot needs, and [`to_boot`] turns the result into the library's [`Boot`].
-use natemu::display::renderer::Backend;
+use natemu::display::renderer::{Backend, Direct3d, Route};
 use natemu::linux::{Boot, ConsoleBackend, DiskBus, DiskMedia, Transport, Transports};
 use natemu::virtio::{ForwardProtocol, PortForward, SlirpOptions};
 use serde::Deserialize;
@@ -558,8 +558,26 @@ struct FDisplay {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FAcceleration {
+    venus: Option<FRoute>,
+    neptune: Option<FRoute>,
+    /// The keys before there were two tables: refused with the lines that take their place.
     enabled: Option<bool>,
     backend: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FRoute {
+    enabled: Option<bool>,
+    backend: Option<String>,
+}
+impl FRoute {
+    fn apply<B>(self, to: &mut Route<B>, parse: fn(&str) -> Res<B>) -> Res<()> {
+        to.enabled = self.enabled.unwrap_or(to.enabled);
+        if let Some(v) = self.backend {
+            to.backend = parse(&v)?;
+        }
+        Ok(())
+    }
 }
 
 /// A file value's path: relative ones are taken from the file's folder.
@@ -820,9 +838,19 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.display.max_width = d.max_width.unwrap_or(cfg.display.max_width);
         cfg.display.max_height = d.max_height.unwrap_or(cfg.display.max_height);
         if let Some(a) = d.acceleration {
-            cfg.display.three_d = a.enabled.unwrap_or(cfg.display.three_d);
-            if let Some(v) = a.backend {
-                cfg.display.backend = Backend::parse(&v).map_err(|e| format!("{who}: display.acceleration.backend: {e}"))?;
+            let enabled = a.enabled.map(|v| format!("\nenabled = {v}"));
+            let old: String = enabled.into_iter().chain(a.backend.map(|v| format!("\nbackend = {v:?}"))).collect();
+            if !old.is_empty() {
+                return Err(format!(
+                    "{who}: display.acceleration.enabled and display.acceleration.backend are now keys of [display.acceleration.venus]. \
+                     Remove them and write:\n\n[display.acceleration.venus]{old}\n"
+                ));
+            }
+            if let Some(v) = a.venus {
+                v.apply(&mut cfg.display.acceleration.venus, Backend::parse).map_err(|e| format!("{who}: display.acceleration.venus.backend: {e}"))?;
+            }
+            if let Some(n) = a.neptune {
+                n.apply(&mut cfg.display.acceleration.neptune, Direct3d::parse).map_err(|e| format!("{who}: display.acceleration.neptune.backend: {e}"))?;
             }
         }
     }
@@ -836,7 +864,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 45] = [
+pub const KEYS: [&str; 47] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -879,8 +907,10 @@ pub const KEYS: [&str; 45] = [
     "display.height",
     "display.max_width",
     "display.max_height",
-    "display.acceleration.enabled",
-    "display.acceleration.backend",
+    "display.acceleration.venus.enabled",
+    "display.acceleration.venus.backend",
+    "display.acceleration.neptune.enabled",
+    "display.acceleration.neptune.backend",
     "audio.device",
 ];
 const DEVICE_KEYS: &str = "disk.ID.{path,readonly,backing,snapshot,bus,media}, nic.ID.{forward,host_loopback}";
@@ -929,6 +959,10 @@ pub fn set(cfg: &mut Config, arg: &str, seen: &mut BTreeSet<String>) -> Res<()> 
     }
     if let Some(why) = crate::debug::moved(key) {
         return Err(err(why));
+    }
+    if let "display.acceleration.enabled" | "display.acceleration.backend" = key {
+        let new = key.replace("acceleration", "acceleration.venus");
+        return Err(err(format!("is now {new}: write --set {new}={text}")));
     }
     let debug = key.starts_with("debug.");
     if !debug && !KEYS.contains(&key) {
@@ -1012,8 +1046,10 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "display.height" => cfg.display.height = text.parse().map_err(|_| count())?,
         "display.max_width" => cfg.display.max_width = text.parse().map_err(|_| count())?,
         "display.max_height" => cfg.display.max_height = text.parse().map_err(|_| count())?,
-        "display.acceleration.enabled" => cfg.display.three_d = boolish(text)?,
-        "display.acceleration.backend" => cfg.display.backend = Backend::parse(text)?,
+        "display.acceleration.venus.enabled" => cfg.display.acceleration.venus.enabled = boolish(text)?,
+        "display.acceleration.venus.backend" => cfg.display.acceleration.venus.backend = Backend::parse(text)?,
+        "display.acceleration.neptune.enabled" => cfg.display.acceleration.neptune.enabled = boolish(text)?,
+        "display.acceleration.neptune.backend" => cfg.display.acceleration.neptune.backend = Direct3d::parse(text)?,
         "audio.device" => cfg.audio_on = audio_device(text)?,
         _ => return Err("internal error: no handler for this key".into()),
     }
@@ -1032,8 +1068,9 @@ pub fn validate_settings(cfg: &Config) -> Res<()> {
     let who = cfg.who();
     // [display]'s values, whether or not the device is on: the framebuffer's size and the preferred mode.
     cfg.display_spec().check().map_err(|e| format!("{who}: {e}"))?;
-    if cfg.display.three_d && !(cfg.display_on && cfg.display.device == natemu::display::Device::VirtioGpu) {
-        return Err(format!("{who}: display.acceleration.enabled: needs display.device = \"virtio-gpu\""));
+    let a = &cfg.display.acceleration;
+    if a.on() && !(cfg.display_on && cfg.display.device == natemu::display::Device::VirtioGpu) {
+        return Err(format!("{who}: display.acceleration.{}.enabled: needs display.device = \"virtio-gpu\"", if a.venus.enabled { "venus" } else { "neptune" }));
     }
     cfg.debug.validate().map_err(|e| format!("{who}: {e}"))?;
     let p = &cfg.debug.profile;

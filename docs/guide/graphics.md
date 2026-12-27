@@ -44,7 +44,7 @@ have, turn it on in its file:
 [display]
 device = "virtio-gpu"
 
-[display.acceleration]
+[display.acceleration.venus]
 enabled = true
 ```
 
@@ -62,9 +62,30 @@ natemu says at start what it uses:
 natemu: 3D: virglrenderer 64f55855 with KosmicKrisp (Mesa bafecf22) on macOS 26.1
 ```
 
+If 3D was turned on with `enabled` directly under `[display.acceleration]`, natemu stops and shows the lines to write instead.
+
 If something is missing or was built for another version of natemu, natemu does not start and says what to do. You can
 leave 3D on for a guest that is not set up for it: Debian 13 as installed shows its desktop, drawn by the guest's
 processors.
+
+## Direct3D in Windows
+
+With a second switch, programs in Windows 10 that use Direct3D draw on the Mac's GPU. This is experimental and needs macOS 26 or later,
+the Neptune driver inside Windows, and a renderer built with the backend you choose:
+
+```toml
+[display.acceleration.neptune]
+enabled = true
+backend = "dxmt"
+```
+
+| `backend` | Direct3D | Needs |
+|---|---|---|
+| `"dxmt"` | 10 and 11 | |
+| `"d3dmetal"` | 10, 11 and 12; little tried with 9 | Rosetta, and Apple's own `D3DMetal.framework`, which natemu does not come with |
+
+`[display.acceleration.venus]` is not needed for it. Both may be on; a guest uses the one its driver knows. A change takes a restart of the VM.
+If the backend was not built, natemu does not start and names the command that adds it.
 
 ## macOS 15
 

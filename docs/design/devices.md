@@ -173,12 +173,12 @@ BAR2 its registers, as above, plus the legacy IBM VGA register file (`display/vg
 BAR2 `0x400..0x420` (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
 fallback), so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
 BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line.
-With `display.acceleration.enabled` (4096 MiB) or `debug.display.memory_window_mib` (a power of two up to 8192) BAR4-5 is instead a live window, named
+With 3D on (4096 MiB) or `debug.display.memory_window_mib` (a power of two up to 8192) BAR4-5 is instead a live window, named
 to the driver as shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3; the window is empty unless 3D
 uses it.
 
-**3D** (`display/venus.rs`; `[display.acceleration] enabled`, off by default; debug key `debug.display.venus_log`). `display/renderer.rs`
-checks the renderer's folder (`engine.renderer`) at launch and picks its driver by `backend`: `auto` is KosmicKrisp on macOS 26 and later, MoltenVK before.
+**3D** (`display/venus.rs`; on with `[display.acceleration.venus]`, `[display.acceleration.neptune]` or both, off by default; debug key
+`debug.display.venus_log`). `display/renderer.rs` checks the renderer's folder (`engine.renderer`) at launch and picks Venus's driver by `backend`: `auto` is KosmicKrisp on macOS 26 and later, MoltenVK before.
 Anything missing refuses the launch, never a run without 3D. `renderer.pins` holds the sources' commits; natemu has it inside,
 `tools/renderer/build.sh` builds from it and copies it into the folder, and a different copy is refused. A guest that does not use 3D
 keeps its 2D display.
@@ -188,8 +188,14 @@ later, UTM's connector to it, and an Intel build of the render server, since D3D
 builds one folder, from its commits in `tools/renderer/neptune.pins` and, for the render server, `renderer.pins`; the folder's `pins` names them. A build that
 fails leaves the folder that was there. The guest's driver and the renderer are a pair: their protocol has changed without its version number changing, so
 virglrenderer moves only together with the Windows driver.
-Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and one capability set, Venus. The
-owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
+Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and the capability set Venus (4). Direct3D in
+Windows through the Neptune driver: the same device and renderer with the capability set Neptune (7). The guest is offered exactly the sets that
+are enabled; one that is off is refused, by number and for a context, before the library hears of it. Neptune's `backend` is a library in
+`neptune/` of the renderer's folder, which the render server's process for each context loads: `dxmt/libdxmt-native.dylib`, or
+`d3dmetal/libd3dmetal-native.dylib` beside Apple's framework. That one is Intel code, so its folder has a render server of its own, which natemu
+then starts. One program is every context's process, so with Venus on too it must hold both processors' code: the server picks the
+Intel half for Neptune's contexts. natemu gives the choice to the server and the library in `NPT_` variables, and
+drops those it was started with. The owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
 and one more per context: when one dies its commands get errors and the VM goes on. A device reset kills and restarts it, and so
 do a library call of over 60 s and a context that cannot be made: every 3D context is then lost, not the VM. If a renderer process
