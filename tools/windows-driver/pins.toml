@@ -1,6 +1,6 @@
 # What natemu's Windows 3D driver for Neptune is built from.
 # A change to anything in this folder, or to a commit here, raises `revision`, and `date` never goes back: Windows ranks drivers by date, then version.
-revision = 7            # the driver is version 100.7.REVISION.1
+revision = 8            # the driver is version 100.7.REVISION.1
 date = "2026-12-27"
 
 [sources.viogpu-wddm]   # the kernel driver and the two helper programs

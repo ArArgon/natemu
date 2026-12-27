@@ -45,6 +45,7 @@
 #define _HAS_NODISCARD 0
 #define _NODISCARD
 #define _CRT_DEPRECATE_TEXT(text)
+#define _CRT_INSECURE_DEPRECATE(replacement)
 #define _CRT_INSECURE_DEPRECATE_MEMORY(replacement)
 #if defined __cplusplus
 #define _CONST_RETURN const

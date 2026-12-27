@@ -35,8 +35,8 @@ Microsoft's two packages lack what belongs to Visual Studio, so the user-mode pa
 A function missing from `imports.txt` stops the link with its name. The interface identifiers of Microsoft's
 `dxguid.lib` are made from the headers.
 
-**Still open:** the build has run with Microsoft's Windows and driver headers, but with a stand-in for the C headers (the SDK package's `ucrt`
-folder), because the whole packages were not at hand. The first build from the packages themselves has to confirm `include/vcruntime.h`.
+**Still open:** revision 8 is the first one built from the two packages as Microsoft publishes them. Its disc has not run in Windows yet;
+the tests in Windows used revision 7, built with a stand-in for the C headers (the SDK package's `ucrt` folder).
 
 **Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off
 (code 31, status 0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers
