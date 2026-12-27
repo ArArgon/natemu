@@ -102,14 +102,17 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   entry must be listed again); (e) frame A, non-global, and a CR3 load alone. T must return the mapped frame's value
   after every step: an entry of (d) that the list had lost would outlive (e)'s CR3 load and run frame B's T.
 
-- `flush-stubs` (a full flush keeps the L1 entries that enter guard stubs): every vCPU at CPL 3 with its own tables calls
+- `flush-stubs` (a full flush empties the L1 entries that enter guard stubs): every vCPU at CPL 3 with its own tables calls
   T (`mov eax, imm; ret`, a user page) through a computed call, so through its L1. Each of K rounds it maps T's page to
   frame A, to frame B or to nothing, by a store into its page table and no INVLPG, and asks for one full flush (INT 0x81:
   CR4.PGE toggled, INVPCID type 2, a Hyper-V flush of every address space, an MTRR rewritten: natemu flushes there,
   the SDM does not ask it), every pair of the two in turn; T must then return the mapped frame's value, or fault, twice.
-  `base`: absolute code; `pic`: position-independent translations (both frames run at two other places first). Strict: a
-  guard miss a round, so the call after the flush went through the L1 entry the flush kept. Each also runs on the
-  `link-check` resident. A resident whose `tlb(true)` leaves the code TLB as it was must fail it.
+  `base`: absolute code; `pic`: position-independent translations (both frames run at two other places first). Strict: no
+  guard miss, as an entry the flush had left would send the call after it into the stub and miss there. `link`: the first
+  call after the flush reaches T through another page's `jmp`, a direct link into T's stub that no flush undoes;
+  `link-pic`: the same with `pic`'s translations, whose stubs are other code. A resident whose `tlb(true)` leaves the
+  code TLB as it was must fail both. Each also runs on the `link-check` resident, which halts if a full flush leaves an
+  entry, or a group that the next one would visit again.
 
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
@@ -154,7 +157,7 @@ CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', '
          'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'stop-at-fast': ('sys-cpuid', 'nop-cpuid', 'miss-ind', 'guard-miss'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',),
-         'global-dirty': ('base',), 'flush-stubs': ('base', 'pic'), 'frame-sys': ('base', 'barriers'),
+         'global-dirty': ('base',), 'flush-stubs': ('base', 'pic', 'link', 'link-pic'), 'frame-sys': ('base', 'barriers'),
          'ldmxcsr-fast': ('base', 'no-afp', 'accurate', 'trap32', 'watch')}
 
 
@@ -1636,14 +1639,16 @@ def l1_direct(n, variant, mutate):
 
 def flush_stubs(n, variant, mutate):
     K = 240
-    T, H_PF = HI + 0x2100, H_SVC + 0x80
-    FA, FB = (lambda v: XT(2 * v)), (lambda v: XT(2 * v + 1))
+    pic, link = 'pic' in variant, 'link' in variant
+    T, S, H_PF = HI + 0x2100, HI + 0x3100, H_SVC + 0x80
+    FA, FB, FS = (lambda v: XT(2 * v)), (lambda v: XT(2 * v + 1)), (lambda v: XT(2 * n + v))
     VA, VB, VF = 0x5a00, 0x5b00, 0xfa17          # T's value in frame A, in frame B, and its fault's
     HC_PAGE, HV_IN = SHARED + 0x1000, lambda v: AREA(v) + 0xA000
     funcs = [(f(v), b'\x90' * 0x100 + b'\xb8' + value.to_bytes(4, 'little') + b'\xc3')
              for v in range(n) for f, value in ((FA, VA), (FB, VB))]
-    places = {16: FA, 32: FA, 48: FB, 64: FB} if variant == 'pic' else {}
-    mem, cr3 = tables(n, lambda v: {2: FA(v), **{k: f(v) for k, f in places.items()}})
+    funcs += [(FS(v), b'\x90' * 0x100 + b'\xe9' + (T - S - 5).to_bytes(4, 'little', signed=True)) for v in range(n)]
+    places = {16: FA, 32: FA, 48: FB, 64: FB} if pic else {}
+    mem, cr3 = tables(n, lambda v: {2: FA(v), 3: FS(v), **{k: f(v) for k, f in places.items()}})
     mem.append((HC_PAGE, bytes(0x1000)))
     wrmsr = lambda msr, value: f'    mov ecx, {msr:#x}\n    mov eax, {value & 0xffff_ffff:#x}\n    mov edx, {value >> 32:#x}\n    wrmsr\n'
     bodies = []
@@ -1652,8 +1657,8 @@ def flush_stubs(n, variant, mutate):
         mem.append((HV_IN(v), b''.join(x.to_bytes(8, 'little') for x in (0, 2, 1 << v))))
         entry = HIGH_TABLES + 0x4000 * v + 0x3000 + 16
         l = lab('s')
-        called = lambda k: (f'    mov rdx, {T:#x}\n    call rdx\n    inc r8\n    cmp eax, ebx\n    je {l}_ok{k}\n    inc r9\n'
-                            + FIRST.format(l=f'{l}_ok{k}', tag='r12d') + f'{l}_ok{k}:\n')
+        called = lambda k, to=T: (f'    mov rdx, {to:#x}\n    call rdx\n    inc r8\n    cmp eax, ebx\n    je {l}_ok{k}\n    inc r9\n'
+                                  + FIRST.format(l=f'{l}_ok{k}', tag='r12d') + f'{l}_ok{k}:\n')
         # Round r12 = 1..K: the page by r12 mod 3 (r13), the flush by r12 mod 4 (the service).
         text = (''.join(f'    mov rdx, {HI + k * 0x1000 + 0x100:#x}\n    call rdx\n' for k in places)
                 + f'    xor r8d, r8d\n    xor r9d, r9d\n    xor r13d, r13d\n    mov r12d, 1\n{l}:\n'
@@ -1661,7 +1666,7 @@ def flush_stubs(n, variant, mutate):
                 f'    mov rax, {FA(v) | LEAF4K:#x}\n    mov ebx, {VA:#x}\n    cmp r13d, 1\n    jb {l}_s\n'
                 f'    mov rax, {FB(v) | LEAF4K:#x}\n    mov ebx, {VB:#x}\n    je {l}_s\n'
                 f'    xor eax, eax\n    mov ebx, {VF:#x}\n{l}_s:\n    mov [{entry:#x}], rax\n'
-                + ('' if mutate else f'    mov edi, {HV_IN(v):#x}\n    int {VEC_SVC:#x}\n') + called(1) + called(2)
+                + ('' if mutate else f'    mov edi, {HV_IN(v):#x}\n    int {VEC_SVC:#x}\n') + called(1, S if link else T) + called(2)
                 + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         umem, body = user_body(v, text)
         mem += umem
@@ -1682,11 +1687,12 @@ def flush_stubs(n, variant, mutate):
         return [f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} calls after a full flush ran what the page mapped before it "
                 f"(want 0 of {2 * K}; first in round {g[v]['r14']}: {g[v]['r15']:#x})"
                 for v in range(n) if g[v]['r9'] or g[v]['r8'] != 2 * K]
-    misses = 'guard_misses_pic' if variant == 'pic' else 'guard_misses'
+    links, misses = ('links_guarded_pic', 'guard_misses_pic') if pic else ('links_guarded', 'guard_misses')
+    counters = [('unified', links, '>=', n), ('unified', misses, '>=', K * n // 2)] if link else [('unified', misses, '<=', 0)]
     # (`low_cr3` off: a low-CR3 period would enter the bodies.)
     run = dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, shape=False, svc=svc, gates={14: H_PF}, judge=judge,
-               sets={'debug.pcid.low_cr3': 'off', 'debug.translation.pic': 'user' if variant == 'pic' else 'off'},
-               counters=[('unified', misses, '>=', K * n)], metrics=[('unified', 'guard_misses'), ('unified', 'guard_misses_pic')])
+               sets={'debug.pcid.low_cr3': 'off', 'debug.translation.pic': 'user' if pic else 'off'},
+               counters=counters, metrics=[('unified', 'guard_misses'), ('unified', 'guard_misses_pic')])
     return [run, dict(run, tag=f'{variant}-link-check', link_check_runtime=True)]
 
 

@@ -956,7 +956,7 @@ params = { case = "global-dirty", cpus = [1], blocks = [0], mutate = true }
 uses = ["link-check-runtime"]
 needs = { cores = 1 }
 
-# A full flush keeps the L1 entries that enter guard stubs; `-mutated` is the negative control: no vCPU flushes.
+# A full flush empties the L1 entries that enter guard stubs; `-mutated` is the negative control: no vCPU flushes.
 [suite.cases."flush-stubs"]
 params = { case = "flush-stubs", cpus = [1, 2], strict_counters = true }
 uses = ["link-check-runtime"]

@@ -16262,6 +16262,22 @@
   flush-stubs-pic-link-check/n2/b0
   flush-stubs-pic/n2/b1
   flush-stubs-pic-link-check/n2/b1
+  flush-stubs-link/n1/b0
+  flush-stubs-link-link-check/n1/b0
+  flush-stubs-link/n1/b1
+  flush-stubs-link-link-check/n1/b1
+  flush-stubs-link/n2/b0
+  flush-stubs-link-link-check/n2/b0
+  flush-stubs-link/n2/b1
+  flush-stubs-link-link-check/n2/b1
+  flush-stubs-link-pic/n1/b0
+  flush-stubs-link-pic-link-check/n1/b0
+  flush-stubs-link-pic/n1/b1
+  flush-stubs-link-pic-link-check/n1/b1
+  flush-stubs-link-pic/n2/b0
+  flush-stubs-link-pic-link-check/n2/b0
+  flush-stubs-link-pic/n2/b1
+  flush-stubs-link-pic-link-check/n2/b1
 
 [u4/flush-stubs-mutated]
   flush-stubs-base/n1/b0
@@ -16272,6 +16288,14 @@
   flush-stubs-pic-link-check/n1/b0
   flush-stubs-pic/n1/b1
   flush-stubs-pic-link-check/n1/b1
+  flush-stubs-link/n1/b0
+  flush-stubs-link-link-check/n1/b0
+  flush-stubs-link/n1/b1
+  flush-stubs-link-link-check/n1/b1
+  flush-stubs-link-pic/n1/b0
+  flush-stubs-link-pic-link-check/n1/b0
+  flush-stubs-link-pic/n1/b1
+  flush-stubs-link-pic-link-check/n1/b1
 
 [u4/frame-sys]
   frame-sys-base/n1/b0
