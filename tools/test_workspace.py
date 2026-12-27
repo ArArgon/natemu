@@ -41,6 +41,8 @@ def setup_page(mode, folder):
 
     stubs = {name: MagicMock() for name in ("rich", "rich.text", "textual", "textual.app", "textual.containers", "textual.widgets")}
     stubs["textual.app"].App = App
+    stubs["textual"].widgets.Checkbox = type("Checkbox", (), {"Changed": None})     # the page makes its own kind of these two
+    stubs["textual.containers"].VerticalScroll = type("VerticalScroll", (), {})
     with patch.dict(sys.modules, stubs):
         import setup_ui
     sys.modules.pop("setup_ui", None)

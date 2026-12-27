@@ -44,7 +44,6 @@ ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
-WINDOWS7_NOTE = "natemu's 3D driver is for Windows 10 and 11 so far; Windows 7 runs without 3D."
 NO_ROUTE = "none"
 
 # What `config` asks and sets, kept in workspace.toml: [graphics] enabled is "graphics.enabled". Each with its value when the file has none,
@@ -74,13 +73,13 @@ class Route(NamedTuple):
 
 
 ROUTES = {
-    "dxmt": Route("Neptune + DXMT", "10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D", "Microsoft's two packages", True),
-    "d3dmetal": Route("Neptune + D3DMetal", "10, 11 and 12. 9 works but is slow", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
+    "dxmt": Route("DXMT", "10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D", "Microsoft's two packages", True),
+    "d3dmetal": Route("D3DMetal", "10, 11 and 12. 9 works but is slow", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
     "venera": Route("Venera", "9, 10, 11 and 12", "Microsoft's two packages", False),
 }
 TRUST_NOTE = ("Use Direct3D only with a Windows and programs you trust: a hostile program could take over the program that draws on this Mac, "
               "which runs as you.")
-ROUTES_NOTE = ("3D in Windows is experimental and for Windows 10. Its driver is not signed by Microsoft, so Windows has to run in test-signing "
+ROUTES_NOTE = ("3D in Windows is experimental. Its driver is not signed by Microsoft, so Windows has to run in test-signing "
                "mode, which lowers the security of that Windows. " + TRUST_NOTE)
 
 
@@ -526,8 +525,19 @@ def resolve_workspace(
     )
 
 
+def new_workspace_folder(text: str) -> Path:
+    """The full path of the folder a user names for a workspace; SetupError when natemu cannot make or fill it."""
+    if not text.strip():
+        raise SetupError("Give a folder for the workspace, such as ~/natemu-workspace.")
+    ws = Path(user_file("", text))
+    there = next(p for p in (ws, *ws.parents) if p.exists())
+    if not there.is_dir() or not os.access(there, os.W_OK):
+        raise SetupError(f"natemu cannot use {ws}: {there} is {'not writable for you' if there.is_dir() else 'a file'}. Choose another folder.")
+    return ws
+
+
 def init_workspace(repo: Path, workspace: Path) -> Path:
-    ws = workspace.expanduser().resolve()
+    ws = new_workspace_folder(shlex.quote(str(workspace)))
     for sub in WORKSPACE_SUBDIRS:
         (ws / sub).mkdir(parents=True, exist_ok=True)
     manifest = ws / "workspace.toml"
@@ -1680,7 +1690,7 @@ def create_debian_vm(
     _atomic_write_text(vm_toml, "\n".join(lines))
 
     print(f"\nCreated Debian VM {clean!r} at {vm_dir}")
-    print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    print(f"Start it with:\n  {shlex.quote(str(workspace / 'bin' / 'natemu-run'))} {clean}")
     if display_dev != "none" and use_control:
         print(f"  (add --no-viewer to run without opening natemu-viewer)")
     print("First boot runs Debian's interactive setup wizard (locale, timezone, root password).")
@@ -1827,7 +1837,7 @@ def _guest_extras(workspace: Path, system: str, *, three_d: bool, direct3d: Opti
     extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=virtio_iso and system == "windows")
     notes = extra.next_steps
     if system == "windows7":
-        notes = [WINDOWS7_NOTE, *(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if virtio_iso else []), *notes]
+        notes = [*(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if virtio_iso else []), *notes]
     return extra._replace(acceleration=VENUS if three_d else extra.acceleration, next_steps=notes)
 
 
@@ -1957,7 +1967,7 @@ def create_iso_vm(
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
     if ovmf.get("note"):
         print(f"Note: {ovmf['note']}")
-    print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    print(f"Start it with:\n  {shlex.quote(str(workspace / 'bin' / 'natemu-run'))} {clean}")
     if display_dev != "none" and use_control:
         print("  (add --no-viewer to run without opening natemu-viewer)")
     extra_hint = ' (and id = "drivers")' if drv is not None else ""
@@ -2079,7 +2089,7 @@ def create_disk_vm(
     print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
     if ovmf.get("note"):
         print(f"Note: {ovmf['note']}")
-    print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    print(f"Start it with:\n  {shlex.quote(str(workspace / 'bin' / 'natemu-run'))} {clean}")
     if display_dev != "none" and use_control:
         print("  (add --no-viewer to run without opening natemu-viewer)")
     if no_drivers or extra.next_steps:
@@ -2160,5 +2170,5 @@ id = "rng0"
     vm_toml = vm_dir / "vm.toml"
     _atomic_write_text(vm_toml, template)
     print(f"\nCreated template VM config at {vm_toml}")
-    print(f"Edit {vm_toml}, then run:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    print(f"Edit {vm_toml}, then run:\n  {shlex.quote(str(workspace / 'bin' / 'natemu-run'))} {clean}")
     return vm_toml
