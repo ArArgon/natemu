@@ -1613,6 +1613,29 @@ fn uefi_boot() {
     assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
 }
 
+/// `boot.uefi.windows7`, in the file or by --set: refused where no firmware runs; Hyper-V is off with it unless asked for.
+#[test]
+fn uefi_boot_of_windows7() {
+    let _env = lock();
+    let built = |c: Config| to_boot(&c, "rt".into(), vec![], None).unwrap();
+    let launch = |machine: &str, value: &str| {
+        let text = format!("[engine]\nfexc = \"f\"\n[machine]\n{machine}\n[boot.uefi]\nimage = \"i\"\n{value}\n");
+        let boot = built(load_file(&text, &[]).1.unwrap());
+        (boot.windows7, boot.hyperv)
+    };
+    assert_eq!(launch("", ""), (false, true));
+    assert_eq!(launch("", "windows7 = false"), (false, true));
+    assert_eq!(launch("", "windows7 = true"), (true, false));
+    assert_eq!(launch("hyperv = true", "windows7 = true"), (true, true));
+    let set = |args: &[&str]| load_args(&[&["--fexc", "f", "--set", "boot.uefi.windows7=true"][..], args].concat());
+    let boot = built(set(&["--uefi", "a"]).unwrap());
+    assert_eq!((boot.windows7, boot.hyperv), (true, false));
+    for other in [&["--kernel", "k"][..], &["--firmware", "fw"], &[]] {
+        let e = err(set(other));
+        assert!(e.contains("boot.uefi.windows7 is for a VM that starts through UEFI"), "{e}");
+    }
+}
+
 /// A UEFI boot's virtio devices are on PCI unless the launch says otherwise: without a configuration file too, where a
 /// kernel boot's default stays MMIO. A transport on MMIO that was asked for is refused only for a device that exists.
 #[test]

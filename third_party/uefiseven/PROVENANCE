@@ -1,0 +1,7 @@
+The Windows 7 start helper inside the natemu binary, crates/host/src/boot/windows7.c, is written for natemu after two programs that do the
+same, both under the 2-clause BSD licence (the texts beside this file: LICENSE). No file of theirs is included; the calls the interrupt 10h
+handler answers and how, the mode number and claiming memory page 0 come from them.
+
+upstream                                                          what was read
+UefiSeven (https://github.com/manatails/uefiseven)                UefiSeven.c, Display.c, Int10hHandler.asm, on December 26, 2026
+edk2 (https://github.com/tianocore/edk2), VbeShim                 through UefiSeven's Int10hHandler.asm, which adapts OvmfPkg/QemuVideoDxe/VbeShim.asm
