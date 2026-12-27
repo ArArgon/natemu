@@ -93,7 +93,7 @@ the guided `tools/workspace vm` asks for the system too:
 - A SATA disk of 64 GB, which Windows installs to without a driver. Give another size with `--disk-size`.
 - `virtio-win.iso` as a second CD-ROM. Without its drivers Windows has no network, because natemu's only network card is a virtio one. Download it
   from [Fedora](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) and name it once with
-  `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`. After the installation, run `virtio-win-guest-tools.exe` on
+  `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`; the tool copies it into the workspace. After the installation, run `virtio-win-guest-tools.exe` on
   that disc in Windows. `--driver-iso none` leaves the disc out. When the file is not chosen or no longer there, the tool makes the VM without it
   and says what to add to `vm.toml` later.
 - With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between

@@ -7,6 +7,8 @@ import io
 import os
 from pathlib import Path
 import plistlib
+import shutil
+import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -42,7 +44,9 @@ class WindowsTests(unittest.TestCase):
             f'[packages.{f.stem}]\nname = "Microsoft.{f.stem}"\nversion = "1.2"\nsha512 = "{hashlib.sha512(f.read_bytes()).hexdigest()}"\n' for f in (self.wdk, self.sdk)))
         self.iso = self.file("virtio-win.iso", bytes(0x8001) + b"CD001" + bytes(34) + b"virtio-win-0.1.285" + bytes(40))
         setup_lib.init_workspace(self.repo, self.ws)
+        self.kept = self.ws / "resources/supplied"
         (self.ws / "resources/OVMF.fd").write_bytes(b"ovmf")
+        self.query = check_setup.query
         self.macos, self.brew, self.unsigned = "26.1", {"llvm@15", "llvm@22", "lld@22"}, []
         for target, name, new in ((setup_lib, "REPO", self.repo), (check_setup, "macos_version", lambda: self.macos),
                                   (check_setup, "homebrew", lambda f: Path("/brew", f) if f in self.brew else None),
@@ -68,6 +72,48 @@ class WindowsTests(unittest.TestCase):
         known = {"virtio_iso": self.iso, "microsoft_wdk": self.wdk, "microsoft_sdk": self.sdk, "apple_toolkit": self.toolkit("3.0"), **files}
         return {**BOTH, **{f"files.{k}": str(v) for k, v in known.items()}}
 
+    def image(self, name, *contents, licence=False):
+        """A disk image with these files and folders, and with a licence in RTF alone, as Apple's."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in contents:
+                subprocess.run(["ditto", str(i), str(Path(tmp, "in/redist/lib", i.name) if i.is_dir() else Path(tmp, "in", i.name))], check=True)
+            quiet = {"check": True, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            made = self.tmp / name
+            subprocess.run(["hdiutil", "makehybrid", "-hfs", "-o", f"{tmp}/plain.dmg", f"{tmp}/in"], **quiet)
+            subprocess.run(["hdiutil", "convert", f"{tmp}/plain.dmg", "-ov", "-format", "UDZO", "-o", str(made)], **quiet)     # faster than create
+            if licence:
+                part = lambda data: [{"Attributes": "0x0000", "Data": data, "ID": "5000", "Name": "English"}]
+                names = b"".join(bytes([len(s)]) + s for s in (b"English", b"Agree", b"Disagree", b"Print", b"Save", b"Agree?"))
+                Path(tmp, "licence").write_bytes(plistlib.dumps({"LPic": part(bytes([0, 0, 0, 1] + [0] * 6)), "STR#": part(b"\0\6" + names),
+                                                                 "RTF ": part(rb"{\rtf1\ansi A LICENCE OF THIS TEST}")}))
+                subprocess.run(["hdiutil", "udifrez", "-xml", f"{tmp}/licence", "", str(made)], **quiet)
+        return made
+
+    def take_in(self, *answers, terminal=True, **files):
+        """take_in with these files given: the questions it asked, and what it printed."""
+        setup_lib.write_settings(self.ws, {f"files.{k}": str(v) for k, v in files.items()})
+        asked, left, out = [], list(answers), io.StringIO()
+
+        def ask(question):
+            asked.append(question)
+            answer = left.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        with patch.object(setup_lib, "in_terminal", return_value=terminal), contextlib.redirect_stdout(out), \
+             patch.object(tempfile, "tempdir", str(self.tmp)), patch.dict(os.environ, {"PAGER": f"tee -a {self.tmp}/shown"}):
+            setup_lib.take_in(self.repo, self.ws, ask)
+        self.assertEqual(left, [], "every answer was asked for")
+        self.closed()
+        return asked, out.getvalue()
+
+    def closed(self):
+        self.assertNotIn(str(self.tmp), subprocess.run(["hdiutil", "info"], capture_output=True, text=True).stdout, "an image is still open")
+        self.assertEqual(list(self.tmp.glob("natemu-image-*")), [])
+
+    def given(self, name):
+        return setup_lib.read_settings(self.ws)[f"files.{name}"]
+
     def run_tool(self, *argv, answer=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), patch.object(workspace, "_ask", return_value=answer):
@@ -75,7 +121,7 @@ class WindowsTests(unittest.TestCase):
 
     def items(self, **changes):
         settings = {**setup_lib.read_settings(self.ws), **self.settings(), **{k.replace("__", "."): v for k, v in changes.items()}}
-        return {i.label: i for i in setup_lib.check_windows(self.repo, self.ws, settings)}
+        return {i.label: i for i in setup_lib.check_windows(self.repo, settings)}
 
     # ---- settings
 
@@ -95,7 +141,7 @@ class WindowsTests(unittest.TestCase):
             rc, _, err = self.run_tool("config", bad)
             self.assertEqual((rc, says in err, (self.ws / "workspace.toml").read_text()), (1, True, before), (bad, err))
         self.assertEqual(self.run_tool("config", f"files.virtio_iso={self.iso}", f"files.apple_toolkit={self.toolkit('3.0').parent}")[0], 0)
-        self.assertEqual(setup_lib.read_settings(self.ws)["files.apple_toolkit"], str(self.toolkit("3.0")), "the folder around it does too")
+        self.assertTrue((self.kept / "D3DMetal.framework/D3DMetal").is_file(), "the folder around it does too")
         self.assertEqual(self.run_tool("config", "files.virtio_iso=", "graphics.windows=")[0], 0)
         self.assertNotIn("virtio_iso", (self.ws / "workspace.toml").read_text())
         self.assertEqual(setup_lib.read_settings(self.ws)["graphics.windows"], [])
@@ -124,7 +170,7 @@ class WindowsTests(unittest.TestCase):
                      "softwareupdate --install-rosetta", "config files.virtio_iso=PATH files.microsoft_wdk=PATH"):
             self.assertIn(text, lines)
         self.macos = "15.7"
-        self.assertEqual([i.group for i in setup_lib.check_windows(self.repo, None, {**setup_lib.read_settings(self.ws), **self.settings()}) if i.label == "macOS 26"][-1:], ["d3dmetal"])
+        self.assertEqual([i.group for i in setup_lib.check_windows(self.repo, {**setup_lib.read_settings(self.ws), **self.settings()}) if i.label == "macOS 26"][-1:], ["d3dmetal"])
 
     def test_a_path_may_be_dragged_in(self):
         file = self.file("a b.nupkg", b"x").resolve()
@@ -156,7 +202,7 @@ class WindowsTests(unittest.TestCase):
             path.chmod(0)
             self.addCleanup(path.chmod, 0o700)
         items = self.items()
-        for label, path in (("virtio drivers (virtio-win.iso)", self.iso), ("Microsoft's WDK package", self.wdk), ("Apple's D3DMetal.framework", toolkit)):
+        for label, path in (("virtio drivers (virtio-win.iso)", self.iso), ("Microsoft's WDK package", self.wdk), ("Apple's Game Porting Toolkit", toolkit)):
             self.assertEqual((items[label].ok, items[label].detail), (False, f"{path}: cannot be read: Permission denied"))
         for key, path in (("virtio_iso", self.iso), ("virtio_iso", hidden), ("apple_toolkit", toolkit), ("apple_toolkit", closed)):
             rc, _, err = self.run_tool("config", f"files.{key}={path}")
@@ -164,7 +210,7 @@ class WindowsTests(unittest.TestCase):
 
     def test_the_versions_of_apples_toolkit(self):
         def state(version, yes=""):
-            i = self.items(files__apple_toolkit=str(self.toolkit(version)), graphics__unsupported_toolkit=yes)["Apple's D3DMetal.framework"]
+            i = self.items(files__apple_toolkit=str(self.toolkit(version)), graphics__unsupported_toolkit=yes)["Apple's Game Porting Toolkit"]
             return i.ok, i.warn, i.confirm, i.detail
         self.assertEqual(state("2.1")[:3], (False, False, None))
         self.assertIn("too old", state("2.1")[3])
@@ -184,14 +230,11 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual((rc, "config graphics.unsupported_toolkit='4.0 beta 4'" in out), (0, True), out)
         self.assertEqual(setup_lib.read_settings(self.ws)["graphics.unsupported_toolkit"], "")
         setup_lib.write_settings(self.ws, self.settings(apple_toolkit=beta))
-        with patch.object(setup_lib, "build_and_install"), patch.object(setup_lib, "build_parts") as parts, \
-             patch.object(check_setup, "check_all", side_effect=lambda *a, **k: check_setup.CheckResult()), contextlib.redirect_stdout(io.StringIO()):
-            for answer, left_out in ((None, True), (False, True), (True, False)):
-                asked = []
-                setup_lib.build(self.repo, self.ws, ask=lambda q, answer=answer: asked.append(q) or answer)
-                self.assertTrue(asked[0].endswith("rendering issues and crashes. Proceed at your own risk?"))
-                self.assertEqual(bool(parts.call_args[0][2].missing("d3dmetal")), left_out, answer)
-            setup_lib.build(self.repo, self.ws, ask=self.fail)
+        for answer, used in ((None, beta), (False, ""), (True, str(self.kept / "D3DMetal.framework"))):
+            asked, _ = self.take_in(answer, apple_toolkit=beta)
+            self.assertTrue(asked[0].endswith("rendering issues and crashes. Proceed at your own risk?"))
+            self.assertEqual((self.given("apple_toolkit"), self.items(files__apple_toolkit=used)["Apple's Game Porting Toolkit"].ok), (used, answer is True))
+        self.assertEqual(self.take_in(), ([], ""), "asked once")
 
     # ---- the parts
 
@@ -209,7 +252,7 @@ class WindowsTests(unittest.TestCase):
         with patch.object(setup_lib, "_framework", framework), contextlib.redirect_stdout(out), \
              patch.object(setup_lib, "build_renderer", lambda *a: (built.append("renderer"), make(*a))), \
              patch.object(setup_lib, "_run_script", lambda repo, name, cmd: (built.append(name), run(repo, name, cmd))):
-            chk = chk or check_setup.CheckResult(setup_lib.check_windows(self.repo, self.ws, setup_lib.read_settings(self.ws)))
+            chk = chk or check_setup.CheckResult(setup_lib.check_windows(self.repo, setup_lib.read_settings(self.ws)))
             problem = setup_lib.build_parts(self.repo, self.ws, chk)
         self.asked = asked
         return problem, built, out.getvalue()
@@ -256,21 +299,118 @@ class WindowsTests(unittest.TestCase):
         keys["driver"] = "d2 llvm@22=- lld@22=-"
         self.assertEqual(missing(), ["llvm@22", "lld@22", "Microsoft's WDK package", "Microsoft's SDK package"], "a new version needs all of it again")
 
-    def test_a_toolkit_that_is_gone_is_read_from_the_workspace(self):
+    # ---- the files, into the workspace
+
+    def test_the_downloads_may_go_once_the_workspace_has_them(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        vm = self.vm("before", "--os", "windows")[0]
+        _, out = self.take_in()
+        self.assertIn(f"These VMs still use {self.iso}. Keep it, or write the new path in:\n  {self.ws}/vms/before/vm.toml\n", out)
+        self.assertEqual((self.ws / "vms/before/vm.toml").read_text(), vm)
+        self.assertIn(f"natemu does not need {self.wdk} any more", out)
+        with patch.object(setup_lib, "_clone_raw_disk", side_effect=AssertionError("copied again")):
+            self.assertEqual(self.take_in(), ([], ""))
+            self.take_in(virtio_iso=self.iso, microsoft_wdk=self.wdk)
+        for file in (self.iso, self.wdk, self.sdk):
+            file.unlink()
+        shutil.rmtree(self.toolkit("3.0").parent)
+        self.assertNotIn(str(self.tmp), (self.ws / "workspace.toml").read_text())
+        self.ws = setup_lib.switch_workspace(self.repo, str(self.ws.rename(self.tmp / "moved")))
+        state = lambda: {i.label: i.ok and not i.warn for i in setup_lib.check_windows(self.repo, setup_lib.read_settings(self.ws))}
+        self.assertTrue(all(state().values()), state())
+        _, cfg, _ = self.vm("after", "--os", "windows")
+        path = {d["id"]: d["path"] for d in cfg["disk"]}["drivers"]
+        self.assertEqual(path, "../../resources/supplied/virtio-win.iso")
+        self.assertTrue((self.ws / "vms/after" / path).is_file())
+        self.assertEqual(self.run_tool("config", "files.virtio_iso=")[0], 0)
+        self.assertFalse(state()["virtio drivers (virtio-win.iso)"], "forgotten")
+
+    def test_a_stopped_copy_is_no_copy_and_a_new_file_replaces_the_old(self):
+        def stopped(src, dst):
+            dst.write_bytes(b"half")
+            raise KeyboardInterrupt
+        with patch.object(setup_lib, "_clone_raw_disk", stopped), self.assertRaises(KeyboardInterrupt):
+            self.take_in(virtio_iso=self.iso)
+        self.assertEqual((list(self.kept.iterdir()), self.given("virtio_iso")), ([], str(self.iso)))
+        self.take_in()
+        new = self.file("new.iso", self.iso.read_bytes() + b"new")
+        self.take_in(virtio_iso=new)
+        self.assertEqual((self.kept / "virtio-win.iso").read_bytes(), new.read_bytes())
+        self.assertEqual([p.name for p in self.kept.iterdir()], ["virtio-win.iso"])
+
+    def test_apples_disk_image_is_opened_and_closed_and_only_the_framework_kept(self):
+        inner = self.image("Evaluation environment for Windows games 3.0.dmg", self.toolkit("3.0"), licence=True)
+        outer = self.image("Game_Porting_Toolkit_3.0.dmg", inner, self.wdk, self.image("Another.dmg", self.wdk))
+        asked, out = self.take_in(terminal=False, apple_toolkit=outer)
+        self.assertEqual((asked, self.given("apple_toolkit"), self.kept.exists()), ([], str(outer), False))
+        self.assertIn("Run in a terminal: tools/workspace build", out)
+        self.assertFalse(self.items(files__apple_toolkit=str(outer))["Apple's Game Porting Toolkit"].ok)
+
+        asked, out = self.take_in(False)
+        self.assertEqual((asked, self.given("apple_toolkit"), self.kept.exists()), (["Do you agree to this licence?"], "", False))
+        self.assertIn("A LICENCE OF THIS TEST", (self.tmp / "shown").read_text(), "shown before the question")
+        self.assertRegex(out, f"You did not agree to the licence of Evaluation.*Direct3D with D3DMetal is left out(.|\n)*config files.apple_toolkit={outer}")
+        with self.assertRaises(KeyboardInterrupt):
+            self.take_in(KeyboardInterrupt(), apple_toolkit=outer)
+        self.closed()
+
+        self.take_in(True)
+        kept = self.kept / "D3DMetal.framework"
+        self.assertEqual((self.given("apple_toolkit"), check_setup.toolkit_version(kept)), (str(kept), "3.0"))
+        self.assertEqual({p.name for p in self.kept.iterdir()}, {kept.name, f"{kept.name}.from"})
+        self.assertEqual(self.take_in(apple_toolkit=outer)[0], [], "the same image is not opened again")
+        self.assertEqual(self.given("apple_toolkit"), str(kept))
+
+    def test_the_version_in_an_image_is_asked_about_before_it_replaces_the_old(self):
+        self.take_in(apple_toolkit=self.toolkit("3.0"))
+        kept, beta = self.kept / "D3DMetal.framework", self.image("3.0.dmg", self.toolkit("4.0b4"))
+        for answer, version in ((False, "3.0"), (True, "4.0 beta 4")):
+            asked, _ = self.take_in(answer, apple_toolkit=beta)
+            self.assertIn("4.0 beta 4 is not supported and will have", asked[0])
+            self.assertEqual((check_setup.toolkit_version(kept), self.given("apple_toolkit")), (version, str(kept)))
+        self.assertEqual(setup_lib.read_settings(self.ws)["graphics.unsupported_toolkit"], "4.0 beta 4")
+
+    def test_what_is_not_apples_is_refused(self):
+        self.take_in(apple_toolkit=self.toolkit("3.0"))
+        images = {"not as Apple signed it": self.image("unsigned.dmg", self.toolkit("3.1")), "too old": self.image("old.dmg", self.toolkit("2.1")),
+                  "no D3DMetal.framework in empty.dmg": self.image("empty.dmg", self.wdk)}
+        with patch.object(check_setup, "query", self.query):
+            for says, image in images.items():
+                self.assertIn(says, self.take_in(apple_toolkit=image)[1])
+                self.assertEqual((check_setup.toolkit_version(self.kept / "D3DMetal.framework"), self.given("apple_toolkit")), ("3.0", str(image)), "the old one stays")
+        half = self.file("half.dmg", images["too old"].read_bytes()[:-9])
+        self.assertIn("not a disk image, or not all of it", self.run_tool("config", f"files.apple_toolkit={half}")[2])
+
+    def test_an_image_that_the_user_has_open_stays_open(self):
+        image, folder = self.image("open.dmg", self.toolkit("3.0")), self.tmp / "opened"
+        subprocess.run(["hdiutil", "attach", str(image), "-readonly", "-nobrowse", "-mountpoint", str(folder)], check=True, capture_output=True)
+        try:
+            with patch.object(self, "closed"):
+                self.take_in(apple_toolkit=image)
+            self.assertTrue(os.path.ismount(folder))
+        finally:
+            subprocess.run(["hdiutil", "detach", str(folder)], check=True, capture_output=True)
+        self.assertEqual(check_setup.toolkit_version(self.kept / "D3DMetal.framework"), "3.0")
+
+    def test_a_workspace_from_before_keeps_the_toolkit_it_was_built_with(self):
         given = self.toolkit("3.0")
         setup_lib.write_settings(self.ws, self.settings())
         keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
         self.build(keys)
-        given.rename(given.with_name("elsewhere"))
-        copy = str(self.ws / "lib/renderer/neptune/d3dmetal/D3DMetal.framework")
-        self.assertEqual(self.build(keys)[:2], (None, []))
-        self.assertIn(("key", "d3dmetal", copy), self.asked)
-        item = self.items()["Apple's D3DMetal.framework"]
-        self.assertEqual((item.ok, item.detail), (True, f"{given} is gone; using the copy in the workspace, 3.0"))
-        self.assertFalse(self.items(files__apple_toolkit="/typo/D3DMetal.framework")["Apple's D3DMetal.framework"].ok, "the copy is not what was named")
+        shutil.rmtree(given.parent)
+        for value in (str(given), ""):
+            setup_lib.write_settings(self.ws, {"files.apple_toolkit": value})
+            self.assertEqual(self.given("apple_toolkit"), str(self.ws / "lib/renderer/neptune/d3dmetal/D3DMetal.framework"))
+            self.assertEqual(self.build(keys)[:2], (None, []))
+            self.take_in()
+            self.assertEqual(self.given("apple_toolkit"), str(self.kept / "D3DMetal.framework"))
+            shutil.rmtree(self.kept)
+        self.take_in()
+        self.run_tool("config", "files.apple_toolkit=")
+        self.assertEqual(self.given("apple_toolkit"), "", "an emptied field is not filled again")
         for path in ("/typo/D3DMetal.framework", given):
             rc, _, err = self.run_tool("config", f"files.apple_toolkit={path}")
-            self.assertEqual((rc, "no such folder" in err), (1, True), err)
+            self.assertEqual((rc, "no such file or folder" in err), (1, True), err)
 
     def test_a_failed_part_keeps_the_old_one_and_the_others_go_on(self):
         setup_lib.write_settings(self.ws, self.settings())
@@ -346,7 +486,7 @@ class WindowsTests(unittest.TestCase):
     def test_init_says_which_parts_are_left_out(self):
         setup_lib.write_settings(self.ws, self.settings(virtio_iso="", microsoft_wdk=""))
         self.brew.discard("llvm@15")
-        chk = check_setup.CheckResult(setup_lib.check_windows(self.repo, self.ws, setup_lib.read_settings(self.ws)))
+        chk = check_setup.CheckResult(setup_lib.check_windows(self.repo, setup_lib.read_settings(self.ws)))
         text = "\n".join(setup_lib.summary(self.ws, chk))
         for line in ("3D graphics: yes, built after", "Direct3D with DXMT: yes, but not built for now; missing: llvm@15\n", "Direct3D with D3DMetal: yes, built after",
                      "3D driver disc for Windows: yes, but not built for now; missing: Microsoft's WDK package", "Windows guests: yes, but without a network for now"):
@@ -443,6 +583,19 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(app.answers["graphics.unsupported_toolkit"], "4.0 beta 4")
         choose("3.0")
         self.assertEqual(choose("5.0"), (False, ""))
+
+    def test_the_page_takes_a_disk_image_and_shows_what_the_workspace_has(self):
+        self.take_in(virtio_iso=self.iso)
+        self.iso.unlink()
+        image = self.image("Game_Porting_Toolkit_3.0.dmg", self.wdk)
+        setup_lib.write_settings(self.ws, BOTH)
+        app, boxes = setup_page("config", self.ws)
+        boxes["#files-apple_toolkit"].value = str(image)
+        app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="files-apple_toolkit"), value=str(image)))
+        items = {i.setting: i for i in app.windows_items if i.setting}
+        self.assertTrue(items["files.apple_toolkit"].ok and items["files.apple_toolkit"].warn, "it does not hold the page up")
+        self.assertEqual(app.answers["files.apple_toolkit"], str(image))
+        self.assertTrue(items["files.virtio_iso"].ok)
 
     def test_the_page_saves_routes_only_when_it_asked(self):
         for name, value in (("#set-windows", True), ("#set-3d", True)):

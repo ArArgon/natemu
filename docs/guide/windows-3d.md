@@ -32,7 +32,17 @@ tools/workspace check
 `check` lists what is missing and how to get it: a command to copy, or a link and the setting that takes the file's path. It installs
 nothing. Microsoft's packages are [Microsoft.Windows.WDK.x64 10.0.26100.6584](https://www.nuget.org/packages/Microsoft.Windows.WDK.x64/10.0.26100.6584)
 (111 MB) and [Microsoft.Windows.SDK.CPP 10.0.26100.6584](https://www.nuget.org/packages/Microsoft.Windows.SDK.CPP/10.0.26100.6584) (160 MB):
-choose "Download package" on each page. They and Apple's toolkit come under their own licences, which you accept with the download. Then:
+choose "Download package" on each page. They come under Microsoft's licence. For `d3dmetal`, download `Game_Porting_Toolkit_3.0.dmg` from
+[Apple](https://developer.apple.com/games/game-porting-toolkit/) and leave it closed. Give the files as you downloaded them, on the page or with:
+
+```sh
+tools/workspace config files.microsoft_wdk=PATH files.microsoft_sdk=PATH files.apple_toolkit=PATH
+```
+
+The tool copies them into the workspace's `resources/supplied`, and you can then delete the downloads. It opens Apple's disk image itself, shows
+you Apple's licence in the terminal and asks whether you agree. If you do, it copies `D3DMetal.framework`, the one part that is needed, and
+closes the image. If you do not, `d3dmetal` is left out and the rest is built. A version from 4.0 on is not supported: the tool tells you and
+asks before it uses one. You can also give a `D3DMetal.framework` folder that you have already. Then:
 
 ```sh
 tools/workspace build

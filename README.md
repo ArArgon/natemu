@@ -76,7 +76,7 @@ self-contained and does not depend on the source checkout:
   bin/                 # natemu, natemu-viewer, natemu-run
   lib/                 # fexc, natemu-runtime and, with 3D, renderer (natemu-run passes them to natemu);
                        # windows/ has the disc with the 3D driver for Windows
-  resources/           # shared base images and UEFI firmware files
+  resources/           # shared base images and UEFI firmware files; supplied/ has copies of the files you gave
   vms/<name>/vm.toml   # one self-contained folder per VM
 ```
 
@@ -123,8 +123,10 @@ tools/workspace config --show                   # prints them all, with what eac
 ```
 
 Some answers need files that you download, such as Windows drivers. The page has a field for each, or set it with
-`tools/workspace config files.virtio_iso=/path/to/virtio-win.iso`; the file is checked at once. You can leave a file for later: the tool
-then builds everything else and says what it left out.
+`tools/workspace config files.virtio_iso=/path/to/virtio-win.iso`. Give each file as you downloaded it. The tool checks it and copies it into
+the workspace, in `resources/supplied`, before it builds anything; it then tells you that you can delete the download. You can leave a file
+for later: the tool then builds everything else and says what it left out. Emptying a field makes the tool forget the file; the copy stays
+until you delete it, because a VM may still use it.
 
 `tools/workspace path` prints the remembered workspace and `tools/workspace path DIR` switches to another one you have. To use
 another one for a single command, add `--path DIR`. `tools/workspace --help` lists every command. (Until December 2026 the tool was called
