@@ -3702,7 +3702,7 @@
   cr0-ne-clear-resident-fldcw
   cr0-ne-clear-no-error-runs
   pe-stores-then-mf
-  oe-register-stores
+  oe-register-stores-fast
   fst-m32-oe
   fst-m32-oe-masked
   fstp-m32-oe
@@ -4217,7 +4217,7 @@
   cr0-ne-clear-resident-fldcw
   cr0-ne-clear-no-error-runs
   pe-stores-then-mf
-  oe-register-stores
+  oe-register-stores-fast
   fst-m32-oe
   fst-m32-oe-masked
   fstp-m32-oe
@@ -4732,7 +4732,7 @@
   cr0-ne-clear-resident-fldcw
   cr0-ne-clear-no-error-runs
   pe-stores-then-mf
-  oe-register-stores
+  oe-register-stores-accurate
   fst-m32-oe
   fst-m32-oe-masked
   fstp-m32-oe
@@ -5247,7 +5247,7 @@
   cr0-ne-clear-resident-fldcw
   cr0-ne-clear-no-error-runs
   pe-stores-then-mf
-  oe-register-stores
+  oe-register-stores-fast
   fst-m32-oe
   fst-m32-oe-masked
   fstp-m32-oe

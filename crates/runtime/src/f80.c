@@ -66,11 +66,11 @@ unsigned natemu_f80_op(unsigned function, unsigned fcw, const reg* pa, const reg
   case 5: *out = R(extF80_sqrt(&s, X(a))); if (s.exceptionFlags & softfloat_flag_invalid) extra = 0; break;
   case 6: {
     float64_t d = {a.m};
-    if (operand && f64_isSignalingNaN(d)) { *out = (reg){1ull << 63 | a.m << 11, a.m >> 63 << 15 | 0x7fff}; break; }
+    if (operand && (a.m >> 51 & 0xfff) == 0xffe && a.m << 13) { *out = (reg){1ull << 63 | a.m << 11, a.m >> 63 << 15 | 0x7fff}; break; }
     *out = R(f64_to_extF80(&s, d)); if (!(a.m >> 52 & 0x7ff) && a.m << 12 && !quiet) extra = DE; break; }
   case 7: {
     float32_t d = {(uint32_t)a.m};
-    if (operand && f32_isSignalingNaN(d)) { *out = (reg){1ull << 63 | (u64)d.v << 40, d.v >> 31 << 15 | 0x7fff}; break; }
+    if (operand && (d.v >> 22 & 0x1ff) == 0x1fe && d.v << 10) { *out = (reg){1ull << 63 | (u64)d.v << 40, d.v >> 31 << 15 | 0x7fff}; break; }
     *out = R(f32_to_extF80(&s, d)); if (!(d.v >> 23 & 0xff) && d.v << 9 && !quiet) extra = DE; break; }
   // (An unmasked underflow is reported for an exact tiny result too: SDM Vol.1 4.9.1.5.)
   case 8: out->m = extF80_to_f64(&s, X(a)).v; out->s = 0; if (!(fcw >> 4 & 1) && !(out->m >> 52 & 0x7ff) && out->m << 12) extra = UE; break;
