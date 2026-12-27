@@ -139,7 +139,7 @@ Use `--no-viewer` to keep it headless and `natemu-run --list` to list your VMs.
   it or stop it.
 - [Performance](docs/guide/performance.md): what speed to expect, and one guest setting that matters for speed on
   some Macs.
-- [Floating point](docs/guide/floating-point.md): the fast and accurate modes, and the differences on M1 and M2.
+- [Floating point](docs/guide/floating-point.md): the fast and accurate modes, and what fast mode does differently from real x86.
 - [A small RAM-only system](tools/play/README.md): a minimal Debian that boots in seconds without a disk (building it
   needs an x86-64 Linux machine).
 

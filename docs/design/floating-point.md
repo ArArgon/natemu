@@ -116,7 +116,9 @@ program leaves the masked result in a register, not the one with a rescaled expo
 against integer arithmetic.
 
 Cost, accurate against fast mode on M2 emulation (the guide has the summary): cray (`-ffast-math`) +163%, cray-strict
-+273%, luajit +29%, luajit-interp +17%, sqlite about +5.5% (cause not attributed), avx about +2.5%, zstd about 0. x87 code: ACCURATE_X87_COST
++273%, luajit +29%, luajit-interp +17%, sqlite about +5.5% (cause not attributed), avx about +2.5%, zstd about 0. 32-bit x87 code
+(bench cases `guest-cray32-small` and `guest-scimark32`, M2 Max, commit `3bf6af3ab`, December 26, 2026, one run in each mode): c-ray
+10.3 s against 0.67 s (15 times), SciMark 2.0 146 against 968 Mflops (a seventh of the speed).
 
 To check a Mac: `sh tools/fp_check/run.sh` runs the trap probe and the floating-point and fault families (`tests/fp`,
 `tests/faults`) in both modes and writes `$TMPDIR/fp_check/report.txt`.
