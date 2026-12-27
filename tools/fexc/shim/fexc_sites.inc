@@ -516,12 +516,10 @@ DEF_OP(FexcX87Release) {
 #include "fexc_f80.inc"
 // Regs: T0..T5, then I0..I3 (FexcF80R's operands).
 template<typename Emit>
-static void FexcF80Emit(uint8_t Function, bool R, const uint32_t (&Regs)[10], Emit&& Word) {
+static void FexcF80Emit(uint8_t Function, bool R, bool Pending, const uint32_t (&Regs)[10], Emit&& Word) {
   std::span<const FexcF80Word> W;
   const bool Standard = Function & 0x40;   // FCW is known: the check of it, a sequence's first words, is left out
-  // Where an instruction's own flags may have to be dropped or checked before it commits (an exception unmasked, a stack check
-  // in the code: not FexcX87Lazy), they go to the pending byte instead of the exception word, the resident's too (0x100).
-  const bool Pending = !FexcX87Lazy();
+  // Pending (FexcF80Pending): the flags go to the pending byte instead of the exception word, the resident's too (0x100).
   const uint32_t Service = (Function & 0xa0) | (Pending ? 0x100 : 0);   // (0x20, 0x80: a load's F80Other)
   Function &= 0x1f;
   switch (Function) {
@@ -566,7 +564,7 @@ DEF_OP(FexcF80) {
   if (Load) mov(VTMP1.D(), GetVReg(Op->A).D());
   else mov(VTMP1.Q(), GetVReg(Op->A).Q());
   if (!Load || Op->Function & 0x20) mov(VTMP2.Q(), GetVReg(Op->B).Q());
-  FexcF80Emit(Op->Function, false, T, [&](uint32_t W) { dc32(W); });
+  FexcF80Emit(Op->Function, false, FexcF80Pending(FexcGuestBase(Entry) + FexcGuest), T, [&](uint32_t W) { dc32(W); });
   if (Load) {
     fmov(ARMEmitter::Size::i64Bit, GetVReg(Node).D(), GetReg(Op->T0));
     ins(ARMEmitter::SubRegSize::i64Bit, GetVReg(Node), 1, GetReg(Op->T1));
@@ -576,7 +574,7 @@ DEF_OP(FexcF80R) {
   const auto Op = IROp->C<IR::IROp_FexcF80R>();
   const uint32_t T[10] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx(), 0, 0,
                           GetReg(Op->ASig).Idx(), GetReg(Op->ASe).Idx(), GetReg(Op->BSig).Idx(), GetReg(Op->BSe).Idx()};
-  FexcF80Emit(Op->Function, true, T, [&](uint32_t W) { dc32(W); });
+  FexcF80Emit(Op->Function, true, FexcF80Pending(FexcGuestBase(Entry) + FexcGuest), T, [&](uint32_t W) { dc32(W); });
   if ((Op->Function & 0x3f) <= 3) {
     fmov(ARMEmitter::Size::i64Bit, GetVReg(Node).D(), GetReg(Op->T0));
     ins(ARMEmitter::SubRegSize::i64Bit, GetVReg(Node), 1, GetReg(Op->T1));
@@ -586,7 +584,7 @@ DEF_OP(FexcF80RInt) {
   const auto Op = IROp->C<IR::IROp_FexcF80RInt>();
   const uint32_t T[10] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx(), 0, 0,
                           GetReg(Op->ASig).Idx(), GetReg(Op->ASe).Idx(), GetReg(Op->BSig).Idx(), GetReg(Op->BSe).Idx()};
-  FexcF80Emit(Op->Function, true, T, [&](uint32_t W) { dc32(W); });
+  FexcF80Emit(Op->Function, true, FexcF80Pending(FexcGuestBase(Entry) + FexcGuest), T, [&](uint32_t W) { dc32(W); });
   mov(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1);
 }
 DEF_OP(FexcF80Wide) {
@@ -594,7 +592,7 @@ DEF_OP(FexcF80Wide) {
   const uint32_t T[10] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx(), GetReg(Op->T4).Idx(), GetReg(Op->T5).Idx()};
   mov(VTMP1.Q(), GetVReg(Op->A).Q());
   mov(VTMP2.Q(), GetVReg(Op->B).Q());
-  FexcF80Emit(Op->Function, false, T, [&](uint32_t W) { dc32(W); });
+  FexcF80Emit(Op->Function, false, FexcF80Pending(FexcGuestBase(Entry) + FexcGuest), T, [&](uint32_t W) { dc32(W); });
   fmov(ARMEmitter::Size::i64Bit, GetReg(Op->T0), VTMP1.D());
   umov<ARMEmitter::SubRegSize::i16Bit>(GetReg(Op->T1), VTMP1, 4);
   mov(GetVReg(Node).Q(), VTMP1.Q());
@@ -604,7 +602,7 @@ DEF_OP(FexcF80Int) {
   const uint32_t T[10] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx()};
   mov(VTMP1.Q(), GetVReg(Op->A).Q());
   mov(VTMP2.Q(), GetVReg(Op->B).Q());
-  FexcF80Emit(Op->Function, false, T, [&](uint32_t W) { dc32(W); });
+  FexcF80Emit(Op->Function, false, FexcF80Pending(FexcGuestBase(Entry) + FexcGuest), T, [&](uint32_t W) { dc32(W); });
   mov(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1);
 }
 DEF_OP(FexcX87Svc) {

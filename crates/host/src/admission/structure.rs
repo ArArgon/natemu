@@ -2170,7 +2170,7 @@ impl<'a> Verifier<'a> {
                 });
                 let movz = at >= ENTRY_OFFSET + 4
                     && self.instruction(at - 4) == self.instruction(at)
-                    && self.word(at - 4) & 0xffff_fc1f == MOVZ_W0;
+                    && self.word(at - 4) & 0xffff_c01f == MOVZ_W0; // (9 bits: the operation, and where its flags go)
                 if !x87 || !movz {
                     return fail(at, "80-bit x87 svc outside an x87 instruction or without its movz w0");
                 }

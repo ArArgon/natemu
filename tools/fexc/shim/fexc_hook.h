@@ -485,7 +485,10 @@ constexpr uint32_t FEXC_GATHER_ELEMENT = 0xC000'0002u;
 // Inline masked moves: guest_offset2 of each element load or store (FexcMaskLoad / FexcMaskStore: kind LOAD or STORE,
 // FPR, 4 or 8 bytes): a guest fault, device/mapped page, or store page-cross/watchpoint steps through system::MASKMOV.
 constexpr uint32_t FEXC_MASKMOV_ELEMENT = 0xC000'0003u;
-inline std::set<uint64_t> fexc_x87_hold;       // guest RIP of each x87 store to memory that converts first (FST m32, FIST*, FISTTP)
+inline std::set<uint64_t> fexc_x87_hold;       // guest RIP of each x87 store to memory that converts first (FST m32, FIST*, FISTTP; 80-bit x87: FST m64)
+// 80-bit x87: whether the instruction's flags wait in the pending byte until it has committed (it may have to drop or check them,
+// or fault at its store); else its operations put them into the exception word.
+inline bool FexcF80Pending(uint64_t Rip) { return fexc_x87_80 && (!FexcX87Lazy() || fexc_x87_hold.count(Rip)); }
 inline bool fexc_x87_hold_wanted = false, fexc_x87_held = false, fexc_x87_fp_seen = false;   // the instruction at the emit cursor
 // A fault point after a floating-point op of its own x87 instruction that fexc_x87_hold does not list (none known): the unit is
 // compiled again with every x87 instruction held (fexc.cpp), which is exact for any form.

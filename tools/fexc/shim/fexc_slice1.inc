@@ -1080,8 +1080,8 @@ inline bool Cut(const Frontend::Decoder::DecodedBlockStatus status, bool last, b
                                 : (op == 0xD9 && (m <= 0xCF || m == 0xD0 || (m >= 0xE8 && m <= 0xEE) || m == 0xF6 || m == 0xF7)) ||
                                   (op == 0xDD && (m <= 0xC7 || (m >= 0xD0 && m <= 0xDF))) || (op == 0xDF && (m <= 0xC7 || m == 0xE0));
       if (!plain) fexc_x87_fp.insert(rip);
-      // fst(p) m32; fisttp/fist/fistp m32, m16; fistp m64, fisttp m64 (FST m64 and m80 convert with integer words: no flag)
-      if (memory && ((op == 0xD9 && (r == 2 || r == 3)) || ((op == 0xDB || op == 0xDF) && r >= 1 && r <= 3) || (op == 0xDF && r == 7) || (op == 0xDD && r == 1)))
+      // fst(p) m32; fisttp/fist/fistp m32, m16; fistp m64, fisttp m64 (FST m80 converts nothing, FST m64 without a flag but for 80-bit x87)
+      if (memory && ((op == 0xD9 && (r == 2 || r == 3)) || ((op == 0xDB || op == 0xDF) && r >= 1 && r <= 3) || (op == 0xDF && r == 7) || (op == 0xDD && (r == 1 || (fexc_x87_80 && (r == 2 || r == 3))))))
         fexc_x87_hold.insert(rip);
     }
     if (v.x87 == 1) {   // I6: FSW exception flags from FPSR, the x87 FPCR; FCOM forms and FTST signal, FIST/FRNDINT raise PE
