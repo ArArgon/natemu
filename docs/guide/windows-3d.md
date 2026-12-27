@@ -9,6 +9,9 @@ Before you start:
 - It is for 64-bit Windows 10, version 1709 or newer. It was tried on Windows 10 LTSC (build 19044) only.
 - **It lowers the security of that Windows.** Microsoft has not signed the driver, so Windows must be put into its test-signing mode, in
   which it loads drivers that Microsoft has not signed. "Test Mode" then stands in the corner of the desktop.
+- **It also puts your Mac at risk from that Windows. Use it only with a Windows and programs you trust.** The program on the Mac that draws for
+  Windows has known security holes. A hostile program in Windows could use them to take that program over, and then do on your Mac what you
+  can do yourself, such as read and change your files. This holds for both choices below, from the moment Direct3D is turned on in `vm.toml`.
 
 ## Choosing and building
 

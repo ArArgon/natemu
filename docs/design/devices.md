@@ -211,7 +211,13 @@ and one that redraws a buffer sooner than a copy takes shows torn frames. Before
 no command of such a flip waits for the device, so natemu cannot pace the guest; later ones pace it with a timer of their own. A cursor
 image may be a blob too (its first 64 x 64 pixels, B8G8R8A8). Open: a guest program can make the renderer use any amount of the Mac's
 memory, and make natemu and the renderer write without limit to natemu's standard error; a context whose process never answers holds up the
-others for those 60 s. The framework builds the renderer, its drivers and the
+others for those 60 s. Neptune's part of the pinned virglrenderer lacks fixes that the fork's newer Neptune branch has, and any program in Windows
+can reach these holes: a Direct3D 12 CPU descriptor handle is passed on unchecked, so the back end reads or writes at an address the guest chose
+(only with D3DMetal, as DXMT has no Direct3D 12); an object id given to a second object keeps the first one's pointer under the new type, so a
+call goes through a wrong function table; an object released while another ring is inside a call on it is used after it was freed; and a context
+may make any number of rings, each with a thread and a buffer. The renderer runs as the user, without a sandbox, so
+whoever takes it over has the user's rights on the Mac; [the guide](../guide/windows-3d.md) warns of it. The pin is older because it must match the
+Windows driver, and the newer branch also changed the protocol between them. The framework builds the renderer, its drivers and the
 guests (`tests/graphics`, [3D](../dev/testing.md#3d)). A guest needs Mesa 26.3.3 or later: Debian 13's 25.0.7 leaves KDE's screen off, and
 26.1.6 crashes programs at their exit.
 [The guide](../guide/graphics.md) says how to set one up and what works.

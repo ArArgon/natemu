@@ -67,8 +67,10 @@ ROUTES = {
     "d3dmetal": Route("Neptune + D3DMetal", "10, 11 and 12. 9 ran in one benchmark; little else was tried", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
     "venera": Route("Venera", "9, 10, 11 and 12", "Microsoft's two packages", False),
 }
+TRUST_NOTE = ("Use Direct3D only with a Windows and programs you trust: a hostile program could take over the program that draws on this Mac, "
+              "which runs as you.")
 ROUTES_NOTE = ("3D in Windows is experimental and for Windows 10. Its driver is not signed by Microsoft, so Windows has to run in test-signing "
-               "mode, which lowers the security of that Windows.")
+               "mode, which lowers the security of that Windows. " + TRUST_NOTE)
 
 
 class Part(NamedTuple):
@@ -1265,6 +1267,7 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
         acceleration = ["", "[display.acceleration.neptune]     # Direct3D for Windows, with the driver on the disc natemu-neptune.iso",
                         "enabled = true" if built else f"{ROUTE_WAITS}: true once tools/workspace build has made it",
                         f'backend = "{route}"' + (f"     # or: {', '.join(r for r in routes if r != route)}" if len(routes) > 1 else "")]
+        notes.append(TRUST_NOTE)
         if not built:
             notes.append(f"{PARTS[route].title} is not built yet, so this VM starts without 3D. Run {build_first}")
         if route == "dxmt":

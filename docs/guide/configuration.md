@@ -123,8 +123,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
 | `[display.acceleration.venus]` | `enabled` | `false` | virtio-gpu only: Vulkan and OpenGL programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
 | | `backend` | `"auto"` | The Mac's Vulkan driver: `"kosmickrisp"` (macOS 26 and later), `"moltenvk"`, or `"auto"` for the better one this macOS can run |
-| `[display.acceleration.neptune]` | `enabled` | `false` | virtio-gpu only, macOS 26 and later: Direct3D programs in Windows 10 draw on the Mac's GPU ([3D graphics](graphics.md#direct3d-in-windows)). It and Venus may both be on |
-| | `backend` | `"dxmt"` | What carries out Direct3D on the Mac: `"dxmt"` (Direct3D 10 and 11) or `"d3dmetal"` (9 to 12; needs Rosetta) |
+| `[display.acceleration.neptune]` | `enabled` | `false` | virtio-gpu only, macOS 26 and later: Direct3D programs in Windows 10 draw on the Mac's GPU ([3D graphics](graphics.md#direct3d-in-windows)). Only for a Windows you trust: the renderer has [known holes](windows-3d.md). It and Venus may both be on |
+| | `backend` | `"dxmt"` | What carries out Direct3D on the Mac: `"dxmt"` (Direct3D 10 and 11) or `"d3dmetal"` (10 to 12, little tried with 9; needs Rosetta) |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).

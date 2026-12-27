@@ -366,13 +366,14 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(cfg["display"], {"device": "virtio-gpu", "acceleration": {"neptune": {"enabled": True, "backend": "dxmt"}}})
         self.assertTrue(cfg["machine"]["tablet"])
         self.assertNotIn("hyperv", cfg["machine"])
-        for text in ("virtio-win-guest-tools.exe", "install.cmd", "Direct3D 9 programs do not work", "test-signing"):
+        for text in ("virtio-win-guest-tools.exe", "install.cmd", "Direct3D 9 programs do not work", "test-signing", setup_lib.TRUST_NOTE):
             self.assertIn(text, out)
         _, cfg, out = self.vm("w2", "--os", "windows", "--direct3d", "d3dmetal", "--driver-iso", "none", "--no-3d-disc", "--disk-size", "80G", "--disk-bus", "virtio")
         self.assertEqual([d["id"] for d in cfg["disk"]], ["iso", "root"])
         self.assertEqual(cfg["display"]["acceleration"]["neptune"], {"enabled": False, "backend": "d3dmetal"}, "not built: the VM starts all the same")
         self.assertIn("this VM starts without 3D. Run tools/workspace build, which then says what to change", out)
-        _, cfg, _ = self.vm("w3", "--os", "windows", "--direct3d", "none")
+        _, cfg, out = self.vm("w3", "--os", "windows", "--direct3d", "none")
+        self.assertNotIn(setup_lib.TRUST_NOTE, out)
         self.assertNotIn("acceleration", cfg["display"])
         _, cfg, _ = self.vm("w4", "--os", "windows", "--display", "bochs")
         self.assertNotIn("acceleration", cfg["display"])

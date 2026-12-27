@@ -72,7 +72,8 @@ processors.
 
 With a second switch, programs in Windows 10 that use Direct3D draw on the Mac's GPU. This is experimental and needs macOS 26 or later,
 the Neptune driver inside Windows, and a renderer built with the backend you choose. [3D graphics in Windows 10](windows-3d.md) goes through all
-of it; this is the switch in `vm.toml`:
+of it. **Use it only with a Windows and programs you trust:** a hostile program in that Windows could take over the program that draws on the Mac,
+which runs as you. This is the switch in `vm.toml`:
 
 ```toml
 [display.acceleration.neptune]
