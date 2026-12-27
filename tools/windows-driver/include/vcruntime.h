@@ -25,6 +25,9 @@ typedef _Bool __crt_bool;
 #define _CRT_UNPARENTHESIZE_(...) __VA_ARGS__
 #define _CRT_UNPARENTHESIZE(...) _CRT_UNPARENTHESIZE_ __VA_ARGS__
 
+#ifndef _CRTIMP
+#define _CRTIMP __declspec(dllimport)
+#endif
 #ifndef _VCRTIMP
 #define _VCRTIMP
 #endif
@@ -37,6 +40,9 @@ typedef _Bool __crt_bool;
 #define _CRTNOALIAS __declspec(noalias)
 #define _CRTRESTRICT __declspec(restrict)
 #define _CRT_ALIGN(x) __declspec(align(x))
+#ifndef _CRT_FUNCTIONS_REQUIRED
+#define _CRT_FUNCTIONS_REQUIRED 1
+#endif
 #define _HAS_EXCEPTIONS 0
 #define _HAS_NODISCARD 0
 #define _NODISCARD

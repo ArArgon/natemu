@@ -10,9 +10,11 @@ wtsapi32: WTSQueryUserToken
 api-ms-win-core-synch-l1-2-0: WaitOnAddress WakeByAddressAll WakeByAddressSingle
 api-ms-win-crt-convert-l1-1-0: strtoll strtoul
 api-ms-win-crt-heap-l1-1-0: calloc free malloc realloc
+api-ms-win-crt-environment-l1-1-0: getenv
+api-ms-win-crt-math-l1-1-0: _dclass _dsign _dtest _fdclass _fdsign _fdtest ceil ceilf floor floorf fmax fmin round roundf sqrt sqrtf
 api-ms-win-crt-private-l1-1-0: memchr memcmp memcpy memmove strchr strrchr strstr wcsstr
-api-ms-win-crt-runtime-l1-1-0: __p___argc __p___wargv _beginthreadex _configure_wide_argv _crt_atexit _endthreadex _errno _exit _set_abort_behavior _set_error_mode abort exit
-api-ms-win-crt-stdio-l1-1-0: __acrt_iob_func __stdio_common_vfprintf __stdio_common_vfwprintf __stdio_common_vsnprintf_s __stdio_common_vsprintf __stdio_common_vsscanf __stdio_common_vswprintf fclose fflush fopen_s fputc fputs fwrite getchar puts
-api-ms-win-crt-string-l1-1-0: _strdup _stricmp _strnicmp _wcsicmp _wcsnicmp isalnum iswdigit memset strcmp strcspn strlen strncat strncmp strnlen wcscmp wcslen wcsncpy_s
-api-ms-win-crt-time-l1-1-0: _time64 _localtime64_s
+api-ms-win-crt-runtime-l1-1-0: __p___argc __p___wargv _beginthreadex _configure_wide_argv _crt_atexit _endthreadex _errno _exit _invalid_parameter_noinfo _set_abort_behavior _set_error_mode abort exit
+api-ms-win-crt-stdio-l1-1-0: __acrt_iob_func __stdio_common_vfprintf __stdio_common_vfwprintf __stdio_common_vsnprintf_s __stdio_common_vsprintf __stdio_common_vsprintf_s __stdio_common_vsscanf __stdio_common_vswprintf fclose fflush fopen_s fputc fputs fwrite getchar puts
+api-ms-win-crt-string-l1-1-0: _strdup _stricmp _strnicmp _wcsicmp _wcsnicmp isalnum iswdigit memset strcmp strcspn strlen strcpy strcpy_s strncat strncmp strncpy strncpy_s strnlen wcscmp wcslen wcsncpy_s
+api-ms-win-crt-time-l1-1-0: _localtime64_s _time64 _timespec64_get
 api-ms-win-crt-utility-l1-1-0: qsort rand

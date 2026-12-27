@@ -31,7 +31,9 @@ try {
     if (-not $testing -or -not $value) {
         if ($Resumed) { Done 1 'Test signing is still off after the restart. No driver was installed.' }
         if (-not $Yes) {
-            Write-Host "This turns on Windows' test-signing mode, which lets Windows load drivers that Microsoft did not sign.`nThat lowers the security of this Windows. Windows restarts twice."
+            Write-Host "`nnatemu's 3D graphics driver for Windows 10`n"
+            Write-Host "WARNING: this lowers the security of this Windows. Microsoft has not signed the driver, so Windows`nis put into its test-signing mode, in which it also loads other drivers that Microsoft has not signed."
+            Write-Host "`nSave your work first: Windows restarts now, and once more after you sign in again.`n"
             if ((Read-Host 'Go on? (y/n)') -notmatch '^y') { Done 1 'Nothing was changed.' }
         }
         if ((Native bcdedit.exe /set testsigning on) -ne 0) { Done 1 'Test signing could not be turned on.' }
@@ -44,6 +46,13 @@ try {
             -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) | Out-Null
         Restart
     }
+
+    $new = (Select-String -Path "$src\viogpu3d.inf" -Pattern '^DriverVer.*,([\d.]+)').Matches[0].Groups[1].Value
+    if (-not $Yes -and -not $Resumed) {
+        Write-Host "`nThis installs version $new of natemu's 3D graphics driver.`nSave your work first: Windows restarts afterwards.`n"
+        if ((Read-Host 'Go on? (y/n)') -notmatch '^y') { Done 1 'Nothing was changed.' }
+    }
+    Write-Host "Installing version $new. The screen may go black for a moment."
 
     # a copy that can be signed (the disc cannot be written)
     $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; Copy-Item -Recurse $src $pkg
