@@ -62,7 +62,7 @@ try {
     # a copy that can be signed (the disc cannot be written)
     $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; Copy-Item -Recurse $src $pkg
     Get-ChildItem $pkg | ForEach-Object { $_.IsReadOnly = $false }
-    $cert = $null; $taken = $false
+    $cert = $null; $e = $null
     try {
         try {
             $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(20)
@@ -75,9 +75,11 @@ try {
             Move-Item -Force "$work\viogpu3d.cat" "$pkg\viogpu3d.cat"; Sign 'viogpu3d.cat'
         } finally { Certificates My | ForEach-Object { Remove-Item $_.PSPath -DeleteKey } }      # and the key of a run that was cut off: nothing else can be signed with them
         $e = Native pnputil.exe /add-driver "$pkg\viogpu3d.inf" /install
-        $taken = $e -in 0, 3010
-    } finally {      # one stays: the new one with the new driver, else the one from before (CA: Windows itself puts a copy there)
-        Certificates Root, TrustedPublisher, CA | Where-Object { ($_.Thumbprint -eq $cert.Thumbprint) -ne $taken } | ForEach-Object { Remove-Item $_.PSPath }
+    } finally {
+        # Trusted stays only what signed the driver Windows has now. pnputil also says 0 when it keeps the package of the same version. (CA: Windows itself puts a copy there.)
+        $keep = @(Get-CimInstance Win32_SystemDriver -Filter "Name='VioGpu3D'" | ForEach-Object { (Get-AuthenticodeSignature $_.PathName).SignerCertificate.Thumbprint })
+        if ($e -eq 3010) { $keep += $cert.Thumbprint }      # the new driver comes with the restart
+        Certificates Root, TrustedPublisher, CA | Where-Object { $_.Thumbprint -notin $keep } | ForEach-Object { Remove-Item $_.PSPath }
     }
     if ($e -notin 0, 3010, 259) { Done 1 "Windows refused the driver (pnputil $e). See $work\install.log." }
     if ($e -eq 259) { Done 0 'Windows kept the driver it has: it is this version or a newer one.' }

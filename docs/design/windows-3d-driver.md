@@ -35,13 +35,14 @@ Microsoft's two packages lack what belongs to Visual Studio, so the user-mode pa
 A function missing from `imports.txt` stops the link with its name. The interface identifiers of Microsoft's
 `dxguid.lib` are made from the headers.
 
-Revision 8 is the first one built from the two packages as Microsoft publishes them. Experiment (December 27, 2026, M2 Max, one fresh copy of
-Windows 10 build 19044, disc built by `tools/workspace build`): installed as the guide says; of the 36 tests of Venera's test panel 21 pass with
-DXMT, all 21 for Direct3D 11, and after changing only `backend` in `vm.toml` 32 with D3DMetal. The panel's two Vulkan tests fail with both.
+Experiment with revision 9 (December 27, 2026, M2 Max, copies of Windows 10 build 19044, discs built by `tools/workspace build` from the packages as
+Microsoft publishes them): installed as the guide says; of the 36 tests of Venera's test panel 21 pass with DXMT, all 21 for Direct3D 11, and after
+changing only `backend` in `vm.toml` 32 with D3DMetal. The panel's two Vulkan tests fail with both. 32-bit programs, which crashed as they ended
+with D3DMetal up to revision 8, end normally: a function that Windows calls at the end of a thread has to be `WINAPI`, which the compiler now checks.
 
-**Still open:** with D3DMetal, a 32-bit test program passes its checks and then crashes in `ntdll.dll` when it ends, every time. The Direct3D
-driver gives Windows a plain C function to call at the end of a thread (`tss_create` in Neptune's `npt_common.h`), where 32-bit Windows needs a
-`WINAPI` one. With that changed in a trial build the program ended normally, 4 of 4; the change is not in the pinned Mesa yet.
+**Still open:** when the driver is replaced while Windows runs, programs that use the old one can crash, the desktop's `dwm.exe` among them. They
+read a ring in memory that went away with the adapter (`npt_ring_wait_space`, seen once with revision 8; revision 9 has the same code). The
+installer restarts Windows seconds later.
 
 **Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off
 (code 31, status 0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers
@@ -54,8 +55,11 @@ raises the revision and never sets the date back, and the build refuses a date t
 
 It checks for 64-bit Windows 10 (build 16299 to 21999) and for Secure Boot being off, asks, turns on test signing, sets
 `GraphicsDrivers\DisablePagingContextGpuVa` = 1 and restarts Windows. A task at the next sign-in goes on: it makes a certificate, trusts
-it, signs the files and a catalog with it, deletes its private key, installs with `pnputil` and restarts. With both settings in place it
+it, signs the files and a catalog with it, deletes its private key whether that went well or not, installs with `pnputil` and restarts. With both settings in place it
 goes straight to the second part, which is the update.
+
+One certificate of ours stays trusted: the one that signed the driver Windows uses afterwards. That is not always the new one: for a package of a
+version it has, `pnputil` reports success and Windows keeps its own. A key that an interrupted run left behind goes with the next run.
 
 It signs a copy of the files in `C:\Program Files\natemu-3d`, where its log `install.log` also is. Only administrators can write there. In
 `C:\ProgramData` any user can make the folder first, keep it, and swap a file before it is signed and loaded into the kernel. Whether it has
