@@ -101,6 +101,14 @@ The same disc and the same steps serve 64-bit Windows 7 with Service Pack 1. In 
 - Programs that use Direct3D 9 get no help from the Mac's GPU. Full screen was not tried.
 - To remove the driver, go back to the copy of the VM's disk. The commands at the end of this page are for Windows 10.
 
+## Known faults
+
+In Direct3D through Neptune, as seen on Windows 10 with `dxmt`:
+
+- A window with a 16-bit float format shows black.
+- A program with an old-style (blt model) window that switches to full screen does not draw correctly: with a 2560x1440
+  desktop, the screen showed the desktop.
+
 ## If it does not work
 
 - What the installer did is in `C:\Program Files\natemu-3d\install.log`.
