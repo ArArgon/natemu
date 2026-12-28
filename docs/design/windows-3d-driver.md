@@ -125,7 +125,7 @@ Windows has no `vulkan-1.dll`. Then Neptune's disc went over it: the installer r
 certificate, and with DXMT the panel gave the usual 21. The other direction was not tried.
 
 An earlier experiment found that Unigine Heaven in Direct3D 11 crashes Mesa on the Mac: its blend equations read a fourth component of a second blend colour that has three.
-The two-line fix is on our Mesa fork (7d04a3c8) and not in the renderer natemu builds.
+The two-line fix is in the Mesa natemu builds (7d04a3c8).
 
 ## Windows 7
 

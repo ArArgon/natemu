@@ -116,7 +116,6 @@ What is known not to work:
 
 - Vulkan programs in Windows cannot open a window: Windows lacks the Vulkan loader, which Venera does not bring.
 - A 32-bit test program could not start Direct3D 9.
-- Unigine Heaven in Direct3D 11 crashes the program on the Mac that draws; the 3D of the VM then stops.
 - It was slower than `dxmt` in Heaven at a large picture size.
 
 ## Windows 7

@@ -59,7 +59,7 @@ enabled = true
 natemu says at start what it uses:
 
 ```text
-natemu: 3D: virglrenderer 64f55855 with KosmicKrisp (Mesa bafecf22) on macOS 26.1
+natemu: 3D: virglrenderer 17992df5 with KosmicKrisp (Mesa 7d04a3c8) on macOS 26.1
 ```
 
 If 3D was turned on with `enabled` directly under `[display.acceleration]`, natemu stops and shows the lines to write instead.
