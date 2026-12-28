@@ -44,6 +44,24 @@ Quoted as written, with the date and the page that recorded them (many of those 
 - Design principle: "the common cases are fast; rare cases [...] take the simplest correct slow path [...] rather than
   new bookkeeping" (owner, November 10, 2026; `docs/restructure/pic-plan.md`)
 
+### 3D graphics in Windows guests
+
+- How the routes to Direct3D are judged: "we judge from maturity and performance first" (owner, December 26, 2026; in
+  chat).
+- Two independent 3D choices, Vulkan (Venus) and Direct3D (Neptune), with no guest system named as a condition, and every
+  setting visible: "Your design hides the granularity", then "Yes. The background work can resume. Add in page button to
+  attach driver cd" (owner, December 27, 2026; in chat, on the VM window's layout).
+- A VM's template only fills in fields, Windows 7 included: "Why are they system-dependent? Shouldn't those os simply
+  apply templates?" (owner, December 27, 2026; in chat)
+- D3DMetal: natemu is tested with 3.0; 4.0 and later are used only at the user's own risk. The warning: "natemu is tested
+  with 3.0. [version] is not supported and will have rendering issues" (owner, December 26, 2026; in chat). "just tell the
+  user to install it. once utm connector supports 4.0, we will revisit it later" (owner, December 26, 2026; in chat, on
+  Rosetta).
+- Venera: "'as is' means we can keep our fixes but no more attempt in this session. we will revisit them later" (owner,
+  December 26, 2026; in chat).
+- Windows installations as proof: "i did a windows 7 installation and there were no issues. we don't need an installation
+  after every update" (owner, December 27, 2026; in chat).
+
 ### Working method
 
 - "L0 host split (owner: do it)": `crates/host` is the library `natemu` with one integration entry, `crates/driver`
