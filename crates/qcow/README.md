@@ -69,7 +69,9 @@ uncompressed one, so an image keeps its type in the header and stays valid.
   (`deallocate_compressed_cluster`), so the read still finds it. The write itself decompresses under
   the table lock.
 - Limit: an image that holds compressed clusters is refused for writing if it can grow past what its
-  refcount table covers (`compressed_outgrows`).
+  refcount table covers or, with clusters below 64 KiB, to more refcount blocks than the block cache
+  holds (50) (`compressed_outgrows`). The second keeps room for L2 tables that move more than once between
+  two flushes: without it a compressed image near the first limit ran out of clusters under scattered writes.
 
 ## Review fixes (after vendoring)
 

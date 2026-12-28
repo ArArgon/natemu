@@ -1702,9 +1702,9 @@ fn an_image_whose_refcount_table_cannot_cover_it_is_refused_for_writing() {
     assert!(open(&small, false, None).is_ok());
 }
 
-/// A write into a compressed cluster needs a new cluster while the old space stays taken: an image that could
-/// outgrow its refcount table that way (qemu-img's covers 8 MiB of file at 512-byte clusters) is refused for writing, and
-/// one just inside takes a full rewrite.
+/// A write into a compressed cluster needs a new cluster while the old space stays taken: an image that could need more
+/// refcount blocks that way than natemu keeps in memory (50: 6.25 MiB of file at 512-byte clusters) is refused for
+/// writing, and one just inside takes a full rewrite. With 64 KiB clusters only the refcount table limits it (16 TiB).
 #[test]
 fn a_compressed_image_that_could_outgrow_its_refcounts_is_refused_for_writing() {
     if qemu_img().is_none() {
@@ -1738,7 +1738,7 @@ fn a_compressed_image_that_could_outgrow_its_refcounts_is_refused_for_writing() 
         check_clean(path);
     };
 
-    const INSIDE: u64 = 6592 << 10;
+    const INSIDE: u64 = 4928 << 10;
     for (name, size) in [("over.qcow2", INSIDE + (128 << 10)), ("big.qcow2", 7 << 20)] {
         let top = make(name, size, true);
         let e = error(&top, false, None);

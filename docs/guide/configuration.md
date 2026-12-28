@@ -642,7 +642,7 @@ none) and the key. All of these are found before the VM starts, and the process 
   compression_type=zstd IN OUT`, or have `tools/workspace vm disk NAME --disk IN --disk-mode copy --compress zstd` do it. natemu only reads compressed data: what the guest writes is stored uncompressed, so
   the image grows as it is used. With the usual 64 KiB clusters that works for any
   ordinary disk size. With smaller clusters a compressed image the guest writes to must be small (with 4 KiB clusters,
-  its virtual size and compressed data together a little under 4 GiB); a larger one is refused: use it as the
+  its virtual size and compressed data together a little under 400 MiB); a larger one is refused: use it as the
   `backing` of an overlay, or copy it with `qemu-img convert -O qcow2 IN OUT`.
 - **Overlays.** A disk with `backing` is a qcow2 overlay over that base (raw or qcow2). If `path`
   does not exist, natemu creates it (never overwriting a file, and never creating folders): a qcow2 v3 image, 64 KiB clusters,

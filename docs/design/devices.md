@@ -105,7 +105,8 @@ the concurrency contract).
   must be relative, plain components, inside the referring image's folder, with a format extension, opened O_NOFOLLOW.
   An overlay is created under a temporary name and renamed in exclusively, so a path never holds a partial file. An image
   whose refcount table cannot cover its growth is refused at open, with the space of compressed data counted on top
-  (a write into it takes a new cluster). The L2 tables are read to tell only when the sizes leave it open. A whole-cluster
+  (a write into it takes a new cluster). A writable image with compressed clusters below 64 KiB must also stay within 50
+  refcount blocks (400 MiB of file at 4 KiB clusters), which leaves room for L2 tables that move repeatedly. The L2 tables are read to tell only when the sizes leave it open. A whole-cluster
   write over a backing file carries its own data as the fill, so a new cluster never holds zeros before its L2 entry exists.
 - **Flushes.** A guest FLUSH is fsync: it survives a natemu crash, not host power loss. The power-off drain ends with
   `F_FULLFSYNC`. qcow2 write order: data before tables (barrier), dirty L2/refcount blocks, barrier, then L1 and refcount

@@ -233,12 +233,14 @@ class VmFileTests(unittest.TestCase):
         setup_lib._tell_windows_vms(self.ws, "venera", "")
         paths = lambda: [d["path"] for d in tomllib.loads(vm.file.read_text())["disk"] if d["id"] == "natemu3d"]
         self.assertEqual(paths(), ["../../lib/windows/natemu-venera.iso"])
+        (self.ws / "lib" / setup_lib.PARTS["dxmt"].path).mkdir(parents=True)
         for disc, name in (("3d", "neptune"), ("venera", "venera")):
             again = Vm(self.ws, "", "w")
             again.insert(disc)
             again.save()
             self.assertEqual(paths(), [f"../../lib/windows/natemu-{name}.iso"])
-            self.assertEqual("install.cmd" in "\n".join(again.next_steps()), disc == "venera", "Neptune is a tick of its own")
+            self.assertIn("install.cmd", "\n".join(again.next_steps()), disc)
+            self.assertEqual(tomllib.loads(vm.file.read_text())["display"]["acceleration"].get("neptune", {}).get("enabled", False), disc == "3d", disc)
 
     def test_a_template_fills_in_values_and_keeps_the_users(self):
         setup_lib.write_settings(self.ws, {"graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt"]})

@@ -465,13 +465,16 @@ class Vm:
         return device
 
     def insert(self, disc: str) -> None:
-        """The user attaches a driver CD. A 3D driver takes the place of the other one, and Venera's needs Vulkan and not Neptune."""
+        """The user attaches a driver CD. A 3D driver takes the place of the other one, and Venera's needs Vulkan and not Neptune. Going back turns Neptune on."""
         if disc in DISCS:
+            back = disc != "venera" and any(d.disc == "venera" for d in self.devices)
             self.devices = [d for d in self.devices if d.disc not in DISCS]
             self.dropped |= set(DISCS) - {disc}
         if disc == "venera":
             for key, on in (("venus", True), ("neptune", False)):
                 self.set(self.devices[0], f"display.acceleration.{key}.enabled", on)
+        elif disc in DISCS and back:
+            self.set(self.devices[0], "display.acceleration.neptune.enabled", True)
         self.devices.append(self.attach(disc))
         self.sort()
 
