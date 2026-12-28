@@ -129,7 +129,8 @@ the disk by hand, it can stay.
   Controller" under "Other devices"), choose "Update Driver Software", then "Browse my computer for driver software", and give the folder
   `NetKVM\w7\amd64` on that disc.
 - `tools/workspace vm iso NAME --iso PATH --os windows7` makes a VM to install Windows 7 from its disc. Setup of the original Windows 7
-  SP1 disc reaches its first screen, with 1 and 4 processors; a full installation is untested.
+  SP1 disc reaches its first screen, with 1 and 4 processors, and a full installation through the VM window worked without
+  issues, once.
 - 32-bit Windows 7 does not start: it has no UEFI boot.
 
 ### 3D graphics

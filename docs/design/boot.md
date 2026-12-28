@@ -122,7 +122,8 @@ Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, n
 
 - Windows 7 (64-bit, installed) starts to its desktop at 1 and 4 processors and after a restart from inside, on the tested firmware and on QEMU 11.1.2's
   (an experiment, no test case: it needs a Windows disk). Setup of the original Windows 7 SP1 disc reaches its first screen at 1 and 4 processors on
-  natemu's firmware, and stops with 0xc0000225 without the setting (an experiment too). A full installation is untested.
+  natemu's firmware, and stops with 0xc0000225 without the setting (an experiment too). A full installation through the VM
+  window had no issues (the owner, December 27, 2026; once, no test case).
 
 ## Open items
 
