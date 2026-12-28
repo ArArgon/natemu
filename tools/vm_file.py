@@ -125,6 +125,9 @@ SETTINGS = [
 BY_KEY = {s.key: s for s in SETTINGS if s.key}
 
 
+NOTES = (*setup_lib.DISC_NOTES.values(), "# The installer's disc. ")     # (that one has been worded otherwise)
+
+
 # ---- vm.toml, line by line -----------------------------------------------------------------------
 
 
@@ -264,7 +267,7 @@ class Lines:
     def remove_table(self, name: Tuple[str, ...], index: Optional[int] = None) -> None:
         for t in reversed([t for t in self.tables() if t.header >= 0 and t.index == index and (t.name == name or index is None and t.name[:len(name)] == name)]):
             start = t.header
-            if start and self.lines[start - 1].strip() in setup_lib.DISC_NOTES.values():     # the tool's own words about it
+            if start and self.lines[start - 1].strip().startswith(NOTES):     # the tool's own words about it
                 start -= 1
             self._cut(start, t.end)
 

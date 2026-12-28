@@ -1230,7 +1230,7 @@ def from_vm(workspace: Path, path: Path) -> str:
 DISC_PATH = f"../../lib/{PARTS['driver'].path}"     # from a VM's folder
 DRIVER_DISC = _cdrom("natemu3d", DISC_PATH)
 DISC_NOTES = {     # the line above each disc
-    "iso": "# The installer's disc. Once the system is installed, remove this block: the VM does not start when the ISO file is gone, and some systems start the installer again.",
+    "iso": "# The installer's disc. Once the system is installed, you can remove this block; some systems start the installer again while it is here.",
     "virtio": "# Optional driver ISO (remove once guest drivers are installed).",
     "3d": "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it.",
 }
@@ -1938,8 +1938,7 @@ def installer_notes(system: str, *, net: bool, drivers: bool) -> List[str]:
     if system == "windows":
         if net:
             out.append('Windows asks for a network before it has the driver for one: choose "I don\'t have internet", then "Continue with limited setup".')
-        out.append("Windows then starts from its disk, also with the ISO still attached. Before you move or delete the ISO file, remove its CD\n"
-                   'from the VM (id = "iso" in vm.toml, or tools/workspace vm): without the file the VM does not start.')
+        out.append("Windows then starts from its disk, also with the ISO still attached. Without the ISO file the CD drive is empty.")
     elif preset(system).virtio_disc:
         out.append('Once Windows is installed, remove the [[disk]] id = "iso" block from vm.toml' + (', and id = "drivers" after its drivers are in.' if drivers else "."))
     else:

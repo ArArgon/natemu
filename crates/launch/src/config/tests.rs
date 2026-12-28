@@ -281,6 +281,10 @@ fn disk_bus_and_media_defaults_overrides_and_validation() {
         t = top.display()
     ));
     validate_settings(&c.unwrap()).unwrap();
+    // Also when the file is gone: two empty drives.
+    let gone = "path = \"gone.iso\"\nmedia = \"cdrom\"\n";
+    let (_, c) = file(&format!("[[disk]]\nid = \"cd1\"\n{gone}[[disk]]\nid = \"cd2\"\n{gone}"));
+    validate_settings(&c.unwrap()).unwrap();
     let (_, c) = file(&format!(
         "[[disk]]\nid = \"cd1\"\npath = \"{p}\"\nmedia = \"cdrom\"\n\
          [[disk]]\nid = \"rw1\"\npath = \"{p}\"\n",

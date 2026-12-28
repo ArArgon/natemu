@@ -61,7 +61,7 @@ impl DiskBackend for Box<dyn DiskBackend> {
 /// An opened image and what the device offers for it.
 pub(crate) struct Image {
     pub backend: Box<dyn DiskBackend>,
-    /// Bytes: a nonzero multiple of 512 for disks, or any nonzero byte length for CD-ROMs, fixed for the launch.
+    /// Bytes: a nonzero multiple of 512 for disks, or any byte length for CD-ROMs (0: an empty drive), fixed for the launch.
     pub capacity: u64,
     /// Offer the read-only bit and no flush, discard or write-zeroes.
     pub read_only: bool,
@@ -228,8 +228,12 @@ pub(crate) fn open_disk(
 }
 
 /// Opens read-only CD-ROM media at `path`, allowing nonzero raw lengths that are smaller than 512 bytes or not
-/// sector-aligned while still detecting refused containers and qcow2 images.
+/// sector-aligned while still detecting refused containers and qcow2 images. A file that is gone leaves the drive empty.
 pub(crate) fn open_cdrom(id: &str, path: &Path) -> Result<Image> {
+    if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        eprintln!("natemu: disk {id}: no file {}: its CD drive is empty", path.display());
+        return raw::empty_drive();
+    }
     open_detected(id, path, true, None, true)
 }
 
@@ -321,6 +325,12 @@ mod tests {
         // Empty files and refused containers are still rejected for CD-ROMs.
         let empty = temp("cd-empty", &[]);
         assert!(open_cdrom("cd0", &empty).is_err());
+
+        // A file that is not there: an empty drive. A disk's is an error.
+        let gone = empty.with_file_name("gone.iso");
+        let img = open_cdrom("cd0", &gone).unwrap();
+        assert_eq!((img.capacity, img.read_only), (0, true));
+        assert!(open_disk("d0", &gone, true, None).is_err());
         std::fs::remove_file(&empty).unwrap();
 
         let vmdk = temp("cd-vmdk", &image(64, 0, b"KDMV"));

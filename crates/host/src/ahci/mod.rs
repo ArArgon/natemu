@@ -3136,6 +3136,35 @@ mod tests {
         });
     }
 
+    /// A CD drive without a disc answers as one: the drive is there, and what needs a disc says MEDIUM NOT PRESENT.
+    #[test]
+    fn atapi_empty_drive_has_no_medium() {
+        let id = [b'0'; 20];
+        let mut sense = atapi::Sense::default();
+        let mut packet = |cdb: &[u8]| {
+            let mut cfis = [0u8; 64];
+            (cfis[2], cfis[3]) = (0xA0, 1);
+            let mut acmd = [0u8; 16];
+            acmd[..cdb.len()].copy_from_slice(cdb);
+            match atapi::decode(&cfis, &acmd, 64, 0, &id, &mut sense) {
+                CommandPlan::Complete { data, fis, .. } => (data, fis.status & 1 != 0, (sense.key, sense.asc)),
+                _ => panic!("a read was planned"),
+            }
+        };
+        for cdb in [
+            &[0x00][..],                                  // TEST UNIT READY
+            &[0x25],                                      // READ CAPACITY (10)
+            &[0x28, 0, 0, 0, 0, 0, 0, 0, 1],              // READ (10)
+            &[0x43, 0, 0, 0, 0, 0, 0, 0, 32],             // READ TOC
+            &[0x51, 0, 0, 0, 0, 0, 0, 0, 34],             // READ DISC INFORMATION
+        ] {
+            assert_eq!(packet(cdb), (vec![], true, (0x02, 0x3A)), "{cdb:x?}");
+        }
+        assert_eq!(packet(&[0x12, 0, 0, 0, 36]).0[..2], [0x05, 0x80], "INQUIRY: a removable CD drive");
+        assert_eq!(packet(&[0x46, 0, 0, 0, 0, 0, 0, 0, 64]).0[6..8], [0, 0], "GET CONFIGURATION: no current profile");
+        assert_eq!(packet(&[0x4A, 1, 0, 0, 0x10, 0, 0, 0, 8]).0[5], 0, "GET EVENT STATUS: no disc");
+    }
+
     #[test]
     fn st_clear_and_ghc_hr_drain_async_and_rearm_initial_fis() {
         let backend = MemBackend::new(vec![0x33u8; 4096]);

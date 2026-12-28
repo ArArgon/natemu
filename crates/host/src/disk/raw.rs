@@ -139,6 +139,19 @@ pub(super) fn cdrom_image(file: File, path: &Path) -> Result<Image> {
     image_with(file, path, true, true)
 }
 
+/// A CD drive without a disc: no bytes, and a serial no file has.
+pub(super) fn empty_drive() -> Result<Image> {
+    let file = File::open("/dev/null").map_err(|e| format!("/dev/null: {e}"))?;
+    Ok(Image {
+        backend: Box::new(Raw::new(file, true)),
+        capacity: 0,
+        read_only: true,
+        discard: false,
+        write_zeroes: false,
+        id: [b'0'; 20],
+    })
+}
+
 /// One positioned read or write per call (pread/pwrite: a short count is returned as is, EINTR
 /// is an error). A full sync is F_FULLFSYNC (`File::sync_all` on Apple platforms); a plain one is
 /// fsync(2), as QEMU's guest flush: it survives a natemu crash but not a host power loss or macOS

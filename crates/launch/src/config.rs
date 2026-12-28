@@ -1159,7 +1159,9 @@ pub fn validate_settings(cfg: &Config) -> Res<()> {
     for (i, a) in cfg.disks.iter().enumerate() {
         for b in &cfg.disks[i + 1..] {
             match (key(&a.path), key(&b.path)) {
-                (Some(FileId::Missing(x)), Some(FileId::Missing(y))) if x == y => {
+                (Some(FileId::Missing(x)), Some(FileId::Missing(y)))
+                    if x == y && (a.media, b.media) != (DiskMedia::Cdrom, DiskMedia::Cdrom) =>
+                {
                     return Err(format!(
                         "{who}: disks {:?} and {:?} both name {}, which does not exist yet; one new image can be one disk's only",
                         a.id,

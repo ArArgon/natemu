@@ -146,7 +146,8 @@ one port per SATA device (`CAP.NP = ports - 1`, up to 32 ports).
   and PIO R/W, `FLUSH CACHE [EXT]`, `DATA SET MANAGEMENT` (TRIM → 4 KiB-aligned `discard`), power/diagnostic commands.
 - **ATAPI CD-ROM (`ahci/atapi.rs`).** Signature `0xEB140101`, 2048 B logical blocks over read-only images (including
   non-512 B-aligned raw ISOs via `disk::open_cdrom`): `IDENTIFY PACKET DEVICE`, `DEVICE RESET`, DMA and PIO `PACKET`,
-  and standard read-only SCSI MMC CDBs with per-port sense state (`CHECK CONDITION` / `REQUEST SENSE`).
+  and standard read-only SCSI MMC CDBs with per-port sense state (`CHECK CONDITION` / `REQUEST SENSE`). A CD-ROM whose
+  file does not exist at start is an empty drive (capacity 0): commands that need a disc answer NOT READY, MEDIUM NOT PRESENT (02H/3AH).
 
 ## Display (`display/`)
 

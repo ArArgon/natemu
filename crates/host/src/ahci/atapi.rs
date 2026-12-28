@@ -7,6 +7,7 @@ use super::{
 
 pub(super) const SECTOR_SIZE: u64 = 2048;
 
+const SENSE_NOT_READY: u8 = 0x02;
 const SENSE_ILLEGAL_REQUEST: u8 = 0x05;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,7 +274,9 @@ fn decode_read_toc(
 fn decode_get_configuration(acmd: &[u8; 16], capacity: u64) -> Vec<u8> {
     let rt = acmd[1] & 0x03;
     let start = u16::from_be_bytes([acmd[2], acmd[3]]);
-    let profile: u16 = if capacity > 700 * 1024 * 1024 {
+    let profile: u16 = if capacity == 0 {
+        0x0000 // no disc
+    } else if capacity > 700 * 1024 * 1024 {
         0x0010 // DVD-ROM
     } else {
         0x0008 // CD-ROM
@@ -359,6 +362,10 @@ fn decode_packet(
     };
 
     match acmd[0] {
+        // An empty drive (capacity 0): whatever needs the disc is refused with MEDIUM NOT PRESENT.
+        0x00 | 0x25 | 0x28 | 0x42 | 0x43 | 0x51 | 0x52 | 0x9E | 0xA8 if capacity == 0 => {
+            check_condition(sense, SENSE_NOT_READY, 0x3A, 0x00)
+        }
         // TEST UNIT READY
         0x00 => ok_zero(sense),
         // REQUEST SENSE
@@ -512,7 +519,7 @@ fn decode_packet(
             let alloc_len = u16::from_be_bytes([acmd[7], acmd[8]]) as usize;
             let resp = if notify_mask & 0x10 != 0 {
                 vec![
-                    0x00, 0x04, 0x04, 0x10, 0x00, 0x02, /* Media Present */
+                    0x00, 0x04, 0x04, 0x10, 0x00, if capacity == 0 { 0x00 } else { 0x02 }, /* Media Present */
                     0x00, 0x00,
                 ]
             } else {

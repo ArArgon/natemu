@@ -115,6 +115,16 @@ class VmFileTests(unittest.TestCase):
         for kept in ("[[disk]]    # the system\n", "# mine\n", "[debug.pcid]\nslots = 8\n"):
             self.assertIn(kept, text)
 
+    def test_the_tools_words_above_a_disc_go_with_it(self):
+        old = "# The installer's disc. Once the system is installed, remove this block: the VM does not start when the ISO file is gone."
+        for note in (setup_lib.DISC_NOTES["iso"], old):
+            text = HAND + f'\n{note}\n[[disk]]\nid = "iso"\npath = "gone.iso"\nmedia = "cdrom"\n'
+            self.file.write_text(text)
+            vm = Vm(self.ws, "", "v")
+            vm.devices.remove(self.device(vm, "cd"))
+            vm.save()
+            self.assertNotIn("installer's disc", self.file.read_text())
+
     def test_a_file_it_cannot_change_safely_is_refused_and_stays(self):
         for text, change in (("boot = { kernel = { image = \"k\" } }\n", ("boot", 0, "new.boot", "uefi")), (HAND.replace('"2222:22",', '"2222:22",  # ssh'), ("nic", 0, "nic.forward", "1:1"))):
             with self.assertRaises(setup_lib.SetupError):

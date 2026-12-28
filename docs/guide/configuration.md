@@ -107,7 +107,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
 | | `bus` | `"virtio"` (for `"disk"`), `"sata"` (for `"cdrom"`) | Controller bus: `"virtio"` or `"sata"` |
-| | `media` | `"disk"` | `"disk"` or `"cdrom"` (read-only ATAPI optical drive over SATA) |
+| | `media` | `"disk"` | `"disk"` or `"cdrom"` (read-only ATAPI optical drive over SATA). When a CD's file is gone, the VM starts with that drive empty and natemu says so; a missing disk is an error |
 | | `readonly` | `false` (`true` for `"cdrom"`) | The guest cannot write it |
 | | `backing` | none | The base image of a qcow2 overlay at `path` (see below) |
 | | `snapshot` | `false` | The guest's writes are thrown away when the VM exits; `path` is never changed (see below) |

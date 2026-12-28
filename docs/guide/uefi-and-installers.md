@@ -112,8 +112,8 @@ Installing Windows 10, with the VM made and started as the tool says:
 3. Windows asks for a network, which it does not have yet. Choose "I don't have internet", at the bottom left, then "Continue with limited setup".
 4. On the desktop, run `virtio-win-guest-tools.exe` on the virtio-win disc and keep its choices. The network then works without a restart.
 
-Windows starts from its disk from then on, also with the ISO still attached. Before you move or delete the ISO file, remove its CD from the VM
-(`tools/workspace vm`, or its `[[disk]]` block in `vm.toml`): without the file the VM does not start. This was done once from start to finish, with Windows 10 Enterprise LTSC 2021 on an M2 Max.
+Windows starts from its disk from then on, also with the ISO still attached. Once the ISO file is moved or deleted, the VM
+starts with that CD drive empty, and natemu says so in the terminal. To remove the drive, use `tools/workspace vm`, or delete its `[[disk]]` block in `vm.toml`. This was done once from start to finish, with Windows 10 Enterprise LTSC 2021 on an M2 Max.
 Windows 11 was not tried.
 
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
