@@ -176,6 +176,45 @@ struct Published {
     changed: Condvar,
 }
 
+/// The Bochs registers of a VGA display through I/O ports, as on QEMU's `virtio-vga`: the word at 1CEH selects a DISPI
+/// register, the word at 1CFH or 1D0H is that register. The legacy video helper sets the screen size here
+/// (`boot/legacy_video.c`): its 16-bit code cannot reach BAR2. Any other access reads all-ones, its write dropped.
+struct DispiPorts {
+    published: Arc<Published>,
+    vram_len: u64,
+    index: u16,
+}
+pub const DISPI_PORT_BASE: u32 = 0x1ce;
+pub const DISPI_PORT_COUNT: u32 = 3;
+impl DispiPorts {
+    /// The selected register's offset in BAR2, where one past the last reads 0 and drops writes.
+    fn register(&self) -> u64 {
+        bochs::DISPI + 2 * u64::from(self.index.min(bochs::VIDEO_MEMORY_64K as u16 + 1))
+    }
+}
+impl crate::devices::Device for DispiPorts {
+    fn read(&mut self, _vcpu: usize, offset: u64, size: u64) -> Option<u64> {
+        Some(match (offset, size) {
+            (0, 2) => self.index.into(),
+            (1 | 2, 2) => lock(&self.published.state).registers.read(&[0; 128], self.vram_len, self.register(), 2),
+            _ => mask(size),
+        })
+    }
+    fn write(&mut self, _vcpu: usize, offset: u64, size: u64, value: u64) -> bool {
+        match (offset, size) {
+            (0, 2) => self.index = value as u16,
+            (1 | 2, 2) => {
+                let mut s = lock(&self.published.state);
+                s.registers.write(self.register(), 2, value);
+                s.bochs = s.registers.mode(self.vram_len);
+                s.update(&self.published.changed);
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
 /// The virtio half of a virtio-gpu display.
 struct Gpu {
     /// The virtio-PCI transport's function: configuration space and the virtio BAR.
@@ -292,6 +331,12 @@ impl Display {
     /// The legacy VGA I/O port device (`0x3B0..=0x3DF`), if this is a VGA-compatible virtio-gpu display.
     pub fn vga(&self) -> Option<crate::devices::Shared> {
         self.gpu.as_ref().map(|g| g.vga.clone() as crate::devices::Shared)
+    }
+    /// The Bochs registers behind I/O ports `0x1CE..=0x1D0` ([`DispiPorts`]), on the same displays.
+    pub fn dispi_ports(&self) -> Option<crate::devices::Shared> {
+        self.gpu.as_ref()?;
+        let ports = DispiPorts { published: self.published.clone(), vram_len: self.vram.len(), index: 0 };
+        Some(Arc::new(Mutex::new(ports)))
     }
     /// The virtio-gpu model, if this is a virtio-gpu display.
     pub fn gpu(&self) -> Option<&Arc<virtio_gpu::VirtioGpu>> {
@@ -584,6 +629,27 @@ mod tests {
             big_endian: false,
             present: false,
         }
+    }
+
+    /// Ports 1CEH-1D0H reach the registers BAR2 does: the legacy video helper sets a smaller size, the rows as far apart.
+    #[test]
+    fn the_size_is_set_through_ports() {
+        use crate::devices::Device as _;
+        let d = display(16);
+        modeset(&d, 1024, 768);
+        let mut ports = DispiPorts { published: d.published.clone(), vram_len: d.vram().len(), index: 0 };
+        assert_eq!(ports.read(0, 1, 2), Some(bochs::ID_VALUE.into()));
+        for (index, value) in [(XRES, 800), (YRES, 600)] {
+            assert!(ports.write(0, 0, 2, index as u64) && ports.write(0, 1, 2, value));
+            assert_eq!((ports.read(0, 0, 2), ports.read(0, 1, 2)), (Some(index as u64), Some(value)));
+        }
+        assert_eq!(d.mode(), Some(Mode { stride: 4096, ..mode(800, 600) }));
+        assert_eq!((reg(&d, XRES), reg(&d, YRES)), (800, 600));
+        // Past the last register, and accesses of another width: nothing there.
+        assert!(ports.write(0, 0, 2, 0xffff) && ports.write(0, 1, 2, 5));
+        assert_eq!((ports.read(0, 1, 2), ports.read(0, 1, 1)), (Some(0), Some(0xff)));
+        assert!(ports.write(0, 1, 1, 7));
+        assert_eq!(d.mode(), Some(Mode { stride: 4096, ..mode(800, 600) }));
     }
 
     #[test]

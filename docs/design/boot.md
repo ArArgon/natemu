@@ -89,8 +89,11 @@ OVMF's VbeShim, with their notices (`third_party/uefiseven/`).
 - **How it runs.** `FwCfg::set_first` offers it as QEMU's "kernel" (items 0008H and 0011H). OVMF runs that at every start of the machine, before it
   looks at a boot option, and goes on with the boot options when it returns (`TryRunningQemuKernel`). So it depends on no disk, boot entry or boot
   order. With the setting off both items read 0, as before, and the guest sees no change.
-- **What it does.** It makes C0000H-C7FFFH memory (the host bridge's PAM1), sets the display to 1024 x 768, puts a handler at C000:0200 that
-  offers that one mode, and points interrupt vector 10h at it. Windows runs the handler in its own 16-bit emulator.
+- **What it does.** It makes C0000H-C7FFFH memory (the host bridge's PAM1), sets the display to 1024 x 768, puts a handler at C000:0400 that
+  offers 1024 x 768, 800 x 600 and 640 x 480 (32 bits a pixel), and points interrupt vector 10h at it. Windows runs the handler in its own 16-bit emulator.
+- **Changing the size.** The modes share the frame buffer and its row length, so the handler sets one by writing the width and height to the display's
+  registers through [ports 1CEH and 1CFH](devices.md), which the virtio-gpu display has; the Bochs display does not, and gets 1024 x 768 alone.
+  Vista's Setup asks for 800 x 600: without it, it draws in a 16-colour VGA mode, which natemu does not show. Windows 7 takes 800 x 600 too.
 - **Page 0** holds that vector, so it must not be free memory. Older firmware lets the program allocate it. Newer edk2 (seen in `edk2-stable202608`) refuses address 0
   to every caller and still lists the page as free, at which Windows 7's boot manager stops with 0xc0000225, helper or not. There the program
   leaves a copy of itself in memory as a stand-in for the firmware's GetMemoryMap that reports page 0 as taken.
@@ -124,6 +127,8 @@ Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, n
   (an experiment, no test case: it needs a Windows disk). Setup of the original Windows 7 SP1 disc reaches its first screen at 1 and 4 processors on
   natemu's firmware, and stops with 0xc0000225 without the setting (an experiment too). A full installation through the VM
   window had no issues (the owner, December 27, 2026; once, no test case).
+- Windows Vista SP2 (64-bit): Setup from the original disc shows its screens at 4 processors with the setting, and an
+  installed one runs its desktop without 3D (the owner, December 27, 2026; once, no test case).
 
 ## Open items
 
@@ -131,4 +136,3 @@ Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, n
 - A device copy can publish before stale code is drained (the windowless guest copy race, found in M3; unfixed).
 - The `NvVars` file OVMF writes on the ESP can bring older variables
   back onto a new `nvram` file on a disk that has booted before.
-- The legacy video handler accepts mode F1H without the linear-frame-buffer bit; it should refuse it.

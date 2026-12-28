@@ -42,7 +42,8 @@ The shortcuts hold Command, which is also the guest's Windows key: the viewer se
 key or a click follows it, or as a tap when it is let go alone (Windows opens Start), never when it was a shortcut's.
 
 With `[display] device = "virtio-gpu"` ([A display](configuration.md#a-display)) it goes the other way once the guest's
-driver runs: the window opens at the guest's first size and then keeps the size you give it, and about 150 ms after you
+driver runs. Until then the window follows the size of the firmware's and the boot screen's picture, unless you resize it; from the
+driver's first picture on it keeps the size you give it, and about 150 ms after you
 stop resizing it asks the guest to take the window's size at the [zoom](#zoom) (its screen pixels divided by the zoom),
 so a Linux desktop or Windows with viogpudo fills the window. If the guest uses a hardware mouse
 pointer (Linux always; Windows with the driver's `HWCursor` set to 1), the Mac pointer takes its image over the picture

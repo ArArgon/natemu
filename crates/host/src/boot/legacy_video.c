@@ -33,7 +33,7 @@
  * It provides the old video BIOS call, INT 10h, which UEFI firmware for virtual machines does not. Windows 7's boot video
  * driver sets its first screen mode through it; without it Windows 7 stops at "Starting Windows". The program
  *   1. makes C0000H-C7FFFH, where a video BIOS lives, writable memory (i440FX register PAM1),
- *   2. sets the screen to 1024x768 and puts a small INT 10h handler there that offers exactly that mode,
+ *   2. sets the screen to 1024x768 and puts a small INT 10h handler there that offers that mode, 800x600 and 640x480,
  *   3. points interrupt vector 10h (address 40H) at it, keeps that page out of the free memory, and returns.
  * The firmware then starts whatever it would have started: Windows' own boot manager, or an installer disc.
  *
@@ -94,10 +94,20 @@ static const GUID gGop = {0x9042A9DE, 0x23DC, 0x4A38, {0x96,0xFB,0x7A,0xDE,0xD0,
 
 enum { ANYWHERE = 0, AT_ADDRESS = 2 };                /* how to allocate pages */
 enum { BOOT_CODE = 3, FREE = 7 };                      /* memory types: boot services code, conventional memory */
-enum { ROM = 0xC0000, ROM_SIZE = 0x8000, MODE_BLOCK = 0x100, HANDLER = 0x200, WIDTH = 1024, HEIGHT = 768, MODE_NUMBER = 0xF1 };
+enum { ROM = 0xC0000, ROM_SIZE = 0x8000, MODE_COUNT = 0xA0, MODE_BLOCK = 0x100, HANDLER = 0x400, WIDTH = 1024, HEIGHT = 768, MODE_NUMBER = 0xF1 };
 
-/* The handler, copied to C000:0200. The two blocks it hands out are at C000:0000 and C000:0100. An unknown call is
- * refused, never waited on. IRET restores the caller's flags, so CLD needs no care. */
+/* Windows 7 takes the first; Vista's Setup looks for 800x600 and without it draws in an old VGA mode, which natemu does not show;
+ * 640x480 is for Windows' low-resolution start. */
+static const struct { uint16_t width, height; } modes[] = {{WIDTH, HEIGHT}, {800, 600}, {640, 480}};
+enum { MODES = sizeof modes / sizeof *modes };
+
+/* The handler, copied to C000:0400. The blocks it hands out are at C000:0000 (the controller) and C000:0100, 0200 and 0300
+ * (the modes F1H, F2H, F3H: `modes` below). An unknown call is refused, never waited on. IRET restores the caller's flags,
+ * so CLD needs no care.
+ *
+ * A mode is a size alone: every one shows the start of the same frame buffer with the same distance between rows, so
+ * setting it writes the width and height to the display's registers through ports 1CEH and 1CFH. The word at C000:00A0
+ * counts the modes; it is 1 on a display without those ports, which keeps the size it has. */
 extern const uint8_t handler[], handler_end[];
 __asm__(
     ".section .rdata,\"dr\"\n .code16\n .globl handler, handler_end\n"
@@ -109,16 +119,28 @@ __asm__(
     " testb %ah, %ah\n jz 5f\n"
     "9: movw $0x014f, %ax\n iretw\n"                             /* a VBE call that failed */
     "1: pushw %si\n xorw %si, %si\n jmp 7f\n"                    /* 4F00H: controller information */
-    "2: pushw %cx\n andw $0x1ff, %cx\n cmpw $0xf1, %cx\n popw %cx\n jne 9b\n"
-    " pushw %si\n movw $0x100, %si\n"                            /* 4F01H: mode information */
+    "2: pushw %si\n movw %cx, %ax\n call find\n jae 10f\n"        /* 4F01H: mode information */
     "7: pushw %cx\n pushw %di\n pushw %ds\n pushw %cs\n popw %ds\n"
     " movw $128, %cx\n cld\n rep movsw\n"
     " popw %ds\n popw %di\n popw %cx\n popw %si\n"
     "8: movw $0x004f, %ax\n iretw\n"
-    "3: pushw %bx\n andw $0x1ff, %bx\n cmpw $0xf1, %bx\n popw %bx\n jne 9b\n jmp 8b\n"   /* 4F02H: the mode is set already */
-    "4: movw $0x40f1, %bx\n jmp 8b\n"                            /* 4F03H: linear frame buffer, mode F1H */
+    "10: popw %si\n jmp 9b\n"
+    "3: pushw %si\n testb $0x40, %bh\n jz 10b\n"                  /* 4F02H: set a mode, with its linear frame buffer only */
+    " movw %bx, %ax\n call find\n jae 10b\n"
+    " cmpw $1, %cs:0xa0\n je 11f\n"
+    " pushw %dx\n movw $0x1ce, %dx\n"
+    " movw $1, %ax\n outw %ax, %dx\n incw %dx\n movw %cs:0x12(%si), %ax\n outw %ax, %dx\n decw %dx\n"    /* the width */
+    " movw $2, %ax\n outw %ax, %dx\n incw %dx\n movw %cs:0x14(%si), %ax\n outw %ax, %dx\n popw %dx\n"    /* the height */
+    "11: popw %si\n jmp 8b\n"
+    "4: movw $0x40f1, %bx\n cmpw $1, %cs:0xa0\n je 8b\n"          /* 4F03H: the current mode, by the display's width */
+    " pushw %dx\n movw $0x1ce, %dx\n movw $1, %ax\n outw %ax, %dx\n incw %dx\n inw %dx, %ax\n popw %dx\n"
+    " cmpw %cs:0x112, %ax\n je 8b\n incw %bx\n"
+    " cmpw %cs:0x212, %ax\n je 8b\n incw %bx\n jmp 8b\n"
     "5: cmpb $0x07, %al\n movb $0x30, %al\n jbe 6f\n movb $0x20, %al\n"   /* AH=0: old text and VGA modes, in name only */
     "6: iretw\n"
+    "find: andw $0x1ff, %ax\n subw $0xf1, %ax\n cmpw %cs:0xa0, %ax\n jae 12f\n"    /* the mode AX's block in SI; below: there is one */
+    " xchgb %al, %ah\n addw $0x100, %ax\n movw %ax, %si\n stc\n"
+    "12: retw\n"
     "handler_end:\n .code64\n .text\n");
 
 /* Page 0 holds the interrupt vector, so it must not count as free memory. Older firmware lets a program allocate it. Newer
@@ -171,6 +193,8 @@ static STATUS claim_page0(BOOT *bs) {
 
 static inline void outl(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" :: "a"(v), "Nd"(p)); }
 static inline uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+static inline void outw(uint16_t p, uint16_t v) { __asm__ volatile("outw %0, %1" :: "a"(v), "Nd"(p)); }
+static inline uint16_t inw(uint16_t p) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
 static uint32_t pci_read(uint32_t reg) { outl(0xCF8, 0x80000000u | reg); return inl(0xCFC); }
 static void pci_write(uint32_t reg, uint32_t v) { outl(0xCF8, 0x80000000u | reg); outl(0xCFC, v); }
 
@@ -222,24 +246,32 @@ STATUS API efi_main(HANDLE image, SYSTEM *st) {
     text(0x00, "VESA"); put(0x04, 0x0300, 2);
     put(0x06, far(0x80), 4); text(0x80, "natemu");        /* OEM name */
     put(0x0A, 1, 4);                                      /* 8-bit palette */
-    put(0x0E, far(0x90), 4); put(0x90, MODE_NUMBER, 2); put(0x92, 0xFFFF, 2);
+    outw(0x1CE, 1);                                       /* the width register, if the display has the ports */
+    const uint32_t count = inw(0x1CF) == WIDTH ? MODES : 1;
+    put(MODE_COUNT, count, 2);
+    put(0x0E, far(0x90), 4);
+    for (uint32_t i = 0; i < count; i++) put(0x90 + 2 * i, MODE_NUMBER + i, 2);
+    put(0x90 + 2 * count, 0xFFFF, 2);
     put(0x12, (uint32_t)((mode->size + 0xFFFF) >> 16), 2);
     put(0x16, far(0x80), 4); put(0x1A, far(0x80), 4); put(0x1E, far(0x80), 4);
 
-    /* VBE mode information (function 01h): 1024x768, 32 bits per pixel, linear frame buffer only. */
-    const uint32_t m = MODE_BLOCK, pitch = mode->info->stride * 4, bgr = mode->info->format == 1;
+    /* VBE mode information (function 01h): 32 bits per pixel, linear frame buffer only. */
+    const uint32_t pitch = mode->info->stride * 4, bgr = mode->info->format == 1;
     const uint32_t red = bgr ? 16 : 0, blue = bgr ? 0 : 16;
-    put(m + 0x00, 0xFB, 2);                               /* supported, colour, graphics, not VGA, no windows, linear */
-    put(m + 0x10, pitch, 2); put(m + 0x12, WIDTH, 2); put(m + 0x14, HEIGHT, 2);
-    put(m + 0x16, 8, 1); put(m + 0x17, 16, 1);            /* character cell */
-    put(m + 0x18, 1, 1); put(m + 0x19, 32, 1); put(m + 0x1A, 1, 1); put(m + 0x1B, 6, 1);   /* planes, bits, banks, direct colour */
-    put(m + 0x1E, 1, 1);
-    put(m + 0x27, 2, 1);                                  /* the fourth byte is free to use */
-    put(m + 0x28, (uint32_t)mode->base, 4);
-    put(m + 0x32, pitch, 2);
-    for (uint32_t at = 0x1F; at <= 0x36; at += 0x17) {    /* the masks twice: for windowed and for linear modes */
-        put(m + at + 0, 8, 1); put(m + at + 1, red, 1); put(m + at + 2, 8, 1); put(m + at + 3, 8, 1);
-        put(m + at + 4, 8, 1); put(m + at + 5, blue, 1); put(m + at + 6, 8, 1); put(m + at + 7, 24, 1);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t m = MODE_BLOCK * (i + 1);
+        put(m + 0x00, 0xFB, 2);                               /* supported, colour, graphics, not VGA, no windows, linear */
+        put(m + 0x10, pitch, 2); put(m + 0x12, modes[i].width, 2); put(m + 0x14, modes[i].height, 2);
+        put(m + 0x16, 8, 1); put(m + 0x17, 16, 1);            /* character cell */
+        put(m + 0x18, 1, 1); put(m + 0x19, 32, 1); put(m + 0x1A, 1, 1); put(m + 0x1B, 6, 1);   /* planes, bits, banks, direct colour */
+        put(m + 0x1E, 1, 1);
+        put(m + 0x27, 2, 1);                                  /* the fourth byte is free to use */
+        put(m + 0x28, (uint32_t)mode->base, 4);
+        put(m + 0x32, pitch, 2);
+        for (uint32_t at = 0x1F; at <= 0x36; at += 0x17) {    /* the masks twice: for windowed and for linear modes */
+            put(m + at + 0, 8, 1); put(m + at + 1, red, 1); put(m + at + 2, 8, 1); put(m + at + 3, 8, 1);
+            put(m + at + 4, 8, 1); put(m + at + 5, blue, 1); put(m + at + 6, 8, 1); put(m + at + 7, 24, 1);
+        }
     }
 
     for (const uint8_t *p = handler; p < handler_end; p++) rom[HANDLER + (p - handler)] = *p;

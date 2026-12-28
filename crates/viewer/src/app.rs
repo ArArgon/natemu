@@ -993,10 +993,15 @@ struct App {
     cursor_image: Vec<u8>,
     /// The scaled native `NSCursor` made from the guest's cursor image and its picture-scoped tracking area.
     hw_cursor: cursor::CursorManager,
-    /// The display takes the window's size: after the first mode the window keeps the user's size, and a resize goes to
-    /// the guest once [`RESIZE_DEBOUNCE`] passed since the last one.
+    /// The display takes the window's size once the guest's driver runs: from the driver's first picture on, or once the
+    /// user resized the window by hand, the window keeps its size (`sized`), and a resize goes to the guest once
+    /// [`RESIZE_DEBOUNCE`] passed since the last one. Before that the window follows the picture, as Bochs' always does.
     resizable: bool,
     sized: bool,
+    /// The size the window last got here: when it has another, the user resized it.
+    given: Option<PhysicalSize<u32>>,
+    /// The picture shown is the guest's driver's (virtio-gpu), not the firmware's or a boot screen's.
+    driver: bool,
     resize_at: Option<Instant>,
     resize: Connection,
     /// True while virtio-gpu present mode has an active host wake descriptor (disables 60/20 Hz polling timer).
@@ -1043,6 +1048,8 @@ impl App {
             cursor_image: Vec::new(),
             hw_cursor: cursor::CursorManager::default(),
             resizable: false,
+            given: None,
+            driver: false,
             sized: false,
             resize_at: None,
             resize,
@@ -1456,13 +1463,21 @@ impl App {
         }
         if self.resizable && self.sized {
             self.resize_at = Some(Instant::now());
-        } else if let (Some(w), Some(shown)) = (&self.window, self.shown) {
-            let _ = w.request_inner_size(window_pixels(shown, zoom));
+        } else if let Some(shown) = self.shown {
+            self.fit_window(shown);
         }
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
         self.sync_cursor();
+    }
+
+    /// Gives the window the picture's size at the zoom.
+    fn fit_window(&mut self, picture: (u32, u32)) {
+        if let Some(w) = &self.window {
+            let _ = w.request_inner_size(window_pixels(picture, self.zoom));
+            self.given = Some(w.inner_size());
+        }
     }
 
     /// The window's size in guest pixels (at the zoom), sent to the guest once the debounce passed.
@@ -1497,16 +1512,17 @@ impl ApplicationHandler<Note> for App {
             }
         }
         self.zoom = self.requested_zoom.unwrap_or_else(|| (window.scale_factor() * 100.0).round() as u32);
-        if let Some((mw, mh)) = self.shown {
-            let _ = window.request_inner_size(window_pixels((mw, mh), self.zoom));
-            self.sized = true;
-        } else if self.requested_zoom.is_some() {
-            let _ = window.request_inner_size(window_pixels((FIRST_SIZE.0 as u32, FIRST_SIZE.1 as u32), self.zoom));
-        }
         window.set_title(&self.title());
         self.focused = window.has_focus();
         window.request_redraw();
+        self.given = Some(window.inner_size());
         self.window = Some(window);
+        if let Some(shown) = self.shown {
+            self.fit_window(shown);
+            self.sized |= self.driver;
+        } else if self.requested_zoom.is_some() {
+            self.fit_window((FIRST_SIZE.0 as u32, FIRST_SIZE.1 as u32));
+        }
         if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
             let proxy = self.proxy.clone();
             let m = menu::ViewMenu::install(mtm, &LEVELS, move |tag| {
@@ -1526,13 +1542,14 @@ impl ApplicationHandler<Note> for App {
                     self.present_wake = false;
                 }
                 let shown = mode.map(|m| (m.width, m.height));
+                self.driver = mode.is_some_and(|m| m.present);
                 if shown != self.shown {
                     self.shown = shown;
-                    // Resizable: only the first mode sizes the window; then the window's size is the user's.
-                    if let (Some(w), Some((mw, mh)), false) = (&self.window, shown, self.resizable && self.sized) {
-                        let _ = w.request_inner_size(window_pixels((mw, mh), self.zoom));
-                        self.sized = true;
+                    // Resizable: the window is the user's from the driver's first picture on (`sized`).
+                    if let (Some(size), false) = (shown, self.resizable && self.sized) {
+                        self.fit_window(size);
                     }
+                    self.sized |= self.driver && self.window.is_some();
                     if let Some(w) = &self.window {
                         w.set_title(&self.title());
                         w.request_redraw();
@@ -1603,6 +1620,7 @@ impl ApplicationHandler<Note> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) => {
+                self.sized |= self.window.as_ref().is_some_and(|w| self.given.is_some_and(|given| given != w.inner_size()));
                 if self.resizable && self.sized {
                     self.resize_at = Some(Instant::now() + RESIZE_DEBOUNCE);
                 }
