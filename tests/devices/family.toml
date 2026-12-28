@@ -398,6 +398,7 @@ params = { case = "console-socket", transport = "mmio" }
 params = { case = "console-socket", transport = "mmio" }
 launch = { machine = { vcpus = 2 } }
 needs = { cores = 2, perf = true }
+rerun = "Debian 6.12.107 guest kernel race: hvc_console.c __hvc_poll() calls tty_flip_buffer_push() outside hp->lock while virtio_console in_intr() and khvcd poll concurrently on 2 vCPUs, rolling back tail->commit and dropping 16-224 bytes (confirmed under QEMU TCG); fixed for virtio_console upstream in Linux bf04ebd04ece, leaves once the pinned guest kernel includes bf04ebd04ece or an hvc_console.c fix"
 
 [suite.cases."console-socket-pci-1"]
 params = { case = "console-socket", transport = "pci" }
@@ -406,6 +407,7 @@ params = { case = "console-socket", transport = "pci" }
 params = { case = "console-socket", transport = "pci" }
 launch = { machine = { vcpus = 2 } }
 needs = { cores = 2, perf = true }
+rerun = "Debian 6.12.107 guest kernel race: hvc_console.c __hvc_poll() calls tty_flip_buffer_push() outside hp->lock while virtio_console in_intr() and khvcd poll concurrently on 2 vCPUs, rolling back tail->commit and dropping 16-224 bytes (confirmed under QEMU TCG); fixed for virtio_console upstream in Linux bf04ebd04ece, leaves once the pinned guest kernel includes bf04ebd04ece or an hvc_console.c fix"
 
 # run_console.py's self-check: the init's shell syntax and its reverse() (run by the host's sh), the patterns, the
 # judges' negative controls; no VM.
