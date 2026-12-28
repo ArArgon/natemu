@@ -1,12 +1,12 @@
 # What natemu's Windows 3D driver for Neptune is built from.
 # A change to the driver's own files or to a source pinned here raises `revision`; a change only to the installer does not.
 # `date` never goes back: Windows ranks drivers by date, then version.
-revision = 10           # the driver is version 100.7.REVISION.1
+revision = 11           # the driver is version 100.7.REVISION.1
 date = "2026-12-27"
 
 [sources.viogpu-wddm]   # the kernel driver and the two helper programs
 url = "https://github.com/ArArgon/viogpu-wddm"
-commit = "e17ce6478b920ebc0b2d330d6280bbcea60fd5cd"
+commit = "b535e72fdd3635fbf750dd595b0cc2791009d113"
 
 [sources.windows7]      # the kernel driver and helper programs for Windows 7, and npt7, what Neptune needs there
 url = "https://github.com/ArArgon/viogpu-wddm"
