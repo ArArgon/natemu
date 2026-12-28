@@ -43,6 +43,7 @@ SETTINGS = [
     S("system", "machine.vcpus", "vCPUs", "int", "1"),
     S("system", "engine.fp", "Floating point", "choice", "fast", (("Fast", "fast"), ("Accurate (slower)", "accurate"))),
     S("system", "machine.hyperv", "Hyper-V features", "bool", True),
+    S("system", "machine.rtc", "Hardware clock", "choice", "utc", (("UTC", "utc"), ("Local time", "localtime"))),
     S("system", "machine.host_info", "Host CPU model", "bool", True),
     S("system", "machine.on_reset", "On guest reset", "choice", "", (("Default", ""), ("Restart", "restart"), ("Power off", "exit"))),
     S("system", "", "Advanced", "heading"),
@@ -475,7 +476,7 @@ class Vm:
     def fill_in(self, template: str) -> None:
         """A template sets values, but none that the user set."""
         filled, self.template = setup_lib.preset(template), template
-        new = {"machine.hyperv": filled.hyperv, "boot.uefi.legacy_video": filled.legacy_video,
+        new = {"machine.hyperv": filled.hyperv, "machine.rtc": filled.rtc, "boot.uefi.legacy_video": filled.legacy_video,
                "display.acceleration.neptune.enabled": filled.direct3d and bool(self.routes), "display.acceleration.neptune.backend": (self.routes or ["dxmt"])[0]}
         self.values.update({k: v for k, v in new.items() if k not in self.touched})
         root = next((d for d in self.disks() if d.kind == "disk"), None)

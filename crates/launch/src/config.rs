@@ -79,6 +79,8 @@ pub struct Config {
     pub host_info: bool,
     /// Hyper-V enlightenments (`machine.hyperv`, default on); off hides CPUID `0x40000000..=0x40000005` and Hyper-V MSRs.
     pub hyperv: bool,
+    /// The hardware clock runs on the Mac's local time (`machine.rtc = "localtime"`), as Windows reads it, not on UTC (`"utc"`, the default).
+    pub rtc_local: bool,
     /// The ACPI multiprocessor wakeup mailbox (`machine.mailbox`, default on): the other processors wait on it; off,
     /// they wait for INIT and a start-up IPI, as on a PC.
     pub mailbox: bool,
@@ -216,6 +218,7 @@ impl Config {
             tablet: false,
             host_info: true,
             hyperv: true,
+            rtc_local: false,
             mailbox: true,
             shadow_pool_pages: None,
             shared_code_mib: None,
@@ -415,6 +418,13 @@ fn disk_media(v: &str) -> Res<DiskMedia> {
         _ => Err(format!("unknown media {v:?}; expected disk or cdrom")),
     }
 }
+fn rtc_local(v: &str) -> Res<bool> {
+    match v {
+        "utc" => Ok(false),
+        "localtime" => Ok(true),
+        _ => Err(format!("unknown time base {v:?}; expected utc or localtime")),
+    }
+}
 
 // ---- the file ------------------------------------------------------------------------------------------------------
 
@@ -454,6 +464,7 @@ struct FMachine {
     tablet: Option<bool>,
     host_info: Option<bool>,
     hyperv: Option<bool>,
+    rtc: Option<String>,
     mailbox: Option<bool>,
     on_reset: Option<String>,
     shadow_pool_pages: Option<toml::Value>,
@@ -688,6 +699,9 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.tablet = m.tablet.unwrap_or(cfg.tablet);
         cfg.host_info = m.host_info.unwrap_or(cfg.host_info);
         cfg.hyperv = m.hyperv.unwrap_or(cfg.hyperv);
+        if let Some(v) = m.rtc {
+            cfg.rtc_local = rtc_local(&v).map_err(|e| format!("{who}: machine.rtc: {e}"))?;
+        }
         cfg.mailbox = m.mailbox.unwrap_or(cfg.mailbox);
         if let Some(v) = m.on_reset {
             cfg.on_reset = Some(OnReset::parse(&v).map_err(|e| format!("{who}: machine.on_reset: {e}"))?);
@@ -869,7 +883,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 48] = [
+pub const KEYS: [&str; 49] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -883,6 +897,7 @@ pub const KEYS: [&str; 48] = [
     "machine.tablet",
     "machine.host_info",
     "machine.hyperv",
+    "machine.rtc",
     "machine.mailbox",
     "machine.on_reset",
     "machine.shadow_pool_pages",
@@ -1022,6 +1037,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "machine.tablet" => cfg.tablet = boolish(text)?,
         "machine.host_info" => cfg.host_info = boolish(text)?,
         "machine.hyperv" => cfg.hyperv = boolish(text)?,
+        "machine.rtc" => cfg.rtc_local = rtc_local(text)?,
         "machine.mailbox" => cfg.mailbox = boolish(text)?,
         "machine.on_reset" => cfg.on_reset = Some(OnReset::parse(text)?),
         "machine.shadow_pool_pages" => cfg.shadow_pool_pages = Some(natemu::execution::parse_shadow_pool_pages(text)?),
@@ -1328,6 +1344,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
     boot.tablet = cfg.tablet;
     boot.host_info = cfg.host_info;
     boot.hyperv = cfg.hyperv;
+    boot.rtc_local = cfg.rtc_local;
     boot.legacy_video = cfg.uefi_legacy_video;
     boot.mailbox = cfg.mailbox;
     if let Some(pages) = cfg.shadow_pool_pages {

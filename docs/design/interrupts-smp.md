@@ -21,7 +21,7 @@ code is the evidence; this page names where to look.
   `execution::post` and the target's doorbell; the EOI of a level-triggered vector comes back as the EOI broadcast.
 - **Timers and sources:** [`pit.rs`](../../crates/host/src/pit.rs) (8254, IRQ0), [`rtc.rs`](../../crates/host/src/rtc.rs) (MC146818, IRQ8),
   [`pm.rs`](../../crates/host/src/pm.rs) (ACPI PM timer, SCI on IRQ9). All are timed from the virtual clock, and lost-tick
-  policy is QEMU's (PIT reinjects, RTC discards). An asynchronous source holds an `Irqs::busy` guard while it may still
+  policy is QEMU's (PIT reinjects, RTC discards). The RTC starts at the Mac's UTC time, or its local time with `machine.rtc = "localtime"`, which the Windows templates write. An asynchronous source holds an `Irqs::busy` guard while it may still
   fire, so the run's end rule does not stop halted vCPUs under it.
 - **Hyper-V enlightenments:** [`crates/runtime/src/execution/hv.rs`](../../crates/runtime/src/execution/hv.rs) handles
   Hyper-V SynIC/synthetic timers (including Direct Mode) armed against `lapic::effective_deadline`, `VP_ASSIST_PAGE`

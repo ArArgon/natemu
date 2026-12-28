@@ -607,6 +607,7 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(cfg["display"], {"device": "virtio-gpu", "acceleration": {"neptune": {"enabled": True, "backend": "dxmt"}}})
         self.assertTrue(cfg["machine"]["tablet"])
         self.assertNotIn("hyperv", cfg["machine"])
+        self.assertEqual(cfg["machine"]["rtc"], "localtime")
         for text in ("virtio-win-guest-tools.exe", "install.cmd", "Direct3D 9 programs do not work", "test-signing", setup_lib.TRUST_NOTE):
             self.assertIn(text, out)
         _, cfg, out = self.vm("w2", "--os", "windows", "--direct3d", "d3dmetal", "--driver-iso", "none", "--no-3d-disc", "--disk-size", "80G", "--disk-bus", "virtio")
@@ -712,7 +713,7 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual((self.ws / "vms/i/disk.raw").stat().st_size, 64 << 30)
         for cfg, ids, text in ((existing, ["drivers", "natemu3d", "root"], printed), (installed, ["iso", "drivers", "natemu3d", "root"], out)):
             self.assertEqual([d["id"] for d in cfg["disk"]], ids)
-            self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["legacy_video"], cfg["machine"]["hyperv"]), ("sata", True, False))
+            self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["legacy_video"], cfg["machine"]["hyperv"], cfg["machine"]["rtc"]), ("sata", True, False, "localtime"))
             self.assertEqual(cfg["display"]["acceleration"], {"neptune": {"enabled": True, "backend": "dxmt"}})
             self.assertIn("install.cmd", text)
         self.assertNotIn("legacy_video", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
@@ -722,6 +723,7 @@ class WindowsTests(unittest.TestCase):
         _, cfg, _ = self.vm("l", "--3d")
         self.assertEqual([d["id"] for d in cfg["disk"]], ["iso", "root"])
         self.assertNotIn("bus", cfg["disk"][1])
+        self.assertNotIn("rtc", cfg["machine"], "UTC")
         self.assertEqual((self.ws / "vms/l/disk.raw").stat().st_size, 20 << 30)
         self.assertEqual(cfg["display"]["acceleration"], {"venus": {"enabled": True}})
 

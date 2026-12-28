@@ -210,9 +210,9 @@ class VmFileTests(unittest.TestCase):
         labels = [s.label for d in vm.devices for s in vm.shown_settings(d)]
         vm.set(disk, "new.size", "33G")
         vm.fill_in("windows7")
-        self.assertEqual((vm.get(disk, "new.size"), vm.get(disk, "disk.bus"), vm.get(system, "machine.hyperv"), vm.values["boot.uefi.legacy_video"]), ("33G", "sata", False, True))
+        self.assertEqual((vm.get(disk, "new.size"), vm.get(disk, "disk.bus"), vm.get(system, "machine.hyperv"), vm.values["boot.uefi.legacy_video"], vm.get(system, "machine.rtc")), ("33G", "sata", False, True, "localtime"))
         vm.fill_in("linux")
-        self.assertEqual((vm.get(disk, "disk.bus"), vm.get(system, "machine.hyperv"), [d.disc for d in vm.devices if d.kind == "cd"]), ("virtio", True, [""]))
+        self.assertEqual((vm.get(disk, "disk.bus"), vm.get(system, "machine.hyperv"), vm.get(system, "machine.rtc"), [d.disc for d in vm.devices if d.kind == "cd"]), ("virtio", True, "utc", [""]))
         self.assertEqual(labels, [s.label for d in vm.devices for s in vm.shown_settings(d)], "the same settings for every template")
 
     def test_the_window_has_every_setting_of_natemu(self):

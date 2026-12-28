@@ -2,7 +2,7 @@
 //! the `pc` machine's: base year 2000 so the century byte at 32H counts, lost-tick policy `discard`), timed from V.
 //!
 //! **Time.** The clock starts at the host's UTC time at VM creation (whole seconds, QEMU's `rtc_set_date_from_host`
-//! with `-rtc base=utc`) and advances with V: its nanoseconds are `scale(V, 1e9, CNTFRQ)` and the periodic interrupt's
+//! with `-rtc base=utc`), or at its local time (`machine.rtc = "localtime"`, QEMU's `base=localtime`), and advances with V: its nanoseconds are `scale(V, 1e9, CNTFRQ)` and the periodic interrupt's
 //! 32,768 Hz divider chain is `scale(V, 32768, CNTFRQ)`, exactly (QEMU computes both from its ns clock). Every register
 //! rule is QEMU's: time and date registers in BCD or binary (B.DM) and 12/24-hour (B.24H) from `gmtime` of the seconds
 //! count; SET stops updates; the divider bits (A.6:4) 110/111 hold the dividers in reset, and leaving reset starts the
@@ -85,6 +85,16 @@ fn mktimegm(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i
         + sec
 }
 
+/// Seconds the host's time zone is ahead of UTC at time `t`.
+fn utc_offset(t: i64) -> i64 {
+    // SAFETY: a plain C struct, all of whose bytes may be zero, filled by the call; a null answer leaves offset 0.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm.tm_gmtoff
+    }
+}
+
 impl Rtc {
     fn publish(&self) {
         if let Some(p) = &self.ports {
@@ -99,7 +109,7 @@ impl Rtc {
         }
     }
     /// At VM creation: QEMU's realize values (A 26H, B 02H, C 0, D 80H) and the host's time.
-    pub(crate) fn new(irqs: &Irqs, frequency: u64, reinject: bool) -> Self {
+    pub(crate) fn new(irqs: &Irqs, frequency: u64, reinject: bool, local: bool) -> Self {
         let mut r = Self {
             cmos: [0; 128],
             index: 0,
@@ -122,6 +132,7 @@ impl Rtc {
         let host = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
+        let host = if local { host + utc_offset(host) } else { host };
         (r.base, r.last_update) = (host, r.ns());
         r.set_cmos(host);
         r.check_update_timer();
@@ -602,5 +613,22 @@ mod tests {
         // 2025-10-29 23:59:59 UTC, a Wednesday; 2000-02-29, a Tuesday (Python's datetime).
         assert_eq!(gmtime(1_761_782_399), (2025, 10, 29, 23, 59, 59, 3));
         assert_eq!(gmtime(951_782_400), (2000, 2, 29, 0, 0, 0, 2));
+    }
+    /// The clock starts at UTC, or at the host's local time when asked (each unit test is a process of its own: its TZ is this test's).
+    #[test]
+    fn starts_at_utc_or_local_time() {
+        // SAFETY: before any other thread of this process reads the environment.
+        unsafe { std::env::set_var("TZ", "Asia/Kolkata") };
+        let memory = std::sync::Arc::new(crate::memory::Memory::with_size(4096).unwrap());
+        let uart = std::sync::Arc::new(std::sync::Mutex::new(crate::uart::Uart::new()));
+        let mut devices = crate::devices::Devices::new(1 << 30);
+        let irqs = crate::irq::install(&mut devices, &memory, 0, &uart).unwrap();
+        let ahead = |local| {
+            let clock = Rtc::new(&irqs, clock::frequency(), false, local).get_time();
+            let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            clock - utc
+        };
+        assert!((-2..=0).contains(&ahead(false)));
+        assert!((19798..=19800).contains(&ahead(true)), "5 h 30 min ahead");
     }
 }

@@ -284,13 +284,14 @@ impl Board {
 /// L4b: puts the board's timed devices on `devices`, wired into `irqs`: the PIT at ports 40H-43H and 61H, the RTC at
 /// 70H-71H, the UART at COM1, the ACPI PM block at B000H-B00BH and its reset register at B040H (`boot::acpi::platform`). Each runs on its
 /// own [`Timer`] thread, joined when `devices` drops. Port 64H is the PM device's reset-only register (`pm`) unless `ps2`:
-/// the 8042 then takes it (`crate::ps2::install`, after this).
+/// the 8042 then takes it (`crate::ps2::install`, after this). `rtc_local`: the RTC's time base (`rtc`).
 pub fn install(
     devices: &mut crate::devices::Devices,
     irqs: &crate::irq::Irqs,
     lost: LostTicks,
     uart: &Arc<Mutex<crate::uart::Uart>>,
     ps2: bool,
+    rtc_local: bool,
 ) -> crate::Result<Board> {
     use crate::boot::acpi::platform as p;
     use crate::devices::{At, Shared};
@@ -302,7 +303,7 @@ pub fn install(
     let pit: Shared = Arc::new(Mutex::new(pit));
     devices.register_ports(0x40, 4, pit.clone())?;
     devices.register_ports(0x61, 1, Arc::new(Mutex::new(At(pit, crate::pit::PORT_61))))?;
-    let r = crate::rtc::Rtc::new(irqs, f, lost.rtc);
+    let r = crate::rtc::Rtc::new(irqs, f, lost.rtc, rtc_local);
     let rtc_stats = r.stats.clone();
     let rtc = Timer::new(r, "rtc");
     timers.push(rtc.halter());

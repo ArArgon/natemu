@@ -899,7 +899,7 @@ mod tests {
         let uart = Arc::new(Mutex::new(crate::uart::Uart::new()));
         let mut devices = Devices::new(1 << 30);
         let irqs = crate::irq::install(&mut devices, &memory, 0, &uart).unwrap();
-        let board = crate::clock::install(&mut devices, &irqs, crate::clock::LostTicks::DEFAULT, &uart, false).unwrap();
+        let board = crate::clock::install(&mut devices, &irqs, crate::clock::LostTicks::DEFAULT, &uart, false, false).unwrap();
         assert_eq!(devices.port(0, COMMAND_PORT, 1, None), Ok(0xff), "no controller");
         assert_eq!(devices.port(0, DATA_PORT, 1, None), Ok(0xff));
         assert_eq!(devices.port(0, COMMAND_PORT, 1, Some(0x20)), Ok(0));
@@ -910,7 +910,7 @@ mod tests {
         board.stop();
         let mut devices = Devices::new(1 << 30);
         let irqs = crate::irq::install(&mut devices, &memory, 0, &uart).unwrap();
-        let board = crate::clock::install(&mut devices, &irqs, crate::clock::LostTicks::DEFAULT, &uart, true).unwrap();
+        let board = crate::clock::install(&mut devices, &irqs, crate::clock::LostTicks::DEFAULT, &uart, true, false).unwrap();
         assert_eq!(devices.port(0, COMMAND_PORT, 1, None), Ok(0xff), "64H unassigned until the 8042 is installed");
         install(&mut devices, &irqs).unwrap();
         assert_eq!(devices.port(0, COMMAND_PORT, 1, None), Ok(0x14), "the 8042's status: system flag, unlocked");

@@ -302,6 +302,20 @@ fn disk_bus_and_media_defaults_overrides_and_validation() {
 }
 
 #[test]
+fn machine_rtc_default_toml_and_set() {
+    let mut c = Config::new(None);
+    assert!(!c.rtc_local);
+    sets(&mut c, &["machine.rtc=localtime"]).unwrap();
+    assert!(c.rtc_local);
+    let mut parsed = file("[machine]\nrtc = \"localtime\"\n").1.unwrap();
+    assert!(parsed.rtc_local);
+    sets(&mut parsed, &["machine.rtc=utc"]).unwrap();
+    assert!(!parsed.rtc_local);
+    let e = file("[machine]\nrtc = \"local\"\n").1.unwrap_err();
+    assert!(e.contains("machine.rtc") && e.contains("utc or localtime"), "{e}");
+}
+
+#[test]
 fn machine_hyperv_default_toml_and_set() {
     let mut c = Config::new(None);
     assert!(c.hyperv);

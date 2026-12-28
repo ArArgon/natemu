@@ -98,6 +98,8 @@ the template "Windows 10" in the window of `tools/workspace vm` fills in the sam
   `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`; the tool copies it into the workspace. After the installation, run `virtio-win-guest-tools.exe` on
   that disc in Windows. `--driver-iso none` leaves the disc out. When the file is not chosen or no longer there, the tool makes the VM without it
   and says what to add to `vm.toml` later.
+- "Hardware clock" set to local time (`rtc = "localtime"` under `[machine]`), because Windows reads the PC's clock so. In a VM made before December 27, 2026 the clock in
+  Windows is off by the time zone: choose "Local time" at "Hardware clock" under System in `tools/workspace vm`.
 - With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
   `dxmt` and `d3dmetal`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
   is left turned off in `vm.toml`; the build that makes it turns it on.

@@ -1789,6 +1789,7 @@ def _write_uefi_vm(
     fp_mode: str,
     hyperv: bool = True,
     legacy_video: bool = False,
+    rtc: str = "utc",
 ) -> Path:
     lines = [
         f"# {clean}: {header_comment}. Relative paths resolve from this file's folder.",
@@ -1801,6 +1802,8 @@ def _write_uefi_vm(
         lines.append("tablet = true")
     if not hyperv:
         lines.append("hyperv = false")
+    if rtc != "utc":
+        lines.append(f"rtc = {json.dumps(rtc)}            # Windows reads the hardware clock as local time")
     if fp_mode == "accurate":
         lines.extend(["", "[engine]", 'fp = "accurate"'])
 
@@ -1871,10 +1874,11 @@ class Preset(NamedTuple):
     legacy_video: bool = False
     virtio_disc: bool = False
     direct3d: bool = False     # the first route the workspace has
+    rtc: str = "utc"
 
 
-PRESETS = {"linux": Preset(), "windows": Preset("64G", "sata", virtio_disc=True, direct3d=True),
-           "windows7": Preset("64G", "sata", hyperv=False, legacy_video=True, virtio_disc=True, direct3d=True)}
+PRESETS = {"linux": Preset(), "windows": Preset("64G", "sata", virtio_disc=True, direct3d=True, rtc="localtime"),
+           "windows7": Preset("64G", "sata", hyperv=False, legacy_video=True, virtio_disc=True, direct3d=True, rtc="localtime")}
 
 
 SYSTEMS = tuple(PRESETS)
@@ -2040,6 +2044,7 @@ def create_iso_vm(
         fp_mode=fp_mode,
         hyperv=filled.hyperv if hyperv is None else hyperv,
         legacy_video=filled.legacy_video if legacy_video is None else legacy_video,
+        rtc=filled.rtc,
     )
 
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
@@ -2155,6 +2160,7 @@ def create_disk_vm(
         fp_mode=fp_mode,
         hyperv=filled.hyperv if hyperv is None else hyperv,
         legacy_video=filled.legacy_video if legacy_video is None else legacy_video,
+        rtc=filled.rtc,
     )
 
     print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
@@ -2178,6 +2184,7 @@ ram = "4G"
 vcpus = 4
 # tablet = true                                                # virtio absolute pointer (no mouse capture)
 # hyperv = false                                               # disable Hyper-V enlightenments
+# rtc = "localtime"                                            # hardware clock in local time, for Windows (default: "utc")
 # transport = {{ disk = "mmio", nic = "mmio", rng = "mmio" }}    # kernel boot only; UEFI uses PCI
 
 # [engine]

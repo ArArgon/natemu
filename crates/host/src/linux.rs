@@ -697,6 +697,8 @@ pub struct Boot {
     /// `CPUID.1.ECX[31]`, synthetic MSRs (`0x40000000..=0x4000ffff`), and `ud2; ret` hypercalls. Off hides them for
     /// legacy guests whose UEFI HAL misbehaves under `"Hv#1"` (e.g. Windows 7 UEFI SMP).
     pub hyperv: bool,
+    /// The RTC starts at the host's local time (`machine.rtc = "localtime"`) instead of UTC (default): [`crate::rtc`].
+    pub rtc_local: bool,
     /// The display (`[display] device = "bochs"`, [`crate::display`]): QEMU's `bochs-display` as function 0 of the lowest
     /// PCI slot still free (after the test functions), no INTx line; BAR0 its framebuffer of `vram_mib` MiB of mapped
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
@@ -770,6 +772,7 @@ impl Boot {
             host_info: false,
             tablet: false,
             hyperv: true,
+            rtc_local: false,
             display: None,
             audio: false,
             profile: None,
@@ -1072,7 +1075,7 @@ impl Boot {
         // L4a: the I/O APIC, the 8259 pair and their wires.
         let irqs = crate::irq::install(&mut devices, &backing.memory, self.vcpus, &uart)?;
         // L4b: the PIT and port 61H, the RTC, the ACPI PM block and reset register (and port 64H without the 8042).
-        let board = clock::install(&mut devices, &irqs, lost, &uart, self.ps2)?;
+        let board = clock::install(&mut devices, &irqs, lost, &uart, self.ps2, self.rtc_local)?;
         // Beside the PM block: the pvpanic device (`Boot::pvpanic`) and the 8042 (`Boot::ps2`).
         let pvpanic = self
             .pvpanic
