@@ -1206,6 +1206,13 @@ impl Boot {
                                 vga,
                             )?;
                         }
+                        if let Some(ports) = d.dispi_ports() {
+                            devices.register_ports(
+                                crate::display::DISPI_PORT_BASE,
+                                crate::display::DISPI_PORT_COUNT,
+                                ports,
+                            )?;
+                        }
                         d
                     }
                 };

@@ -101,7 +101,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[boot.uefi]` | `image` | none | UEFI firmware (OVMF) in one file, `OVMF.fd` (`--uefi FILE`; [below](#booting-through-uefi)) |
 | | `code`, `vars` | none | The same firmware as its two files, `OVMF_CODE.fd` and `OVMF_VARS.fd` (`--uefi CODE,VARS`); give `image`, or these two |
 | | `nvram` | none | The VM's variables file, which natemu creates on first use and saves whenever it stops the machine ([below](#booting-through-uefi)); none: the variables live in memory only |
-| | `legacy_video` | `false` | `true` provides the old video BIOS call, which 64-bit Windows 7 needs to start ([below](#booting-through-uefi)) |
+| | `legacy_video` | `false` | `true` provides the old video BIOS call, which 64-bit Windows 7 and Vista need to start ([below](#booting-through-uefi)) |
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
@@ -240,7 +240,9 @@ it with `--set boot.uefi.nvram=FILE`.
 **The old video BIOS call.** Windows 7 sets its first picture with a call of the old PC BIOS, which this firmware does not have, and
 stops at "Starting Windows"; with newer firmware its boot manager stops before that, with the error 0xc0000225.
 `legacy_video = true` gives the firmware a small program that natemu brings along and that provides the call at every start
-of the machine, before Windows' own boot manager runs. Nothing on the disk is changed. Windows 7 also needs
+of the machine, before Windows' own boot manager runs. Nothing on the disk is changed. It offers the sizes 1024 x 768, 800 x 600 and 640 x 480
+with `[display] device = "virtio-gpu"` (1024 x 768 alone with `"bochs"`); both systems start in 800 x 600. Vista's Setup needs `virtio-gpu`: without
+800 x 600 it runs but its picture never appears. Windows 7 also needs
 `hyperv = false` under `[machine]`; this setting does not change that one. The VM needs a [display](#a-display). COM1 shows
 `natemu: the old video BIOS call is ready`, or what is missing. Leave the setting out for a system that starts without it.
 A launch that does not start through UEFI is refused with it.

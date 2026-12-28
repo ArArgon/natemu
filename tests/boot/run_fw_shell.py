@@ -165,11 +165,11 @@ def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> li
 HELPER = 'natemu: the old video BIOS call is ready'
 
 
-def check_low_memory(debug: str, serial: str, notes: dict, legacy_video: bool) -> list:
-    """What `dmem` and `memmap` showed after each start of the machine, with and without `boot.uefi.legacy_video`."""
+def check_low_memory(debug: str, serial: str, notes: dict, legacy_video: bool, ports: bool) -> list:
+    """What `dmem` and `memmap` showed after each start of the machine, with and without `boot.uefi.legacy_video` (`ports`: int10.differences)."""
     d, slots = [], DISPLAY.findall(debug)
     bar0 = [int(m.group(1), 16) for l in debug.splitlines() if slots and f'Owner = PCI [{slots[0]}:10]' in l and (m := BAR_BASE.search(l))]
-    for i, text in enumerate(notes['low_memory'], 1): d += [f'start {i}: {x}' for x in int10.differences(text, legacy_video, bar0[-1] if bar0 else None)]
+    for i, text in enumerate(notes['low_memory'], 1): d += [f'start {i}: {x}' for x in int10.differences(text, legacy_video, bar0[-1] if bar0 else None, ports)]
     starts = len(notes['low_memory'])
     if (n := serial.count(HELPER)) != starts * legacy_video: d.append(f'COM1 shows {HELPER!r} {n} times in {starts} starts')
     if legacy_video and HELPER in serial and serial.index(HELPER) > serial.find(PROMPT): d.append('the helper ran after a boot option')
@@ -177,7 +177,8 @@ def check_low_memory(debug: str, serial: str, notes: dict, legacy_video: bool) -
 
 
 def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '',
-          window: tuple = window64(3 * GIB), high_bar: bool = False, legacy_video: bool = False) -> list:
+          window: tuple = window64(3 * GIB), high_bar: bool = False, legacy_video: bool = False,
+          ports: bool = False) -> list:
     """Differences from the pass (empty: pass)."""
     d = []
     snap = notes.get('snapshot')
@@ -186,7 +187,7 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
     for cmd in ('ver', 'time', 'date'):
         if (notes.get(cmd) or {}).get('by') != 'ps2' and PROMPT in serial: d.append(f'`{cmd}` typed on the PS/2 keyboard: {notes.get(cmd)!r}')
     d += check_window64(debug, window, high_bar, stderr)
-    if 'low_memory' in notes: d += check_low_memory(debug, serial, notes, legacy_video)
+    if 'low_memory' in notes: d += check_low_memory(debug, serial, notes, legacy_video, ports)
     if BDS not in debug: d.append(f'the debug log never reached BDS (no {BDS} line); its last line: {debug.strip().splitlines()[-1:]}')
     if end == 'reset':
         # The machine started again in the same process: one natemu, two boot managers and two prompts on COM1, the debug
@@ -458,7 +459,7 @@ class FwShell(testkit_driver.Driver):
         stderr = (out / 'stderr.log').read_text(errors='replace')
         last = (stderr.strip().splitlines() or [''])[-1]
         diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar,
-                      lf.get('boot.uefi.legacy_video', False))
+                      lf.get('boot.uefi.legacy_video', False), lf.get('display.device') == 'virtio-gpu')
         if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
             diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
         notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),

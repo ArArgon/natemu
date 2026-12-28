@@ -170,7 +170,7 @@ even when every other device is MMIO.
 **virtio-gpu** (`display/virtio_gpu.rs`, `[display] device = "virtio-gpu"`): QEMU's `virtio-vga` shape, one composite
 function 1AF4:1050, class VGA (030000H), revision 1. BAR0 is the Bochs fallback framebuffer (`vram_mib`, default 16) and
 BAR2 its registers, as above, plus the legacy IBM VGA register file (`display/vga.rs`) on I/O ports `0x3B0..=0x3DF` and
-BAR2 `0x400..0x420` (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
+BAR2 `0x400..0x420`, and the Bochs registers also on QEMU's ports `0x1CE..=0x1D0` (index, data; the legacy video helper sets the size there) (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
 fallback), so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
 BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line.
 With 3D on (4096 MiB) or `debug.display.memory_window_mib` (a power of two up to 8192) BAR4-5 is instead a live window, named
