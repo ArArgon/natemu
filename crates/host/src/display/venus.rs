@@ -494,6 +494,15 @@ impl Venus {
     }
     /// The error reply for a refused command, and its line in the log.
     pub fn refused(&self, header: &[u8], Refusal(kind, why): &Refusal) -> Vec<u8> {
+        // Windows' driver ends contexts, mappings and attachments that are not there, in normal use.
+        let ends_nothing = [
+            (kind::CTX_DESTROY, kind::ERR_INVALID_CONTEXT_ID),
+            (kind::UNMAP_BLOB, cmd::ERR_INVALID_RESOURCE_ID),
+            (kind::CTX_DETACH, cmd::ERR_INVALID_RESOURCE_ID),
+        ];
+        if !self.log && ends_nothing.contains(&(u32_at(header, 0), *kind)) {
+            return answer_header(header, *kind);
+        }
         let n = self.refusals.fetch_add(1, Relaxed);
         if n < MAX_REFUSALS {
             let (command, context) = (u32_at(header, 0), u32_at(header, 16));
@@ -555,6 +564,12 @@ impl Venus {
     /// What the render server and its workers read from their environment. An inherited variable never takes the place of one of these.
     fn variables(&self) -> Vec<(&'static str, std::ffi::OsString)> {
         let mut own = vec![("RENDER_SERVER_EXEC_PATH", self.found.server().into())];
+        // DXMT and MoltenVK write a line for each thing an application does that they note; errors only, unless the log is asked for.
+        if self.log {
+            own.push(("VIRGL_LOG_LEVEL", "debug".into()));
+        } else {
+            own.extend([("DXMT_LOG_LEVEL", "error".into()), ("MVK_CONFIG_LOG_LEVEL", "1".into())]);
+        }
         if let Some(driver) = self.found.driver {
             let driver = self.found.folder.join("drivers").join(driver);
             own.extend([
@@ -1663,6 +1678,25 @@ mod tests {
         for k in ["NPT_D3D11_LIBRARY_PATH", "NPT_DXGI_LIBRARY_PATH", "NPT_D3D12_LIBRARY_PATH"] {
             assert_eq!(v(k).as_deref(), Some("neptune/dxmt/libdxmt-native.dylib"));
         }
+        // Without the log, errors only.
+        assert_eq!((v("DXMT_LOG_LEVEL").as_deref(), v("MVK_CONFIG_LOG_LEVEL").as_deref(), v("VIRGL_LOG_LEVEL")), (Some("error"), Some("1"), None));
+    }
+    /// Windows' driver ends contexts, mappings and attachments that are not there: refused, but no line in the terminal. Other refusals have theirs.
+    #[test]
+    fn ending_what_is_not_there_is_not_logged() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        let venus = &s.venus;
+        for (command, kind) in [
+            (kind::CTX_DESTROY, kind::ERR_INVALID_CONTEXT_ID),
+            (kind::UNMAP_BLOB, cmd::ERR_INVALID_RESOURCE_ID),
+            (kind::CTX_DETACH, cmd::ERR_INVALID_RESOURCE_ID),
+        ] {
+            let reply = venus.refused(&request(command, 9, &[7, 0]), &Refusal(kind, "none".into()));
+            assert_eq!((u32_at(&reply, 0), venus.refusals.load(Relaxed)), (kind, 0));
+        }
+        venus.refused(&request(kind::SUBMIT, 9, &[0, 0]), &Refusal(kind::ERR_INVALID_CONTEXT_ID, "none".into()));
+        assert_eq!(venus.refusals.load(Relaxed), 1);
     }
     #[test]
     fn a_blob_s_picture_must_lie_inside_it() {

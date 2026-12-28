@@ -182,7 +182,8 @@ uses it.
 Anything missing refuses the launch, never a run without 3D. `renderer.pins` holds the sources' commits; natemu has it inside,
 `tools/renderer` builds from it, and a folder with a different copy is refused. `testkit/artifacts.py` puts the folder together from virglrenderer
 (`build.sh`), KosmicKrisp with the Vulkan loader (`kosmickrisp.sh`), MoltenVK's release and the pins. A guest that does not use 3D
-keeps its 2D display.
+keeps its 2D display. DXMT and MoltenVK write errors only, and a guest's end of a context, mapping or attachment that
+is not there (Windows' driver does that all the time) is refused without a line; `debug.display.venus_log` brings all of it back.
 The same virglrenderer build also has Neptune, Direct3D for Windows guests, on what `lib/renderer/neptune` holds: `dxmt/` (`tools/renderer/dxmt.sh`: the
 DXMT library, LGPL and so never linked into natemu) and `d3dmetal/` (`tools/renderer/d3dmetal.sh`: Apple's D3DMetal.framework, 3.0 or later, unchanged, which
 `tools/workspace` takes from the disk image that the user downloaded, UTM's connector to it, and a render server for both processors, since D3DMetal 3.0 is Intel code and runs under Rosetta). Each script
