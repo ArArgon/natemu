@@ -4,6 +4,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
+use std::collections::HashSet;
 use std::{io, result};
 
 use libc::EINVAL;
@@ -92,6 +93,9 @@ pub(super) struct RefCount {
     block_offsets: ClusterOffsets,
     refcount_table_offset: u64,
     refblock_cache: CacheMap<VecCache<u64>>,
+    /// natemu: the blocks moved since the last `flush_table()`. The table on disk still points at their old
+    /// clusters, so they change in place, also after leaving the cache and coming back.
+    moved: HashSet<usize>,
     refcount_block_entries: u64, // number of refcounts in a cluster.
     cluster_size: u64,
     max_valid_cluster_offset: u64,
@@ -140,6 +144,7 @@ impl RefCount {
             ref_table,
             refcount_table_offset,
             refblock_cache: CacheMap::new(CACHED_BLOCKS),
+            moved: HashSet::new(),
             refcount_block_entries,
             cluster_size,
             max_valid_cluster_offset,
@@ -169,6 +174,10 @@ impl RefCount {
     }
 
     fn set_block_addr(&mut self, index: usize, addr: u64) {
+        if self.ref_table[index] == addr {
+            return; // a block read into the cache
+        }
+        self.moved.insert(index);
         self.block_offsets.replace(self.ref_table[index], addr);
         self.ref_table[index] = addr;
     }
@@ -245,7 +254,9 @@ impl RefCount {
         }
 
         // Unwrap is safe here as the entry was filled directly above.
-        let dropped_cluster = if self.refblock_cache.get(table_index).unwrap().dirty() {
+        let dropped_cluster = if self.refblock_cache.get(table_index).unwrap().dirty()
+            || self.moved.contains(&table_index)
+        {
             None
         } else {
             // Free the previously used block and use a new one. Writing modified counts to new
@@ -290,6 +301,7 @@ impl RefCount {
             raw_file
                 .write_pointer_table_direct(self.refcount_table_offset, self.ref_table.iter())?;
             self.ref_table.mark_clean();
+            self.moved.clear();
             Ok(true)
         } else {
             Ok(false)

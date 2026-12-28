@@ -1459,13 +1459,15 @@ impl QcowState {
     }
 
     /// Sets the refcount for a cluster. Returns freed cluster addresses.
+    /// natemu: a refcount block that moves for it changes the counts of its old and new cluster, which can move
+    /// further blocks: a list, not upstream's recursion, which could go as deep as the image has blocks.
     fn set_cluster_refcount(&mut self, address: u64, refcount: u64) -> io::Result<Vec<u64>> {
-        let mut added_clusters = Vec::new();
         let mut unref_clusters = Vec::new();
-        let mut refcount_set = false;
         let mut new_cluster = None;
+        let mut added = None;
+        let mut pending = vec![(address, refcount)];
 
-        while !refcount_set {
+        while let Some(&(address, refcount)) = pending.last() {
             match self.refcounts.set_cluster_refcount(
                 &mut self.raw_file,
                 address,
@@ -1473,14 +1475,15 @@ impl QcowState {
                 new_cluster.take(),
                 MetadataLayout::new(&self.header, &self.l2_offsets),
             ) {
-                Ok(None) => {
-                    refcount_set = true;
-                }
-                Ok(Some(freed_cluster)) => {
-                    let mut freed = self.set_cluster_refcount(freed_cluster, 0)?;
-                    unref_clusters.push(freed_cluster);
-                    unref_clusters.append(&mut freed);
-                    refcount_set = true;
+                Ok(freed) => {
+                    pending.pop();
+                    if let Some(addr) = added.take() {
+                        pending.push((addr, 1));
+                    }
+                    if let Some(addr) = freed {
+                        pending.push((addr, 0));
+                        unref_clusters.push(addr);
+                    }
                 }
                 Err(refcount::Error::EvictingRefCounts(e)) => {
                     self.table_write_failed = true;
@@ -1498,7 +1501,7 @@ impl QcowState {
                 }
                 Err(refcount::Error::NeedNewCluster) => {
                     let addr = self.get_new_cluster(None)?;
-                    added_clusters.push(addr);
+                    added = Some(addr);
                     new_cluster = Some((
                         addr,
                         VecCache::new(self.refcounts.refcounts_per_block() as usize),
@@ -1520,10 +1523,6 @@ impl QcowState {
             }
         }
 
-        for addr in added_clusters {
-            let mut freed = self.set_cluster_refcount(addr, 1)?;
-            unref_clusters.append(&mut freed);
-        }
         Ok(unref_clusters)
     }
 

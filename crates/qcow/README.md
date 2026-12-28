@@ -69,10 +69,7 @@ uncompressed one, so an image keeps its type in the header and stays valid.
   (`deallocate_compressed_cluster`), so the read still finds it. The write itself decompresses under
   the table lock.
 - Limit: an image that holds compressed clusters is refused for writing if it can grow past what its
-  refcount table covers or, with clusters below 64 KiB, to more refcount blocks than the block cache
-  holds (50) (`compressed_outgrows`). Past 50 blocks scattered discards leak clusters and recurse in
-  `set_cluster_refcount`, also at 64 KiB clusters and without compression (an open defect); small clusters
-  reach that soonest and recurse deepest, until the stack overflows.
+  refcount table covers (`compressed_outgrows`).
 
 ## Review fixes (after vendoring)
 
@@ -80,6 +77,11 @@ uncompressed one, so an image keeps its type in the header and stays valid.
   other errors propagate. `offset + length` is checked and must fit `off_t`.
 - No file-handle duplication per deallocate: `ImageFile` punch/zero methods take `&self`, and the
   panicking `Clone` impls (`ImageFile`, `QcowRawFile`) are gone; `try_clone` returns `io::Result`.
+- A refcount block moves to a new cluster at most once between two flushes (`RefCount::moved`). Upstream moved
+  it again each time it came back from the block cache (50 blocks), which with scattered discards over more
+  blocks than that (100 GB of file at 64 KiB clusters) was slow and leaked clusters. Until the refcount table
+  is written, the table on disk points at the block's old cluster, so the new one may change in place.
+  `set_cluster_refcount` keeps a list of the counts still to change instead of recursing from block to block.
 - Licence header references point at `LICENSES/BSD-3-Clause.txt`.
 
 ## Write order, dirty bit and backing files (the facade step)
@@ -117,7 +119,7 @@ working directory. A symlinked image resolves against the link's directory, unli
 
 ## Tests
 
-`cargo test -p natemu-qcow`: 148 pass, 0 fail (macOS aarch64).
+`cargo test -p natemu-qcow`: 149 pass, 0 fail (macOS aarch64).
 
 Upstream tests changed or not run:
 
@@ -127,7 +129,7 @@ Upstream tests changed or not run:
 - Removed: `raw_backing_file_uses_direct_io` (O_DIRECT is gone); upstream `aligned_file`, `sparse`
   and `block/src/lib.rs` tests; the 8 `mod.rs` engine tests (4 re-written without the engine).
 - Added (natemu): `common.rs` (5, compressed clusters), `file.rs` (2), `metadata.rs` (1, corrupt bit), `lib.rs` (4 backing-file and zero-over-backing tests that stand in
-  for part of the dropped engine tests).
+  for part of the dropped engine tests, 1 of scattered discards past the refcount block cache).
 - Not ported: the 65 engine_sync tests. The behaviours they covered are rebuilt as facade tests in
   `crates/host/src/disk/qcow_tests.rs` (free-list reuse, out-of-bounds L2 entries, failed punch,
   stale punch vs a new L2, backing reads past the end, relative and missing backing names, a

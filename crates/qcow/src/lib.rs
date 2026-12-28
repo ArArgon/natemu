@@ -629,4 +629,103 @@ mod tests {
         let f2 = overlay_in(&dir, "o2.qcow2", 4 * CL, &bpath, ImageType::Qcow2);
         assert!(QcowDisk::new(f2, false, true).is_err());
     }
+
+    /// The clusters of the closed `image` whose refcount is not the number of references to them, as (cluster, count,
+    /// references): empty when nothing leaked and nothing is used without a count. No compressed clusters.
+    fn wrong_refcounts(image: &[u8]) -> Vec<(u64, u16, u16)> {
+        let be64 = |at: u64| u64::from_be_bytes(image[at as usize..][..8].try_into().unwrap());
+        let be32 = |at: u64| u32::from_be_bytes(image[at as usize..][..4].try_into().unwrap());
+        let cluster = 1u64 << be32(20);
+        let (l1_size, l1, table, table_clusters) = (be32(36), be64(40), be64(48), be32(56));
+        assert_eq!(be32(96), 4, "16-bit refcounts");
+        let mut references = std::collections::HashMap::<u64, u16>::new();
+        let mut refer = |at: u64, len: u64| {
+            for c in at / cluster..(at + len).div_ceil(cluster) {
+                *references.entry(c).or_default() += 1;
+            }
+        };
+        refer(0, cluster);
+        refer(l1, u64::from(l1_size) * 8);
+        refer(table, u64::from(table_clusters) * cluster);
+        let pointers = |at: u64, n: u64| {
+            (0..n)
+                .map(move |i| be64(at + i * 8) & util::L1_TABLE_OFFSET_MASK)
+                .filter(|&p| p != 0)
+        };
+        for l2 in pointers(l1, l1_size.into()) {
+            refer(l2, cluster);
+            pointers(l2, cluster / 8).for_each(|data| refer(data, cluster));
+        }
+        let blocks = u64::from(table_clusters) * cluster / 8;
+        pointers(table, blocks).for_each(|block| refer(block, cluster));
+        let mut wrong = Vec::new();
+        for c in 0..blocks * (cluster / 2) {
+            let block = be64(table + c / (cluster / 2) * 8);
+            let at = (block + c % (cluster / 2) * 2) as usize;
+            let count = match block {
+                0 => 0,
+                _ => u16::from_be_bytes(image[at..at + 2].try_into().unwrap()),
+            };
+            let used = references.get(&c).copied().unwrap_or(0);
+            if count != used {
+                wrong.push((c, count, used));
+            }
+        }
+        wrong
+    }
+
+    /// natemu: scattered discards and writes over more refcount blocks than the cache holds. Every block moves at most
+    /// once between two flushes, however often it leaves the cache, and no cluster leaks. (Moving it again each time it
+    /// came back leaked clusters and recursed from block to block.)
+    #[test]
+    fn scattered_discards_past_the_refcount_cache_leak_nothing() {
+        let (bits, size) = (9, 16u64 << 20);
+        let cluster = 1u64 << bits;
+        let clusters = size / cluster;
+        let temp = QcowTempDisk::new_with_cluster_bits(size, None, true, bits).unwrap();
+        let disk = temp.disk();
+        let mut content = vec![0u8; size as usize];
+        content
+            .chunks_mut(cluster as usize)
+            .enumerate()
+            .for_each(|(i, c)| c.fill(i as u8 | 1));
+        disk.write_all_at(0, &content).unwrap();
+        disk.sync(SyncKind::Fsync).unwrap();
+        assert!(
+            temp.as_file().metadata().unwrap().len()
+                > 2 * refcount::CACHED_BLOCKS as u64 * (cluster / 2) * cluster,
+            "more refcount blocks than the cache holds"
+        );
+
+        let mut random = 1u64;
+        for i in 0..6000u64 {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let at = (random >> 33) % clusters * cluster;
+            let range = at as usize..(at + cluster) as usize;
+            if i % 3 == 0 {
+                let data = [i as u8 | 1; 512];
+                disk.write_all_at(at, &data).unwrap();
+                content[range].copy_from_slice(&data);
+            } else {
+                disk.deallocate(at, cluster as usize, false).unwrap();
+                content[range].fill(0);
+            }
+            if i % 1000 == 999 {
+                disk.sync(SyncKind::Fsync).unwrap();
+            }
+        }
+        assert!(disk.read_all_at(0, size as usize) == content);
+        disk.close_clean().unwrap();
+        let image = std::fs::read(temp.path()).unwrap();
+        let wrong = wrong_refcounts(&image);
+        assert!(
+            wrong.is_empty(),
+            "{} clusters with a wrong count, first (cluster, count, references): {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
+        assert!(image.len() as u64 <= growth_bound(size, bits, 4) + qcow_raw_file::GROWTH);
+    }
 }

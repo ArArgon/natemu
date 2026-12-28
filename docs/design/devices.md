@@ -105,13 +105,12 @@ the concurrency contract).
   must be relative, plain components, inside the referring image's folder, with a format extension, opened O_NOFOLLOW.
   An overlay is created under a temporary name and renamed in exclusively, so a path never holds a partial file. An image
   whose refcount table cannot cover its growth is refused at open, with the space of compressed data counted on top
-  (a write into it takes a new cluster). A writable image with compressed clusters below 64 KiB must also stay within the
-  50 refcount blocks kept in memory (400 MiB of file at 4 KiB clusters). The L2 tables are read to tell only when the
-  sizes leave it open. A whole-cluster write over a backing file carries its own
-  data as the fill, so a new cluster never holds zeros before its L2 entry exists.
+  (a write into it takes a new cluster). The L2 tables are read to tell only when the sizes leave it open. A whole-cluster
+  write over a backing file carries its own data as the fill, so a new cluster never holds zeros before its L2 entry exists.
 - **Flushes.** A guest FLUSH is fsync: it survives a natemu crash, not host power loss. The power-off drain ends with
   `F_FULLFSYNC`. qcow2 write order: data before tables (barrier), dirty L2/refcount blocks, barrier, then L1 and refcount
-  tables; freed clusters return to the free list only after that sync. The header's dirty bit is cleared only by a clean
+  tables; freed clusters return to the free list only after that sync. A refcount block moves to a new cluster at its first
+  change after a flush and then changes in place until the next. The header's dirty bit is cleared only by a clean
   close. A failed sync makes later flushes fail (as QEMU's `page_cache_inconsistent`). DISCARD and WRITE_ZEROES punches are
   merged under a time budget per window, at most 128 MiB each.
 

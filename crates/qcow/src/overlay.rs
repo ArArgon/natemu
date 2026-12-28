@@ -17,7 +17,6 @@ use crate::header::{
     MAX_RAM_POINTER_TABLE_SIZE,
 };
 use crate::qcow_raw_file::{GROWTH, QcowRawFile};
-use crate::refcount::CACHED_BLOCKS;
 use crate::util::{
     L1_TABLE_OFFSET_MASK, compressed_cluster_range_is_valid, l2_entry_compressed_cluster_layout,
     l2_entry_is_compressed,
@@ -45,10 +44,9 @@ pub fn refcount_coverage(clusters: u64, cluster_bits: u32, refcount_order: u32) 
         .saturating_mul(cluster)
 }
 
-/// Whether the image in `file` holds compressed clusters and can grow past what natemu can write: then the file bytes
-/// it can grow to and that limit. The space of compressed data is not reused until the next open, so it comes on top of
-/// [`growth_bound`]. The limit is what the refcount table covers and, for clusters below 64 KiB, what the refcount
-/// blocks kept in memory count (always less: a table has room for 64 blocks at the least).
+/// Whether the image in `file` holds compressed clusters and can grow past what its refcount table covers: then the
+/// file bytes it can grow to and that limit. The space of compressed data is not reused until the next open, so it
+/// comes on top of [`growth_bound`].
 /// Not counted, as in [`growth_bound`]: L2 tables evicted and moved again and again between two flushes.
 pub fn compressed_outgrows(
     file: &ImageFile,
@@ -56,11 +54,7 @@ pub fn compressed_outgrows(
 ) -> io::Result<Option<(u64, u64)>> {
     let (bits, order) = (header.cluster_bits, header.refcount_order);
     let cluster = 1u64 << bits;
-    let limit = if bits < DEFAULT_CLUSTER_BITS {
-        CACHED_BLOCKS as u64 * (cluster * 8 / (1u64 << order)) * cluster
-    } else {
-        refcount_coverage(header.refcount_table_clusters.into(), bits, order)
-    };
+    let limit = refcount_coverage(header.refcount_table_clusters.into(), bits, order);
     let len = file.file_len()?;
     // Compressed data counts as so much more guest data; the file's end is up to GROWTH past its last used cluster.
     let grown = |compressed: u64| {
