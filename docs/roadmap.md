@@ -122,6 +122,10 @@ Later:
 - Windows Vista.
 - Windows 11, which is not taken up for now because it needs a TPM ([Windows 10 and 11](#windows-10-and-11-m4)).
 - A ready-made driver, so that nobody has to build it. A direction to consider: UTM's signed driver.
+- For Windows 10 and newer, the driver UTM is moving to
+  ([virtio-drivers-windows-rs](https://github.com/utmapp/virtio-drivers-windows-rs), which also brings Vulkan programs):
+  try it against ours once it has settled; in December 2026 it still changed daily. It is AGPL, so it stays a separate
+  program built from its own source, with no code taken into natemu. Windows 7 cannot run it.
 
 ## Platform coverage and reliability
 
