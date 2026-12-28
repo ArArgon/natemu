@@ -122,7 +122,7 @@ Its INF is otherwise Venera's own. So it writes `TdrDebugMode` = 1 for the whole
 Experiment with Venera v0.2.5 (December 27, 2026, M2 Max, a copy of Windows 10 build 19044, virglrenderer 64f55855 and Mesa bafecf22): installed from the disc with one
 "y" and two restarts; 34 of the test panel's 36 programs pass, all of those for Direct3D 9, 11 and 12. The two Vulkan window tests fail because
 Windows has no `vulkan-1.dll`. Then Neptune's disc went over it: the installer removed Venera's driver and its
-certificate, and with DXMT the panel gave the usual 21. The other direction was not tried.
+certificate, and with DXMT the panel gave the usual 21. On another copy Venera's disc went over Neptune's the same day: the panel gave 34 of 36, and Heaven in Direct3D 11 drew for about five minutes.
 
 An earlier experiment found that Unigine Heaven in Direct3D 11 crashes Mesa on the Mac: its blend equations read a fourth component of a second blend colour that has three.
 The two-line fix is in the Mesa natemu builds (7d04a3c8).

@@ -81,7 +81,8 @@ backend = "dxmt"              # or d3dmetal
 To change between `dxmt` and `d3dmetal` later, change `backend` and start the VM again. Nothing changes inside Windows.
 
 For `venera` the lines are these. Windows can have only one of the two drivers, so to change to or from `venera`, attach the other disc and run its
-installer, which removes the driver that is there. Changing from `venera` to `dxmt` was tried once, the other way not yet.
+installer, which removes the driver that is there. Both directions were tried once each. The first start with the other disc, before
+its installer ran, can stay black for about a minute: wait.
 
 ```toml
 [[disk]]

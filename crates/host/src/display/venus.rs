@@ -397,6 +397,8 @@ pub struct Venus {
     /// The render server's process ID, until it is waited for.
     server: Mutex<Option<libc::pid_t>>,
     refusals: AtomicU64,
+    /// The refusals that had their line without `venus_log`: command and error, at most [`MAX_REFUSALS`].
+    refused: Mutex<Vec<(u32, u32)>>,
     call: Mutex<Call>,
     /// [`CALL_LIMIT`], [`FENCE_LIMIT`] and [`KILL_LIMIT`], but for tests.
     limits: (Duration, Duration, Duration),
@@ -431,6 +433,7 @@ impl Venus {
             bell: Condvar::new(),
             server: Mutex::new(None),
             refusals: AtomicU64::new(0),
+            refused: Mutex::default(),
             call: Mutex::default(),
             limits: (CALL_LIMIT, FENCE_LIMIT, KILL_LIMIT),
         }
@@ -492,7 +495,8 @@ impl Venus {
         let q = lock(&self.queue);
         q.working || !q.jobs.is_empty()
     }
-    /// The error reply for a refused command, and its line in the log.
+    /// The error reply for a refused command, and its line in the log. Without `venus_log` a command refused with the same error
+    /// again has no second line: Windows' drivers repeat some in normal use (a fence as an empty SUBMIT_3D of context 0).
     pub fn refused(&self, header: &[u8], Refusal(kind, why): &Refusal) -> Vec<u8> {
         // Windows' driver ends contexts, mappings and attachments that are not there, in normal use.
         let ends_nothing = [
@@ -502,6 +506,15 @@ impl Venus {
         ];
         if !self.log && ends_nothing.contains(&(u32_at(header, 0), *kind)) {
             return answer_header(header, *kind);
+        }
+        if !self.log {
+            let (mut seen, this) = (lock(&self.refused), (u32_at(header, 0), *kind));
+            if seen.contains(&this) {
+                return answer_header(header, *kind);
+            }
+            if seen.len() < MAX_REFUSALS as usize {
+                seen.push(this);
+            }
         }
         let n = self.refusals.fetch_add(1, Relaxed);
         if n < MAX_REFUSALS {
@@ -1697,6 +1710,11 @@ mod tests {
         }
         venus.refused(&request(kind::SUBMIT, 9, &[0, 0]), &Refusal(kind::ERR_INVALID_CONTEXT_ID, "none".into()));
         assert_eq!(venus.refusals.load(Relaxed), 1);
+        // The same again has no second line, another error does.
+        for (kind, lines) in [(kind::ERR_INVALID_CONTEXT_ID, 1), (cmd::ERR_UNSPEC, 2)] {
+            venus.refused(&request(kind::SUBMIT, 9, &[0, 0]), &Refusal(kind, "none".into()));
+            assert_eq!(venus.refusals.load(Relaxed), lines);
+        }
     }
     #[test]
     fn a_blob_s_picture_must_lie_inside_it() {
