@@ -61,7 +61,7 @@ without repeating setup. Verify input, display and audio together during browsin
 
 | Feature or fix | Priority | Status | Delivered or still needed |
 | --- | --- | --- | --- |
-| [Workspace and VM configuration](../README.md#setup-and-first-boot) | P1† | Built | Build, sign and update natemu, launch from per-VM TOML and open the viewer for a configured display and control socket. |
+| [Workspace](guide/setup.md) and [VM configuration](guide/vms.md) | P1† | Built | Build, sign and update natemu, launch from per-VM TOML and open the viewer for a configured display and control socket. |
 | [Guided desktop setup](../tools/setup_vm.py) | P1† | Built | A window creates and changes VMs with every setting; CLI and templates offer virtio-gpu, Bochs or headless display, optional viewer/control socket, virtio tablet, HD Audio, storage bus (`virtio`/`mmio`/`sata`) and `qcow2`/`raw` disks. |
 | [Mac viewer](guide/viewer.md) and basic display | P1 | Built | Bochs firmware and desktop display, window, zoom, input capture and audio playback. |
 | [Control API](guide/control-api.md) | P2† | Built | The viewer depends on this socket for display access and input. It also supports VM status, screenshots and shutdown. |
@@ -94,7 +94,7 @@ P2 and P3 features shipped and explicitly defer the rest.
 | CPU and multiprocessor startup | P1 | Partial | PREFETCHW, MCE/MCA, required MSRs and INIT/SIPI support Windows 10. Verify the Windows 11 CPU requirements. |
 | [PAT and MTRRs](../tests/system/run_m2.py) | P1 | Built | Guest page and physical range settings determine effective memory types. |
 | [Timers and interrupts](design/interrupts-smp.md) | P1 | Built | APIC, RTC, ACPI PM timer and Hyper-V synthetic timers, interrupts and remote TLB flushes. |
-| Windows 10 installation | P1 | Partial | A clean install of Enterprise LTSC 2021 from its disc, through the drivers to Direct3D 11, worked once; [the steps](guide/uefi-and-installers.md#windows). Record install and boot times with a repeatable case. |
+| Windows 10 installation | P1 | Partial | A clean install of Enterprise LTSC 2021 from its disc, through the drivers to Direct3D 11, worked once; [the steps](guide/uefi-and-installers.md#windows-10). Record install and boot times with a repeatable case. |
 | Windows 11 installation | P1 | Open | Establish the stock-media path and document TPM and Secure Boot checks, installation options and limitations. |
 | Signed virtio-win drivers | P1 | Partial | On both versions, check SATA and virtio storage, load drivers from a second ISO and verify networking, resize and tablet input after removing it. |
 | 32-bit and 64-bit application execution | P1 | Partial | [Both run on Windows 10](work/windows-performance.md#application-startup). Verify both on Windows 11 with networking, audio and input active. |
@@ -150,10 +150,10 @@ where it enables a real workload. The optional items below carry forward from M1
 | PCI expansion | P3† | Partial | Multiple functions and BARs, MSI-X and shared INTx work. Revisit option ROMs, per-pin routing, plain MSI, bridges and PCIe configuration as needed. |
 | Automated builds | P3† | Open | Establish a build service and verify which VM tests can run on its Mac workers. |
 | Software TPM | P3† | Open | Outside M4. Revisit if Windows 11 workloads require it. |
-| [Windows 7 boot](design/boot.md#the-old-video-bios-call-bootuefi-legacy_video) | P3† | Partial | An installed 64-bit Windows 7 starts through UEFI with an unchanged disk and two settings, which `tools/workspace` writes. Setup of the original Windows 7 SP1 disc reaches its first screen, and a full installation through the VM window worked once, without issues. Direct3D 11 works with [the driver disc](design/windows-3d-driver.md#windows-7). Vista SP2 runs its desktop without 3D. Legacy BIOS emulation stays out of scope. |
+| [Windows 7 and Vista boot](design/boot.md#the-old-video-bios-call-bootuefi-legacy_video) | P3† | Partial | Both boot from ISO or disk. A full Windows 7 SP1 installation through the VM window worked once without issues, and Windows 7 supports [Direct3D 10 and 11](design/windows-3d-driver.md#windows-7). Vista SP2 runs its desktop without 3D. Legacy BIOS emulation stays out of scope. |
 
 **Hardware coverage runs in parallel.** Verify the CPU feature floor and guest behavior
-for each [supported Mac generation](../README.md#requirements). M1 verification remains open.
+for each [supported Mac generation](../README.md). M1 verification remains open.
 Keep [known deviations](design/decisions.md#accepted-deviations-from-x86) explicit.
 
 ## Completed milestones

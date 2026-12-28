@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="590" viewBox="0 0 1160 590" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">CPU performance and the choice of guest OS</title>
+<desc id="desc">QEMU TCG emulates many CPU architectures. natemu runs x86 Windows and Linux on Apple Silicon. App translators keep the existing kernel. Arm virtualization is a reference for Arm guests only.</desc>
+<defs><linearGradient id="curve"><stop stop-color="#92b9fd"/><stop offset=".4" stop-color="#65e7c0"/><stop offset="1" stop-color="#a7c7ff"/></linearGradient></defs>
+<rect x="1" y="1" width="1158" height="588" rx="18" fill="#0c1421" stroke="#34455c"/>
+<text x="30" y="44" text-anchor="start" font-size="27" font-weight="700" fill="#f0f5ff">CPU performance</text>
+<text x="1128" y="43" text-anchor="end" font-size="20" font-weight="400" fill="#b7c7df">Illustrative trend  ·  Performance varies by workload</text>
+<path d="M30 66H1130" stroke="#3b4f67" stroke-width="1" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M411 160V558" stroke="#38475e" stroke-width="1.2" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4 6"/>
+<path d="M759 160V558" stroke="#38475e" stroke-width="1.2" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="4 6"/>
+<path d="M104 459V103 M97 113L104 103L111 113" stroke="#7d91ac" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="88" y="109" text-anchor="end" font-size="19" font-weight="400" fill="#b7c7df">Faster</text>
+<text x="88" y="465" text-anchor="end" font-size="19" font-weight="400" fill="#b7c7df">Slower</text>
+<path d="M125 119H535 M1070 119H1132" stroke="#9d8ec3" stroke-width="1.7" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5 7"/>
+<path d="M563 109L573 119L563 129L553 119Z" fill="#d2bfff"/>
+<text x="587" y="127" text-anchor="start" font-size="22" font-weight="700" fill="#d2bfff">Native Arm VM</text>
+<text x="1055" y="127" text-anchor="end" font-size="20" font-weight="400" fill="#b7c7df">Arm guest, no x86 translation</text>
+<path d="M229 442C353 415 477 352 567 316S808 236 956 208" stroke="url(#curve)" stroke-width="3" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="8 8"/>
+<circle cx="229" cy="442" r="9" fill="#a7c7ff" stroke="#0b1420" stroke-width="3"/>
+<circle cx="956" cy="208" r="9" fill="#a7c7ff" stroke="#0b1420" stroke-width="3"/>
+<circle cx="567" cy="316" r="19" fill="#65e7c0" fill-opacity=".14"/>
+<circle cx="567" cy="316" r="9" fill="#65e7c0" stroke="#0b1420" stroke-width="3"/>
+<text x="153" y="362" text-anchor="start" font-size="27" font-weight="700" fill="#a7c7ff">QEMU TCG</text>
+<text x="153" y="395" text-anchor="start" font-size="19" font-weight="400" fill="#b7c7df">Also used by UTM</text>
+<text x="567" y="215" text-anchor="middle" font-size="42" font-weight="700" fill="#65e7c0">natemu</text>
+<text x="567" y="251" text-anchor="middle" font-size="24" font-weight="700" fill="#e8fff7">6.8× QEMU TCG</text>
+<text x="567" y="279" text-anchor="middle" font-size="19" font-weight="400" fill="#b7c7df">12 workloads  ·  M4</text>
+<text x="567" y="398" text-anchor="middle" font-size="23" font-weight="600" fill="#e8fff7">Windows and Linux</text>
+<text x="567" y="427" text-anchor="middle" font-size="21" font-weight="400" fill="#b7c7df">on Apple Silicon</text>
+<text x="956" y="278" text-anchor="middle" font-size="26" font-weight="700" fill="#a7c7ff">App translators</text>
+<circle cx="805" cy="314" r="4" fill="#a7c7ff"/>
+<text x="821" y="321" text-anchor="start" font-size="21" font-weight="600" fill="#f0f5ff">Prism</text>
+<text x="1102" y="321" text-anchor="end" font-size="20" font-weight="400" fill="#b7c7df">Windows 11</text>
+<circle cx="805" cy="351" r="4" fill="#a7c7ff"/>
+<text x="821" y="358" text-anchor="start" font-size="21" font-weight="600" fill="#f0f5ff">Rosetta</text>
+<text x="1102" y="358" text-anchor="end" font-size="20" font-weight="400" fill="#b7c7df">macOS</text>
+<circle cx="805" cy="388" r="4" fill="#a7c7ff"/>
+<text x="821" y="395" text-anchor="start" font-size="21" font-weight="600" fill="#f0f5ff">FEX</text>
+<text x="1102" y="395" text-anchor="end" font-size="20" font-weight="400" fill="#b7c7df">Linux</text>
+<circle cx="805" cy="425" r="4" fill="#a7c7ff"/>
+<text x="821" y="432" text-anchor="start" font-size="21" font-weight="600" fill="#f0f5ff">Box64</text>
+<text x="1102" y="432" text-anchor="end" font-size="20" font-weight="400" fill="#b7c7df">Linux</text>
+<path d="M103 478H1132" stroke="#61738c" stroke-width="1.6" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="253" y="522" text-anchor="middle" font-size="24" font-weight="700" fill="#f0f5ff">Many apps + kernels</text>
+<text x="253" y="553" text-anchor="middle" font-size="20" font-weight="400" fill="#b7c7df">Multiple CPU architectures</text>
+<text x="580" y="522" text-anchor="middle" font-size="24" font-weight="700" fill="#65e7c0">x86 apps + kernels</text>
+<text x="580" y="553" text-anchor="middle" font-size="20" font-weight="400" fill="#b7c7df">Boot an x86-64 OS</text>
+<text x="951" y="522" text-anchor="middle" font-size="24" font-weight="700" fill="#f0f5ff">x86 apps only</text>
+<text x="951" y="553" text-anchor="middle" font-size="20" font-weight="400" fill="#b7c7df">Keep the existing Arm OS</text>
+</svg>

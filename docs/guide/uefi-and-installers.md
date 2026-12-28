@@ -1,146 +1,107 @@
-# Booting through UEFI and installing a distribution
+# Install Windows or Linux
 
-natemu can start a disk image the way a PC does: through UEFI firmware, which finds the image's own bootloader and runs
-it. This is also how you run an installer from an ISO and install to a disk. The settings are in
-[configuration](configuration.md#booting-through-uefi); this page walks through using them.
+Already have a bootable disk? [Import it](vms.md#import-a-disk) to skip installation.
 
-To generate a ready-to-boot ISO install VM inside a setup workspace (with thin-provisioned `qcow2` or `raw` disk,
-SATA/virtio bus, CD-ROM media, optional driver ISO, `virtio-gpu`/`bochs`/headless display, tablet, HD Audio, and OVMF
-discovery), run `tools/workspace vm` (guided) or `tools/workspace vm iso NAME --iso /path/to/installer.iso` and
-start it with `natemu-run NAME`. To boot an existing UEFI disk image, run `tools/workspace vm disk NAME --disk PATH`.
+For a fresh install, use a **64-bit PC ISO** marked **x64**, **x86-64** or **amd64**, even on an Apple Silicon Mac.
 
-## What you need
+[Windows 10](#windows-10) · [Windows 7](#windows-7) · [Windows Vista](#windows-vista) · [Debian and Fedora](#debian-and-fedora) · [Troubleshooting](#troubleshooting)
 
-- UEFI firmware: an OVMF image (`OVMF.fd`, or `OVMF_CODE.fd` and `OVMF_VARS.fd`). natemu does not ship one. Build it as
-  [configuration](configuration.md#booting-through-uefi) shows, or let the tests build it
-  (`tools/natemu-test prepare tests/boot -k fw-shell-natemu`). The quickest source is Homebrew's QEMU:
-  `brew install qemu` installs `/opt/homebrew/share/qemu/edk2-x86_64-code.fd` and, in some versions, its variables file
-  `edk2-i386-vars.fd`, which boot as the pair `code` and `vars` below. `tools/workspace vm` finds them by itself and
-  writes the variables file, which starts out empty, when it is missing; to use your own firmware, choose a single file or code and variables under
-  UEFI firmware, or pass `--uefi OVMF.fd` or `--uefi CODE,VARS`. That build was not made for natemu's timer, so the firmware's own timed waits
-  take about 42 times as long (a 2-second wait for a key takes over a minute): press Enter at a menu rather than wait.
-  Its `edk2-x86_64-secure-code.fd` is a Secure Boot build and does not work.
-- The `fexc` compiler build, as for any natemu boot, and 2 GiB of RAM or more.
-- A disk image, or an installer ISO and an empty disk file to install to (for example `python3 -c 'import os; os.truncate("target.raw", 10 << 30)'`).
+## Start the installer
 
-## Booting a disk image
+1. After [setting up natemu](setup.md), run `tools/workspace vm` in the source folder.
+2. Choose **New: Install from ISO**. Pick **Windows 10**, **Windows 7** or **Linux** under
+   **Template** and name the VM. [Vista has no preset](#windows-vista).
+3. Open **CD/DVD → ISO image** and choose your installer. Check **Hard disk → Size**.
+   The wizard creates an empty disk for you.
+4. Choose **Save and start**. Click inside the VM window to send it keystrokes.
+   Press **Control–Option** to release the mouse.
 
-```toml
-[machine]
-ram = "2G"
+If the wizard asks for firmware, [set up UEFI](#uefi-firmware) and try again.
+After setup, [remove the installer CD](#remove-the-installer) before moving or deleting the ISO.
 
-[engine]
-fexc = "build/fexc"           # leave [engine] out in a workspace: natemu-run passes both
-runtime = "build/natemu-runtime"
+## Windows 10
 
-[boot.uefi]
-image = "OVMF.fd"             # or, with Homebrew's QEMU (above):
-# code = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
-# vars = "/opt/homebrew/share/qemu/edk2-i386-vars.fd"
-nvram = "debian.nvram"
+1. When **Press any key to boot from CD or DVD** appears, press **Enter**. You have a few seconds.
+2. In Windows Setup, choose **Custom** and select the empty drive. The Windows template
+   creates a 64 GB drive by default.
+3. Windows restarts several times. **Let the DVD prompt pass** on each restart so setup continues from disk.
+4. If Windows asks for a network, choose **I don't have internet**, then **Continue with limited setup**.
+5. On the desktop, open the [virtio-win CD](#windows-networking) in File Explorer and run
+   `virtio-win-guest-tools.exe` to get online.
 
-[[disk]]
-id = "root"
-path = "debian.raw"
-```
+Tested with Windows 10 Enterprise LTSC 2021. Windows 11 is untested.
 
-```sh
-natemu --config debian.toml
-```
+## Windows 7
 
-First you see the firmware's messages, then the distribution's own boot menu (GRUB for Debian and Fedora), then the
-kernel, then the login prompt on the display or serial console. A guest reboot starts the machine again.
-`nvram` keeps the boot entries the system has made, so it comes up through its own entry next time. Without it the
-firmware starts from its defaults each time, which still boots a disk that has the standard removable-media bootloader
-(both installers below write one).
+Installation was tested with a **Windows 7 SP1 x64** ISO. The Windows 7 template turns on **Boot → Legacy video**
+and turns off **System → Hyper-V features**. Check both settings if you imported a disk.
 
-## Installing from an ISO
+![Windows 7 boot settings with UEFI firmware set to Automatic and Legacy video enabled.](../images/vm-boot.png)
 
-Give the ISO as a read-only disk, before the target disk, and boot as above:
+1. Press **Enter** at the first DVD prompt. Choose **Custom** and install to the empty drive.
+   On restart, let Windows boot from disk.
+2. To get online, open **Device Manager → Other devices**. Right-click **Ethernet Controller**
+   and choose **Update Driver Software → Browse my computer for driver software**.
+3. Select the `NetKVM\w7\amd64` folder on the [virtio-win CD](#windows-networking).
+   For Aero, follow the [Windows 7 graphics guide](windows-3d.md#windows-7).
 
-```toml
-[[disk]]
-id = "iso"
-path = "debian-13.7.0-amd64-netinst.iso"
-readonly = true
+## Windows Vista
 
-[[disk]]
-id = "target"
-path = "target.raw"
-```
+64-bit Vista boots from an ISO or an installed disk. The wizard has no Vista template yet.
+GPU acceleration is unavailable.
 
-Debian 13.7 netinst and Fedora 45 Server can read the ISO from this virtio disk. For an installer that expects a
-CD-ROM, add `media = "cdrom"` to the ISO's `[[disk]]` section. This selects a [SATA CD-ROM](configuration.md#the-device-list-and-guest-names).
+## Debian and Fedora
 
-Choose the installer in the firmware's boot menu or let it start by default. Run the installation and let the
-installer reboot. Once natemu restarts the machine, remove the ISO disk from the configuration and start again
-to boot the installed system.
-Two things to know:
+1. Choose the install option in the boot menu. If the countdown seems stuck, press **Enter**.
+2. Select the empty virtual disk as the installation destination. If the installer asks where
+   to put the bootloader, choose that same disk. The ISO is read-only.
+3. Choose a desktop environment if you want a graphical login and the installer offers one.
+   When installation finishes, [remove the installer](#remove-the-installer).
 
-- Install to the target disk only. In Debian's installer, the boot loader goes to the first disk by default, which is
-  the read-only ISO; pick the target disk when it asks.
-- Keep `nvram` set, so the boot entry the installer writes survives the restart.
+Tested with Debian 13 netinst and Fedora 45 Server.
 
-With a network device (`[[nic]]`, see [configuration](configuration.md)) the installers can use their mirrors; without
-one they install from the ISO alone.
+## Remove the installer
 
-An install takes minutes, not hours: on a rented M4 the offline Debian netinst install ran 154 s
-(case `fw-install-debian-natemu`, campaign tier). It is one observation from a campaign case, not a benchmark.
+Once installation finishes, shut down the guest. Run `tools/workspace vm`, select your VM,
+then select the **CD/DVD** entry showing the installer filename. Choose **Remove**, then
+**Save and start**. You should see your installed system boot from disk.
 
-## Windows
+You can now move or delete the installer ISO (if left attached after the file is gone, the CD drive starts empty and natemu notes it in the terminal). Leave any driver CDs attached until you've used them.
 
-Windows guests are experimental, and Windows 11 has not been tried. For Windows 10, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
-the template "Windows 10" in the window of `tools/workspace vm` fills in the same:
+## Windows networking
 
-- A SATA disk of 64 GB, which Windows installs to without a driver. Give another size with `--disk-size`.
-- `virtio-win.iso` as a second CD-ROM. Without its drivers Windows has no network, because natemu's only network card is a virtio one. Download it
-  from [Fedora](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) and name it once with
-  `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`; the tool copies it into the workspace. After the installation, run `virtio-win-guest-tools.exe` on
-  that disc in Windows. `--driver-iso none` leaves the disc out. When the file is not chosen or no longer there, the tool makes the VM without it
-  and says what to add to `vm.toml` later.
-- "Hardware clock" set to local time (`rtc = "localtime"` under `[machine]`), because Windows reads the PC's clock so. In a VM made before December 27, 2026 the clock in
-  Windows is off by the time zone: choose "Local time" at "Hardware clock" under System in `tools/workspace vm`.
-- With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
-  `dxmt`, `d3dmetal` and `venera`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
-  is left turned off in `vm.toml`; the build that makes it turns it on.
+The **virtio-win CD** contains the network driver. If you selected
+[virtio-win.iso](setup.md#change-workspace-settings) before creating the Windows VM, look for it
+in the guest's CD drives.
 
-Installing Windows 10, with the VM made and started as the tool says:
+If it's missing, shut down Windows. Open your VM in `tools/workspace vm`, choose **Add... → CD/DVD**
+and select [virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso)
+as the **ISO image**. Choose **Save and start** and follow the driver steps for your version of Windows.
 
-1. Press a key in the window when it says "Press any key to boot from CD or DVD". That is about 2 seconds after the start, for
-   3 seconds. If you miss it, the screen ends at "Start PXE": press Ctrl-A, then x in the terminal, and start the VM again.
-2. Answer Setup's questions. Choose "Custom" and the empty 64 GB drive. Windows restarts by itself; press no key then.
-3. Windows asks for a network, which it does not have yet. Choose "I don't have internet", at the bottom left, then "Continue with limited setup".
-4. On the desktop, run `virtio-win-guest-tools.exe` on the virtio-win disc and keep its choices. The network then works without a restart.
+[Direct3D](windows-3d.md) uses a separate driver CD. The Windows templates also set **System → Hardware clock** to **Local time** (`machine.rtc = "localtime"`); for older VMs where Windows shows the wrong time zone, change that setting in `tools/workspace vm`.
 
-Windows starts from its disk from then on, also with the ISO still attached. Once the ISO file is moved or deleted, the VM
-starts with that CD drive empty, and natemu says so in the terminal. To remove the drive, use `tools/workspace vm`, or delete its `[[disk]]` block in `vm.toml`. This was done once from start to finish, with Windows 10 Enterprise LTSC 2021 on an M2 Max.
-Windows 11 was not tried.
+## Troubleshooting
 
-For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
+### UEFI firmware
 
-### Windows 7
+UEFI is the software that starts the virtual PC. Leave **Boot → UEFI firmware** on **Automatic**.
+If the wizard can't find firmware, run `brew install qemu` and reopen the wizard.
+natemu uses the firmware that comes with QEMU.
 
-64-bit Windows 7 starts from a disk it is installed on: `tools/workspace vm disk NAME --disk PATH --os windows7`, or the template "Windows 7" in
-`tools/workspace vm`. The disk needs no change: `legacy_video = true` in the VM's `vm.toml` gives the firmware the old video BIOS call that Windows 7
-expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also needs Hyper-V off. For a VM you already have, turn "Legacy video" on under
-Boot and "Hyper-V features" off under System in `tools/workspace vm`, or write `legacy_video = true` under `[boot.uefi]` and `hyperv = false` under `[machine]`. If you once put UefiSeven on
-the disk by hand, it can stay.
+Already have firmware? Choose **Single file** for `OVMF.fd` or **Code + variables** for
+`OVMF_CODE.fd` and `OVMF_VARS.fd`. Secure Boot images are unsupported.
 
-- With Direct3D in the workspace, the VM has it turned on, and the disc with natemu's driver. Direct3D 10 and 11 then use the Mac's GPU, as an experiment: [3D graphics in Windows](windows-3d.md#windows-7).
-- For the network, install the driver from `virtio-win.iso` by hand: open the Device Manager, right-click the network card (an "Ethernet
-  Controller" under "Other devices"), choose "Update Driver Software", then "Browse my computer for driver software", and give the folder
-  `NetKVM\w7\amd64` on that disc.
-- `tools/workspace vm iso NAME --iso PATH --os windows7` makes a VM to install Windows 7 from its disc. Setup of the original Windows 7
-  SP1 disc reaches its first screen, with 1 and 4 processors, and a full installation through the VM window worked without
-  issues, once.
-- 32-bit Windows 7 does not start: it has no UEFI boot.
+### The boot menu takes a long time
 
-### 3D graphics
+Press **Enter** to skip the countdown. With QEMU's firmware, a two-second timeout can take over
+a minute. For normal countdowns, [build 24 MHz OVMF](configuration.md#booting-through-uefi).
 
-Direct3D on the Mac's GPU, what it needs and how to install its driver: [3D graphics in Windows 10](windows-3d.md).
+### Windows shows “Start PXE”
 
-## Current limits
+You may have missed the DVD prompt. In Terminal, press **Ctrl-A**, then **x** to stop this boot.
+Start the VM again, click inside its window and press **Enter** at the prompt.
 
-Secure Boot firmware builds are unsupported. Windows Setup can read the installation media, and an installed
-Windows 10 guest has run desktop apps. Installing Windows 11 is still open. See the
-[Windows milestone](../roadmap.md#windows-10-and-11-m4).
+### The installer starts over
+
+[Remove the installer CD](#remove-the-installer) and boot again. Leave **Boot → NVRAM file**
+set to `nvram.bin` so the VM remembers which disk to boot.

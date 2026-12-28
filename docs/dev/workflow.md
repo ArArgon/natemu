@@ -1,8 +1,8 @@
 # Workflow: plans, reviews, findings
 
-How work on natemu is planned, reviewed and recorded today. Setup is in the [README](../../README.md), direction in
-[the roadmap](../roadmap.md); how to run tests is in [testing](testing.md), how to read and repeat
-benchmarks in [benchmarks](benchmarks.md). This page replaces the retired research workflow
+How work on natemu is planned, reviewed and recorded today. For installation, see [Set up natemu](../guide/setup.md).
+The [roadmap](../roadmap.md) covers direction. See [testing](testing.md) to run tests and
+[benchmarks](benchmarks.md) to read and repeat measurements. This page replaces the retired research workflow
 (`docs/research/README.md`, in commit `ef308f6d`); only what still applies is kept.
 
 ## Build first

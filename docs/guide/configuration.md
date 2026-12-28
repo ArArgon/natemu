@@ -1,5 +1,8 @@
 # Configuring a natemu launch
 
+To create a VM or change its settings interactively, use the [VM editor](vms.md).
+This page describes the settings you can edit directly in `vm.toml`.
+
 A launch can be described in a TOML file and started with `natemu --config FILE`. The file holds the
 same settings as the command-line flags, plus a device list (several disks, read-only disks) that
 the flags cannot express. Flags still work alone, exactly as before.

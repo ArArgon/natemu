@@ -1,33 +1,37 @@
 # 3D graphics in Windows 10 and Windows 7
 
-Programs in a Windows 10 or 64-bit Windows 7 guest that use Direct3D can draw on the Mac's GPU. It is experimental: small test programs, one benchmark (Heaven) and
-Microsoft Edge were tried, no games. It needs macOS 26 or later. `tools/workspace` builds what runs on the Mac and a disc with a driver for Windows; you run the disc's installer
-in Windows once.
+natemu can use the Mac's GPU for Direct3D in 64-bit Windows 10 (version 1709 or later;
+version 2004 / build 19041 or later for Venera) and [Windows 7 SP1](#windows-7).
+All three backends currently require macOS 26 or later.
+The workspace builds the renderer for your Mac and a driver CD for Windows.
+Install the driver once in each guest.
 
-Before you start:
+Windows 10 testing used LTSC build 19044. Before you enable Direct3D, consider both risks.
 
-- It is for 64-bit Windows 10, version 1709 or newer. It was tried on Windows 10 LTSC (build 19044) only.
-  Or for 64-bit Windows 7 with Service Pack 1, for Direct3D 10 and 11 with `dxmt`: [what is different there](#windows-7).
-  `venera` is for Windows 10 only, version 2004 (build 19041) or newer.
-- **It lowers the security of that Windows.** Microsoft has not signed the driver, so Windows must be put into its test-signing mode, in
-  which it loads drivers that Microsoft has not signed. "Test Mode" then stands in the corner of the desktop.
-- **It also puts your Mac at risk from that Windows. Use it only with a Windows and programs you trust.** The program on the Mac that draws for
-  Windows has known security holes. A hostile program in Windows could use them to take that program over, and then do on your Mac what you
-  can do yourself, such as read and change your files. This holds for every choice below, from the moment 3D is turned on in `vm.toml`.
-  Moving to a newer version with the fixes is the [next work](../roadmap.md#3d-in-windows-and-older-windows).
+- **Windows must allow test-signed drivers.** Microsoft has not signed natemu's driver.
+  The installer enables test-signing mode, which lowers guest security. “Test Mode” appears on the desktop.
+- **Use Direct3D only with trusted guests and apps.** All three backends share a renderer with
+  [known vulnerabilities](../roadmap.md#3d-in-windows-and-older-windows). Once Direct3D is enabled,
+  a malicious guest could take control of that process and read or change files on your Mac.
 
 ## Choosing and building
 
-Three things can carry out Direct3D. `dxmt` and `d3dmetal` run on the Mac and share one driver in Windows. `venera` is a driver of its own in Windows, made by
-the [Venera project](https://github.com/Aleksanaa/Venera): it turns Direct3D into Vulkan, which the Mac draws as it does for Linux. Choose one or more:
+Three backends can carry out Direct3D. `dxmt` and `d3dmetal` run on the Mac and share one Neptune driver CD in Windows.
+`venera` uses the [Venera project](https://github.com/Aleksanaa/Venera) driver CD in Windows 10, turning Direct3D into Vulkan through Venus.
+Choose one or more for the workspace; each VM uses one at a time:
 
-| Choice | Direct3D | You supply |
-|---|---|---|
-| `dxmt` | 10 and 11. Direct3D 9 programs stop working in that Windows, also those that ran slowly without the driver | Microsoft's two packages |
-| `d3dmetal` | 10, 11 and 12. 9 works but is slow: in Heaven, half the speed of 11 or less | Microsoft's two packages, Apple's Game Porting Toolkit 3.0, Rosetta |
-| `venera` | 9, 10, 11 and 12, in Windows 10 only. Offered as it is, with [known faults](#venera) | Microsoft's two packages, Venera's installer |
+| Choice | Direct3D in Windows 10 | You supply |
+| --- | --- | --- |
+| `dxmt` | 10 and 11 | Windows Driver Kit (WDK) and Windows SDK |
+| `d3dmetal` | 9, 10, 11 and 12 | WDK, SDK, Apple’s Game Porting Toolkit 3.0 and Rosetta |
+| `venera` | 9, 10, 11 and 12 (Windows 10 only; [known faults](#venera)) | WDK, SDK and Venera’s installer |
 
-In your [workspace](../../README.md), say so on the page of `tools/workspace config`, or:
+**For Direct3D 9, choose D3DMetal or Venera.** Windows 10 uses [D3D9On12](https://github.com/microsoft/D3D9On12)
+to translate those calls to Direct3D 12 (which is [slow with D3DMetal](../design/windows-3d-driver.md#direct3d-9)).
+DXMT lacks Direct3D 12, so installing the driver with DXMT can break Direct3D 9 apps that previously
+used software rendering. For Windows 7 SP1, use DXMT for Direct3D 10 and 11.
+
+Choose a driver in the [workspace settings](setup.md#change-workspace-settings) with `tools/workspace config`, or run the following commands.
 
 ```sh
 tools/workspace config graphics.windows=dxmt            # or d3dmetal, or venera, or several: dxmt,d3dmetal
@@ -61,7 +65,7 @@ need Microsoft's packages until then.
 ## The VM
 
 For a new VM, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` writes one with the driver's disc and Direct3D turned on
-([installing from an ISO](uefi-and-installers.md#windows)). `--direct3d` chooses when you have more than one.
+([installing from an ISO](uefi-and-installers.md#windows-10)). `--direct3d` chooses when you have more than one.
 
 For a VM that you have, open it in `tools/workspace vm`: under 3D graphics turn on "Direct3D (Neptune)" and choose
 "Attach driver CD" at "Neptune driver". For `venera` choose it at "Venera driver" instead, which turns on "Vulkan (Venus)". Or write these lines in its `vm.toml`:

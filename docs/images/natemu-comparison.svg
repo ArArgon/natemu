@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="508" viewBox="0 0 1040 508" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">QEMU TCG and natemu on macOS</title>
+<desc id="desc">Both translate x86 code to Arm. QEMU TCG executes it in a user process with a software MMU. natemu uses an Arm VM, shadow page tables and hardware memory ordering.</desc>
+<rect x="1" y="1" width="1038" height="506" rx="18" fill="#0d141f" stroke="#34455c" stroke-width="1.5"/>
+<g transform="translate(26 19)">
+<path d="M3 4H25Q27 4 27 6V23Q27 25 25 25H3Q1 25 1 23V6Q1 4 3 4Z M2 10H26 M6 7H6.3 M10 7H10.3" stroke="#c1ccda" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="66" y="42" font-size="23" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">macOS</text>
+<text x="1010" y="41" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="end" letter-spacing="0" fill="#c1ccda">One x86-64 guest, two execution models</text>
+<g transform="translate(26 66)">
+<rect x="0" y="0" width="482" height="313" rx="13" fill="#141f31" stroke="#334b70" stroke-width="1.5"/>
+<text x="23" y="43" font-size="31" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#9ebcff">QEMU TCG</text>
+<text x="23" y="75" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#f2f6fc">ARM64 code in a user process</text>
+<path d="M23 97H459" stroke="#344964" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" fill="none"/>
+<g transform="translate(24 120)">
+<path d="M2 6H26V20H17L15 22H13L11 20H2Z M7 11V15 M14 11V15 M21 11V15 M5 24V25 M9 24V25 M19 24V25 M23 24V25" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="69" y="132" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Software address translation</text>
+<text x="69" y="157" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">A software cache maps guest addresses.</text>
+<g transform="translate(24 187)">
+<path d="M1 8H25L19 2 M27 20H3L9 26" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="69" y="199" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Software memory ordering</text>
+<text x="69" y="224" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">The compiler adds barriers as needed.</text>
+<g transform="translate(24 254)">
+<path d="M2 7H26 M2 21H26 M6 3V11 M21 17V25" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="69" y="266" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Memory-mapped I/O</text>
+<text x="69" y="291" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Software detects register accesses.</text>
+</g>
+<path d="M267 383L267 411" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M261 403L267 411L273 403" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<g transform="translate(532 66)">
+<rect x="0" y="0" width="482" height="313" rx="13" fill="#102328" stroke="#27574f" stroke-width="1.5"/>
+<text x="23" y="43" font-size="31" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#63e6c0">natemu</text>
+<text x="23" y="75" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#f2f6fc">ARM64 code in a hardware VM</text>
+<path d="M23 97H459" stroke="#2b504d" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" fill="none"/>
+<g transform="translate(24 120)">
+<path d="M2 6H26V20H17L15 22H13L11 20H2Z M7 11V15 M14 11V15 M21 11V15 M5 24V25 M9 24V25 M19 24V25 M23 24V25" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="69" y="132" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Shadow page tables</text>
+<text x="69" y="157" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">The Arm MMU translates guest addresses.</text>
+<g transform="translate(24 187)">
+<path d="M1 8H25L19 2 M27 20H3L9 26" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="69" y="199" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Hardware memory ordering</text>
+<text x="69" y="224" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Apple’s TSO mode provides x86 ordering.</text>
+<g transform="translate(24 254)">
+<path d="M2 7H26 M2 21H26 M6 3V11 M21 17V25" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="69" y="266" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Memory-mapped I/O</text>
+<text x="69" y="291" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Register accesses trap into the runtime.</text>
+</g>
+<path d="M773 383L773 411" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M767 403L773 411L779 403" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<rect x="26" y="416" width="988" height="67" rx="11" fill="#141f30" stroke="#34455c" stroke-width="1.5"/>
+<g transform="translate(49 435)">
+<path d="M5 5H23V23H5Z M10 10H18V18H10Z M9 1V5 M15 1V5 M20 1V5 M9 23V27 M15 23V27 M20 23V27 M1 9H5 M1 15H5 M1 20H5 M23 9H27 M23 15H27 M23 20H27" stroke="#c1ccda" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="95" y="458" font-size="24" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Apple Silicon</text>
+<text x="987" y="458" font-size="21" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="end" letter-spacing="0" fill="#c1ccda">Both execute translated code on the same processor.</text>
+</svg>

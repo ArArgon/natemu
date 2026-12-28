@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="604" viewBox="0 0 1040 604" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">Inside natemu on macOS</title>
+<desc id="desc">The Arm virtual machine and the natemu host process run under macOS. Guest applications and kernel run translated at EL0. The EL1 runtime handles faults, interrupts, shadow paging and baseline compilation. The host compiles optimized code and emulates devices.</desc>
+<rect x="1" y="1" width="1038" height="602" rx="18" fill="#0d141f" stroke="#34455c" stroke-width="1.5"/>
+<g transform="translate(26 19)">
+<path d="M3 4H25Q27 4 27 6V23Q27 25 25 25H3Q1 25 1 23V6Q1 4 3 4Z M2 10H26 M6 7H6.3 M10 7H10.3" stroke="#c1ccda" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="66" y="42" font-size="23" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">macOS</text>
+<text x="1010" y="41" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="end" letter-spacing="0" fill="#c1ccda">Apple Silicon</text>
+<rect x="26" y="66" width="521" height="511" rx="13" fill="#102328" stroke="#27574f" stroke-width="1.5"/>
+<g transform="translate(46 86)">
+<path d="M2 9L14 2L26 9V21L14 27L2 21Z M2 9L14 15L26 9 M14 15V27" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="85" y="109" font-size="26" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#63e6c0">Arm VM</text>
+<text x="525" y="108" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="end" letter-spacing="0" fill="#c1ccda">Hypervisor.framework</text>
+<rect x="45" y="132" width="483" height="112" rx="10" fill="#112d30" stroke="#306659" stroke-width="1.5"/>
+<text x="65" y="164" font-size="16" font-family="Menlo, Consolas, monospace" font-weight="bold" text-anchor="start" letter-spacing="1.4" fill="#63e6c0">EL0</text>
+<text x="122" y="164" font-size="23" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Translated code</text>
+<text x="65" y="197" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">The x86 kernel and its applications</text>
+<text x="65" y="222" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">execute as ARM64 code.</text>
+<path d="M210 249L210 308" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M204 300L210 308L216 300" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<text x="196" y="285" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="end" letter-spacing="0" fill="#c1ccda">Traps and faults</text>
+<path d="M363 308L363 249" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M369 257L363 249L357 257" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<text x="377" y="285" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Resume</text>
+<rect x="45" y="313" width="483" height="244" rx="10" fill="#112d30" stroke="#306659" stroke-width="1.5"/>
+<text x="65" y="348" font-size="16" font-family="Menlo, Consolas, monospace" font-weight="bold" text-anchor="start" letter-spacing="1.4" fill="#63e6c0">EL1</text>
+<text x="122" y="348" font-size="23" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">natemu runtime</text>
+<g transform="translate(65 371)">
+<path d="M8 6L1 14L8 22 M20 6L27 14L20 22 M17 3L11 25" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="108" y="394" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Baseline compiler and block linking</text>
+<g transform="translate(65 417)">
+<path d="M2 6H26V20H17L15 22H13L11 20H2Z M7 11V15 M14 11V15 M21 11V15 M5 24V25 M9 24V25 M19 24V25 M23 24V25" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="108" y="440" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Shadow paging and MMIO</text>
+<g transform="translate(65 463)">
+<path d="M2 7H26 M2 21H26 M6 3V11 M21 17V25" stroke="#63e6c0" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="108" y="486" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Exceptions and interrupt delivery</text>
+<path d="M65 505H508" stroke="#306659" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" fill="none"/>
+<text x="65" y="539" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Translated code is shared across vCPUs.</text>
+<rect x="701" y="66" width="313" height="409" rx="13" fill="#141f31" stroke="#334b70" stroke-width="1.5"/>
+<g transform="translate(721 86)">
+<path d="M3 4H25Q27 4 27 6V23Q27 25 25 25H3Q1 25 1 23V6Q1 4 3 4Z M2 10H26 M6 7H6.3 M10 7H10.3" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1" fill="none"/>
+</g>
+<text x="760" y="109" font-size="26" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#9ebcff">Host process</text>
+<rect x="720" y="132" width="275" height="194" rx="10" fill="#192b47" stroke="#3b567f" stroke-width="1.5"/>
+<text x="738" y="167" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">FEX-based compiler</text>
+<text x="738" y="201" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Handles complex blocks</text>
+<text x="738" y="227" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">and optimizes frequently</text>
+<text x="738" y="253" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">executed code.</text>
+<path d="M738 272H976" stroke="#3b567f" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" fill="none"/>
+<text x="738" y="305" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Persistent code cache</text>
+<rect x="720" y="346" width="275" height="110" rx="10" fill="#192b47" stroke="#3b567f" stroke-width="1.5"/>
+<text x="738" y="377" font-size="22" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="start" letter-spacing="0" fill="#f2f6fc">Virtual devices</text>
+<text x="738" y="410" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">Disk, network, audio,</text>
+<text x="738" y="435" font-size="20" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="start" letter-spacing="0" fill="#c1ccda">display and input</text>
+<path d="M533 382H624V225H715 M541 376L533 382L541 388 M707 219L715 225L707 231" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<text x="624" y="182" font-size="18" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="middle" letter-spacing="0" fill="#9ebcff">Host</text>
+<text x="624" y="205" font-size="18" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="middle" letter-spacing="0" fill="#9ebcff">compilation</text>
+<path d="M533 431L715 431" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M707 437L715 431L707 425" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M541 425L533 431L541 437" stroke="#9ebcff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<text x="624" y="419" font-size="18" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="middle" letter-spacing="0" fill="#9ebcff">Device I/O</text>
+<path d="M858 460L858 501" stroke="#c1ccda" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M852 493L858 501L864 493" stroke="#c1ccda" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<path d="M864 468L858 460L852 468" stroke="#c1ccda" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3" fill="none"/>
+<rect x="701" y="506" width="313" height="71" rx="10" fill="#141f30" stroke="#34455c" stroke-width="1.5"/>
+<text x="857" y="536" font-size="21" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="bold" text-anchor="middle" letter-spacing="0" fill="#f2f6fc">Viewer and 3D renderer</text>
+<text x="857" y="561" font-size="19" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="normal" text-anchor="middle" letter-spacing="0" fill="#c1ccda">Optional macOS processes</text>
+</svg>

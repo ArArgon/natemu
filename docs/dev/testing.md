@@ -4,6 +4,22 @@
 the tests need (natemu itself, the fexc compiler, test programs, pinned tools) into a cache shared by all your
 checkouts; later runs reuse it. Nothing has to be copied from another machine.
 
+## Requirements
+
+Install the [natemu build tools](../guide/setup.md#without-the-wizard) and Python 3.11 or later.
+If `python3 --version` reports an older version, put the newer Python first on your PATH.
+Install the additional tools for the test suite.
+
+```sh
+brew install glib pixman zstd nasm e2fsprogs acpica dtc
+```
+
+Tests that build Linux inputs or seed reference answers locally also use Apple's `container`.
+For local builds, run `brew install container` and `container system start`.
+
+Run `tools/workspace check --tests` from the checkout to check prerequisites. Each test run
+also reports missing tools for the selected cases before it starts work.
+
 ## Everyday commands
 
 This section is enough for most work; the ones after it are the reference.
@@ -47,8 +63,8 @@ one that matches nothing exits with status 4 before anything is queued or built.
 
 **Running on another Mac over ssh.** A login over ssh gets a soft open-file limit of 256, too few for a natemu boot
 (it fails with `fexc channel: shm_open: Too many open files`): `ulimit -n 61440` is macOS's per-process maximum
-(`kern.maxfilesperproc`). A non-interactive ssh command also lacks Homebrew on its PATH; put Homebrew's LLVM first, as
-the [README](../../README.md) says. A clone there also needs a local `main` branch: `run` diffs against it, and the
+(`kern.maxfilesperproc`). For non-interactive ssh, set up Homebrew on PATH as shown above.
+A clone there also needs a local `main` branch: `run` diffs against it, and the
 `fexc-replay` case builds the compiler at the checkout's merge base with `main` (without one it fails with "no merge
 base with main").
 
