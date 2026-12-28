@@ -66,10 +66,20 @@ class WindowsDriver(unittest.TestCase):
         return d
 
     def test_check(self):
-        build.check(self.package(), VERSION, {'/private/home'})
-        with self.stops('do not both carry'): build.check(self.package('100.7.0.1'), VERSION, set())
+        build.check(self.package(), VERSION)
+        build.check_paths(self.package(), {'/private/home'})
+        with self.stops('do not both carry'): build.check(self.package('100.7.0.1'), VERSION)
         for path in (b'/private/home', '/private/home'.encode('utf-16le')):
-            with self.stops('viogpu3d.sys contains the path'): build.check(self.package(extra=path), VERSION, {'/private/home'})
+            with self.stops('viogpu3d.sys contains the path'): build.check_paths(self.package(extra=path), {'/private/home'})
+
+    def test_venera_is_the_released_installer_and_its_package_is_cut_out(self):
+        setup, data = self.tmp / 'setup.exe', b'MZ..the package..'
+        pin = {'version': '0.2', 'url': 'https://venera/v0.2', 'sha256': hashlib.sha256(data).hexdigest(), 'package': [4, 11]}
+        with self.stops('no such file', pin['url']): build.venera_package(pin, setup)
+        setup.write_bytes(data)
+        self.assertEqual(build.venera_package(pin, setup), b'the package')
+        setup.write_bytes(data + b'.')
+        with self.stops('is not Venera', pin['url']): build.venera_package(pin, setup)
 
     def test_licenses(self):
         b, files = object.__new__(build.Build), {}
@@ -89,7 +99,8 @@ class WindowsDriver(unittest.TestCase):
         self.assertEqual((out / 'mesa-notices.txt').read_text(), '/*\n * Copyright A\n */\n\n/*\n * Copyright B\n */\n')
 
     def test_pins(self):
-        self.assertGreater(datetime.date.fromisoformat(PINS['date']), build.VIRTIO_WIN_DATE)
+        for p in (PINS, PINS['venera']): self.assertGreater(datetime.date.fromisoformat(p['date']), build.VIRTIO_WIN_DATE)
         for s in PINS['sources'].values(): self.assertRegex(s['commit'], '^[0-9a-f]{40}$')
         for p in PINS['packages'].values(): self.assertRegex(p['sha512'], '^[0-9a-f]{128}$')
-        self.assertIn(PINS['packages']['wdk']['version'], (HERE.parents[1] / 'docs/guide/windows-3d.md').read_text())
+        self.assertIn(PINS['packages']['wdk']['version'], guide := (HERE.parents[1] / 'docs/guide/windows-3d.md').read_text())
+        self.assertIn(PINS['venera']['name'], guide)

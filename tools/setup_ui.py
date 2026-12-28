@@ -27,9 +27,9 @@ import setup_lib
 
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
-         "files.apple_toolkit": "Game Porting Toolkit"}
+         "files.apple_toolkit": "Game Porting Toolkit", "files.venera": "Venera installer"}
 ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
-         "files.apple_toolkit": "Game_Porting_Toolkit_3.0.dmg, as downloaded"}
+         "files.apple_toolkit": "Game_Porting_Toolkit_3.0.dmg, as downloaded", "files.venera": "the .exe file, as downloaded"}
 KEYS = "Tab next field | Space tick, open a list | Page Up/Down scroll | Esc cancel"
 
 
@@ -57,7 +57,7 @@ class SetupApp(App):
         height: 1fr;
         padding: 0 2;
     }
-    #group-windows, #group-direct3d, #group-driver, #group-d3dmetal {
+    #group-windows, #group-direct3d, #group-driver, #group-d3dmetal, #group-venera {
         height: auto;
     }
     .section-title {
@@ -221,6 +221,7 @@ class SetupApp(App):
         self.query_one("#no-direct3d").display = windows and not graphics
         self.query_one("#group-driver").display = bool(routes)
         self.query_one("#group-d3dmetal").display = "d3dmetal" in routes
+        self.query_one("#group-venera").display = "venera" in routes
         self.query_one("#set-risk").display = bool(risky)
         for item in items:
             if item.image:     # what is left to do comes after this page
@@ -238,7 +239,7 @@ class SetupApp(App):
         lines = [*found.lines(short=True), *found.fixes(page=True)]
         if not found.build_ok():
             lines += [[], [("natemu cannot be built without what is marked ✗ under natemu.", "red")]]
-        elif found.missing("graphics", "windows", "driver", "dxmt", "d3dmetal"):
+        elif found.missing("graphics", "windows", "driver", *setup_lib.ROUTES):
             lines += [[], [("You can go on: a part is left out until what is marked ✗ is there.", "yellow")]]
         box = self.query_one("#prereq", Static)
         box.update(Text("\n").join(Text.assemble(*line) for line in lines))
@@ -274,6 +275,8 @@ class SetupApp(App):
                 with Vertical(id="group-d3dmetal"):
                     yield from file("files.apple_toolkit")
                     yield Checkbox("Use unsupported version at my own risk", value=False, id="set-risk")
+                with Vertical(id="group-venera"):
+                    yield from file("files.venera")
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)

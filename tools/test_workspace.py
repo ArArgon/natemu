@@ -990,7 +990,7 @@ class SetupLibTests(unittest.TestCase):
             def tick(name, value=True):
                 boxes[name].value = value
                 app.on_checkbox_changed(SimpleNamespace(checkbox=boxes[name], value=value))
-                shown = [n for n in ("#group-windows", "#no-direct3d", "#group-direct3d", "#group-driver", "#group-d3dmetal")
+                shown = [n for n in ("#group-windows", "#no-direct3d", "#group-direct3d", "#group-driver", "#group-d3dmetal", "#group-venera")
                          if boxes[n].display is True]
                 return shown, app.answers["graphics.windows"]
 
@@ -999,7 +999,7 @@ class SetupLibTests(unittest.TestCase):
             self.assertEqual((shown, routes), (["#group-windows", "#group-direct3d", "#group-driver"], ["dxmt"]))
             shown, routes = tick("#route-d3dmetal")
             self.assertEqual(("#group-d3dmetal" in shown, routes), (True, ["dxmt", "d3dmetal"]))
-            self.assertEqual(set(app.OFFERED), {"dxmt", "d3dmetal"}, "only what can be built")
+            self.assertIn("#group-venera", tick("#route-venera")[0])
 
 
 if __name__ == "__main__":

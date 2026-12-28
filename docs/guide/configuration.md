@@ -123,7 +123,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `vram_mib` | `32` (`64` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 | | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
-| `[display.acceleration.venus]` | `enabled` | `false` | virtio-gpu only: Vulkan and OpenGL programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
+| `[display.acceleration.venus]` | `enabled` | `false` | virtio-gpu only: Vulkan and OpenGL programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)), and Direct3D programs in Windows 10 with [Venera's driver](windows-3d.md#venera) |
 | | `backend` | `"auto"` | The Mac's Vulkan driver: `"kosmickrisp"` (macOS 26 and later), `"moltenvk"`, or `"auto"` for the better one this macOS can run |
 | `[display.acceleration.neptune]` | `enabled` | `false` | virtio-gpu only, macOS 26 and later: Direct3D programs in Windows 10 draw on the Mac's GPU ([3D graphics](graphics.md#direct3d-in-windows)). Only for a Windows you trust: the renderer has [known holes](windows-3d.md). It and Venus may both be on |
 | | `backend` | `"dxmt"` | What carries out Direct3D on the Mac: `"dxmt"` (Direct3D 10 and 11) or `"d3dmetal"` (10 to 12, and 9 but slowly; needs Rosetta) |

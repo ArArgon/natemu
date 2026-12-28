@@ -31,7 +31,8 @@ QUERY_BUDGET = 20.0
 NO_ANSWER = "could not check: no answer in time"
 MIN_MACOS = 15  # hv_gic_create, which natemu needs, arrived in macOS 15
 GROUPS = {"build": "natemu", "guided": "the setup pages", "vms": "some VMs", "graphics": "3D graphics", "windows": "Windows guests",
-          "driver": "the 3D driver for Windows", "dxmt": "Direct3D with DXMT", "d3dmetal": "Direct3D with D3DMetal", "tests": "natemu's own tests"}
+          "driver": "the 3D driver for Windows", "dxmt": "Direct3D with DXMT", "d3dmetal": "Direct3D with D3DMetal", "venera": "Direct3D with Venera",
+          "tests": "natemu's own tests"}
 VIRTIO_WIN = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
 APPLE_TOOLKIT = "https://developer.apple.com/games/game-porting-toolkit/"
 
@@ -318,8 +319,8 @@ def homebrew(formula: str) -> Optional[Path]:
 
 
 @functools.lru_cache(maxsize=None)
-def _sha512(path: str, size: int, mtime_ns: int) -> str:
-    h = hashlib.sha512()
+def _hash(path: str, size: int, mtime_ns: int, kind: str) -> str:
+    h = hashlib.new(kind)
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
@@ -370,8 +371,8 @@ def virtio_item(path: str) -> CheckItem:
                       "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", ("virtio-win.iso", VIRTIO_WIN), _not_virtio_win)
 
 
-def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Sequence[str], macos: str) -> List[CheckItem]:
-    """What Windows guests and these Direct3D routes need. `packages`: Microsoft's, from the driver's pins.toml. A few file reads and one short
+def check_windows(settings: Dict[str, Any], pins: Dict[str, Any], routes: Sequence[str], macos: str) -> List[CheckItem]:
+    """What Windows guests and these Direct3D routes need. `pins`: the driver's pins.toml. A few file reads and one short
     command: the pages run it at every change."""
     items = [virtio_item(settings["files.virtio_iso"])]
     if not routes:
@@ -385,16 +386,20 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
         items += [CheckItem("macOS 26", False, f"this is macOS {macos}; Direct3D for Windows guests needs 26 or later", r, always=True) for r in ("driver", *routes)]
     for name, program in (("llvm", "clang-cl"), ("lld", "lld-link")):
         formula(name, "driver", "it compiles the driver", program)
-    for key, package in packages.items():
-        def other(path: Path, package=package) -> Optional[str]:
+
+    def unlike(package: Dict[str, Any], kind: str) -> Callable[[Path], Optional[str]]:
+        def other(path: Path) -> Optional[str]:
             st = path.stat()
-            same = _sha512(str(path), st.st_size, st.st_mtime_ns) == package["sha512"]
+            same = _hash(str(path), st.st_size, st.st_mtime_ns, kind) == package[kind]
             return None if same else f"{path}: not version {package['version']} of {package['name']}, or damaged"
+        return other
+
+    for key, package in pins.get("packages", {}).items():
         items.append(_file_item(
             f"Microsoft's {key.upper()} package", "driver", f"files.microsoft_{key}", settings[f"files.microsoft_{key}"],
             "not chosen; see below",
             (f"{package['name']} {package['version']} (\"Download package\" on that page; Microsoft's licence applies)",
-             f"https://www.nuget.org/packages/{package['name']}/{package['version']}"), other))
+             f"https://www.nuget.org/packages/{package['name']}/{package['version']}"), unlike(package, "sha512")))
     if "dxmt" in routes:
         formula("llvm@15", "dxmt", "DXMT is built with it")
     if "d3dmetal" in routes:
@@ -402,6 +407,9 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
         rosetta = query(["arch", "-x86_64", "/usr/bin/true"], time.monotonic() + COMMAND_TIMEOUT)[1]
         items.append(CheckItem("Rosetta", rosetta in (None, NO_ANSWER), rosetta if rosetta == NO_ANSWER else "not found; D3DMetal 3.0 is Intel code" if rosetta else "installed",
                                "d3dmetal", command="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER, always=True))
+    if "venera" in routes and (package := pins.get("venera")):
+        items.append(_file_item("Venera's installer", "venera", "files.venera", settings["files.venera"], "not chosen; see below",
+                                (f"{package['name']} (24 MB; leave it closed: this tool takes the driver out of it)", package["url"]), unlike(package, "sha256")))
     return items
 
 

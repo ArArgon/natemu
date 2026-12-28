@@ -107,6 +107,7 @@ SETTINGS = [
     S("3d", "display.acceleration.neptune.enabled", "Direct3D (Neptune)", "bool", False, hint="Trusted guests only"),
     S("3d", "display.acceleration.neptune.backend", "Direct3D backend", "choice", "dxmt", (("DXMT (Direct3D 10-11)", "dxmt"), ("D3DMetal (Direct3D 9-12)", "d3dmetal"))),
     S("3d", "", "Attach driver CD", "button:3d", hint="Windows guest: run install.cmd"),
+    S("3d", "", "Attach driver CD", "button:venera", hint="Windows 10: Direct3D 9-12 on Vulkan"),
 
     S("sound", "audio.device", "Sound card", "choice", "none", (("Intel HD Audio", "hda"), ("None", "none"))),
     S("input", "machine.tablet", "Tablet", "bool", False, hint="Absolute pointer, no capture"),
@@ -285,7 +286,7 @@ class Device:
     def __init__(self, kind: str, values: Optional[Dict[str, Any]] = None, *, index: Optional[int] = None, disc: str = "", filled: bool = False) -> None:
         self.kind, self.values = kind, values or {}
         self.index = index      # its place in the file's [[list]], None for one that is not in it
-        self.disc = disc        # which driver CD it is: "3d", "virtio" or ""
+        self.disc = disc        # which driver CD it is: one of DISCS, "virtio" or ""
         self.filled = filled    # a template put it here
         self.touched: set = set()
 
@@ -305,7 +306,8 @@ def _flat(data: Dict[str, Any], prefix: str = "") -> Iterator[Tuple[str, Any]]:
             yield f"{prefix}{name}", value
 
 
-WAITING = "\n".join([setup_lib.DISC_WAITS, *(f"# {line}" for line in setup_lib.DRIVER_DISC)])
+DISCS = {"3d": "driver", "venera": "venera"}     # the 3D driver CDs, each with its part of the build; Windows has the driver of one
+WAITING = {disc: "\n".join([setup_lib.DISC_WAITS, *(f"# {line}" for line in setup_lib.DISC_LINES[part])]) for disc, part in DISCS.items()}
 NEW = {"iso": "Install from ISO", "disk": "Import disk image", "debian": "Debian 13 cloud image", "template": "Blank vm.toml"}
 TEMPLATES = {"linux": "Linux", "windows": "Windows 10", "windows7": "Windows 7"}
 
@@ -373,8 +375,7 @@ class Vm:
                 cd = kind == "disk" and item.get("media") == "cdrom"
                 if kind != "serial" or n == 0:     # natemu takes more consoles; the others stay as they are
                     self.lists.append(Device("cd" if cd else kind, values, index=n, disc=self.disc_of(str(item.get("path", ""))) if cd else ""))
-        if WAITING in self.text:
-            self.lists.append(Device("cd", {"disk.id": "natemu3d"}, index=-1, disc="3d"))
+        self.lists += [Device("cd", {"disk.id": "natemu3d"}, index=-1, disc=disc) for disc, lines in WAITING.items() if lines in self.text]
 
     # ---- values
 
@@ -411,7 +412,7 @@ class Vm:
             source = get("new.source")
             return f"New, {get('new.size') or BY_KEY['new.size'].default}" if source == "new" else f"Debian 13, {get('new.size')}" if source == "debian" else name("disk.path") or "No image"
         if device.kind == "cd":
-            return ("natemu 3D driver" + (" (not built)" if self.waits(device) else "")) if device.disc == "3d" else name("disk.path") or "No image"
+            return ({"3d": "natemu 3D driver", "venera": "Venera 3D driver"}[device.disc] + (" (not built)" if self.waits(device) else "")) if device.disc in DISCS else name("disk.path") or "No image"
         if device.kind == "serial":
             return (name("serial.output") or "Terminal") + (", console" if get("console.id") else "")
         return {
@@ -428,26 +429,27 @@ class Vm:
 
     def disc_file(self, disc: str) -> str:
         """The driver CD as a VM's file names it; "" when there is none."""
-        if disc == "3d":
-            return setup_lib.DISC_PATH
+        if disc in DISCS:
+            return setup_lib.DISC_PATHS[DISCS[disc]]
         path = self.settings["files.virtio_iso"]
         return "" if setup_lib.no_network(path) else setup_lib.from_vm(self.ws, Path(path))
 
     def disc_of(self, path: str) -> str:
-        return "3d" if path.endswith(Path(setup_lib.DISC_PATH).name) else "virtio" if path and path == self.disc_file("virtio") else ""
+        return next((d for d in DISCS if path.endswith(Path(self.disc_file(d)).name)), "") or ("virtio" if path and path == self.disc_file("virtio") else "")
 
     def waits(self, device: Device) -> bool:
-        """natemu's 3D driver CD, which is not built yet: the build puts it in."""
-        return device.disc == "3d" and not (self.ws / "lib" / setup_lib.PARTS["driver"].path).is_file()
+        """A 3D driver CD, which is not built yet: the build puts it in."""
+        return device.disc in DISCS and not (self.ws / "lib" / setup_lib.PARTS[DISCS[device.disc]].path).is_file()
 
     def disc_problem(self, disc: str) -> str:
         """What to do about a driver CD that is not there."""
         run = lambda what: setup_lib.command(setup_lib.REPO, self.ws, what)
         if disc == "virtio":
             return "" if self.disc_file(disc) else f"No virtio-win.iso. Run: {run('config files.virtio_iso=PATH')}"
-        if not self.waits(Device("cd", disc="3d")):
+        if not self.waits(Device("cd", disc=disc)):
             return ""
-        return f"Not built. Run: {run('build') if self.routes else run('config graphics.windows=dxmt')}"
+        chosen = any(setup_lib.disc_of(r) == DISCS[disc] for r in self.routes)
+        return f"Not built. Run: {run('build') if chosen else run('config graphics.windows=' + ','.join([*self.routes, 'venera' if disc == 'venera' else 'dxmt']))}"
 
     def backend_problem(self) -> str:
         route = self.values.get("display.acceleration.neptune.backend", "dxmt")
@@ -458,9 +460,20 @@ class Vm:
 
     def attach(self, disc: str, filled: bool = False) -> Device:
         used = {d.values.get("disk.id") for d in self.disks()}
-        name = {"3d": "natemu3d", "virtio": "drivers"}[disc]
+        name = "drivers" if disc == "virtio" else "natemu3d"
         device = Device("cd", {"disk.id": name if name not in used else self.free_id("cd"), "disk.path": self.disc_file(disc)}, disc=disc, filled=filled)
         return device
+
+    def insert(self, disc: str) -> None:
+        """The user attaches a driver CD. A 3D driver takes the place of the other one, and Venera's needs Vulkan and not Neptune."""
+        if disc in DISCS:
+            self.devices = [d for d in self.devices if d.disc not in DISCS]
+            self.dropped |= set(DISCS) - {disc}
+        if disc == "venera":
+            for key, on in (("venus", True), ("neptune", False)):
+                self.set(self.devices[0], f"display.acceleration.{key}.enabled", on)
+        self.devices.append(self.attach(disc))
+        self.sort()
 
     def disks(self) -> List[Device]:
         return [d for d in getattr(self, "devices", self.lists) if d.kind in MANY]
@@ -479,14 +492,18 @@ class Vm:
     def fill_in(self, template: str) -> None:
         """A template sets values, but none that the user set."""
         filled, self.template = setup_lib.preset(template), template
+        route = setup_lib.first_route(self.settings, template) if filled.direct3d else setup_lib.NO_ROUTE
         new = {"machine.hyperv": filled.hyperv, "machine.rtc": filled.rtc, "boot.uefi.legacy_video": filled.legacy_video,
-               "display.acceleration.neptune.enabled": filled.direct3d and bool(self.routes), "display.acceleration.neptune.backend": (self.routes or ["dxmt"])[0]}
+               "display.acceleration.neptune.enabled": route not in (setup_lib.NO_ROUTE, "venera"),
+               "display.acceleration.neptune.backend": next((r for r in self.routes if r != "venera"), "dxmt")}
+        if self.kind or route == "venera":
+            new["display.acceleration.venus.enabled"] = route == "venera"
         self.values.update({k: v for k, v in new.items() if k not in self.touched})
         root = next((d for d in self.disks() if d.kind == "disk"), None)
         if root and root.index is None and root.values["new.source"] != "debian":
             root.values.update({k: v for k, v in {"new.size": filled.disk_size, "disk.bus": filled.disk_bus}.items() if k not in root.touched})
         devices = getattr(self, "devices", self.lists)
-        for disc, wanted in (("virtio", filled.virtio_disc and bool(self.disc_file("virtio"))), ("3d", new["display.acceleration.neptune.enabled"])):
+        for disc, wanted in (("virtio", filled.virtio_disc and bool(self.disc_file("virtio"))), ("3d", new["display.acceleration.neptune.enabled"]), ("venera", route == "venera")):
             there = next((d for d in devices if d.disc == disc), None)
             if wanted and not there and disc not in self.dropped:
                 devices.append(self.attach(disc, filled=True))
@@ -669,10 +686,11 @@ class Vm:
             del want[name][n]
             if not want[name]:
                 del want[name]
-        if WAITING in self.text and not any(d.index == -1 for d in self.devices):
-            note = setup_lib.DISC_NOTES["3d"] + "\n"
-            whole = lines.text()
-            lines = Lines(whole.replace(note + WAITING, WAITING).replace("\n" + WAITING + "\n", "", 1))
+        for disc, waiting in WAITING.items():
+            if waiting in self.text and not any(d.index == -1 and d.disc == disc for d in self.devices):
+                note = setup_lib.DISC_NOTES["3d"] + "\n"
+                whole = lines.text()
+                lines = Lines(whole.replace(note + waiting, waiting).replace("\n" + waiting + "\n", "", 1))
         for d in sorted((d for d in self.devices if d.kind in LISTS and d.index is None), key=lambda d: d.kind == "disk"):     # CDs first, as the installers were tried
             name = LISTS[d.kind]
             if d.kind == "serial" and not d.values.get("console.id", "").strip():
@@ -680,17 +698,17 @@ class Vm:
                     raise SetupError("Serial, consoles: the virtio console has no ID")
                 continue
             if self.waits(d):
-                lines._insert([t for t in lines.tables() if t.name == ("disk",)], [setup_lib.DISC_NOTES["3d"], *WAITING.split("\n")])
+                lines._insert([t for t in lines.tables() if t.name == ("disk",)], [setup_lib.DISC_NOTES["3d"], *WAITING[d.disc].split("\n")])
                 continue
             made = self._new_disk(d, go) if d.kind == "disk" and d.values["new.source"] != "debian" else {"path": "disk.raw"} if d.kind == "disk" else {}
             values = self._changes(d, {}, f"{name}.")
             if d.kind == "cd":
-                if "path" not in values and d.disc != "3d":
+                if "path" not in values and d.disc not in DISCS:
                     raise SetupError(f"{self.title(d)}: no ISO image chosen")
                 values.update({"media": "cdrom", "readonly": True})
             values.update(made)
             values = {k: v for k, v in sorted(values.items(), key=lambda kv: kv[0] != "id") if v is not None}
-            lines.add(name, values, setup_lib.DISC_NOTES.get("iso" if d.values.get("disk.id") == "iso" else d.disc, "") if d.kind == "cd" else "")
+            lines.add(name, values, setup_lib.DISC_NOTES.get("iso" if d.values.get("disk.id") == "iso" else "3d" if d.disc in DISCS else d.disc, "") if d.kind == "cd" else "")
             want.setdefault(name, []).append({k: tomllib.loads(f"x = {_written(v)}")["x"] for k, v in values.items()})
         text = lines.text()
         with contextlib.suppress(ValueError):
@@ -757,14 +775,14 @@ class Vm:
 
     def next_steps(self) -> List[str]:
         """What to tell the user after save()."""
-        on, disc = self.values.get("display.acceleration.neptune.enabled"), any(d.disc == "3d" and d.index is None for d in self.devices)
+        on, disc = self.values.get("display.acceleration.neptune.enabled"), next((d.disc for d in self.devices if d.disc in DISCS and d.index is None), "")
         virtio = any(d.disc == "virtio" for d in self.devices)
         notes = [f"Note: {self.firmware_note}"] if self.kind and getattr(self, "firmware_note", None) else []
         if self.kind == "iso":
             notes += setup_lib.installer_notes(self.template, net=any(d.kind == "nic" for d in self.devices), drivers=virtio)
         if self.kind or disc or "display.acceleration.neptune.enabled" in self.touched and on:
-            parts = setup_lib.windows_parts(self.ws, route=self.values.get("display.acceleration.neptune.backend", "dxmt") if on else setup_lib.NO_ROUTE,
-                                            display_dev=self.values.get("display.device", "none"), driver_disc=disc, virtio_iso=virtio and self.template == "windows" and bool(self.kind))
+            parts = setup_lib.windows_parts(self.ws, route="venera" if disc == "venera" else self.values.get("display.acceleration.neptune.backend", "dxmt") if on else setup_lib.NO_ROUTE,
+                                            display_dev=self.values.get("display.device", "none"), driver_disc=bool(disc), virtio_iso=virtio and self.template == "windows" and bool(self.kind))
             notes += parts.next_steps
         return notes
 

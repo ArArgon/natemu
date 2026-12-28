@@ -209,9 +209,36 @@ class VmFileTests(unittest.TestCase):
         (self.ws / "lib/renderer/neptune/dxmt").mkdir(parents=True)
         (self.ws / "lib/windows").mkdir()
         (self.ws / "lib/windows/natemu-neptune.iso").write_text("disc")
-        setup_lib._tell_windows_vms(self.ws, "")
+        setup_lib._tell_windows_vms(self.ws, "driver", "")
         cfg = tomllib.loads(vm.file.read_text())
         self.assertEqual(([d["id"] for d in cfg["disk"]], cfg["display"]["acceleration"]["neptune"]), (["iso", "root", "natemu3d"], {"enabled": True, "backend": "dxmt"}))
+
+    def test_venera_and_neptune_take_each_others_place(self):
+        setup_lib.write_settings(self.ws, {"graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["venera"]})
+        for template, discs, on in (("windows", ["", "venera"], "venus"), ("windows7", [""], ""), ("linux", [""], "")):
+            vm = self.new("iso", template, template)
+            self.assertEqual([d.disc for d in vm.devices if d.kind == "cd"], discs, template)
+            self.assertEqual([k for k in ("venus", "neptune") if vm.values[f"display.acceleration.{k}.enabled"]], [on] if on else [], template)
+        vm = self.new("iso", "w", "windows")
+        vm.set(self.device(vm, "cd"), "disk.path", str(self.iso))
+        vm.save()
+        waiting = vm.file.read_text()
+        self.assertEqual(tomllib.loads(waiting)["display"]["acceleration"], {"venus": {"enabled": True}})
+        self.assertEqual([d["id"] for d in tomllib.loads(waiting)["disk"]], ["iso", "root"])
+        (self.ws / "lib/windows").mkdir()
+        for name in ("neptune", "venera"):
+            (self.ws / f"lib/windows/natemu-{name}.iso").write_text("disc")
+        setup_lib._tell_windows_vms(self.ws, "driver", "")
+        self.assertEqual(vm.file.read_text(), waiting, "the other disc")
+        setup_lib._tell_windows_vms(self.ws, "venera", "")
+        paths = lambda: [d["path"] for d in tomllib.loads(vm.file.read_text())["disk"] if d["id"] == "natemu3d"]
+        self.assertEqual(paths(), ["../../lib/windows/natemu-venera.iso"])
+        for disc, name in (("3d", "neptune"), ("venera", "venera")):
+            again = Vm(self.ws, "", "w")
+            again.insert(disc)
+            again.save()
+            self.assertEqual(paths(), [f"../../lib/windows/natemu-{name}.iso"])
+            self.assertEqual("install.cmd" in "\n".join(again.next_steps()), disc == "venera", "Neptune is a tick of its own")
 
     def test_a_template_fills_in_values_and_keeps_the_users(self):
         setup_lib.write_settings(self.ws, {"graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt"]})

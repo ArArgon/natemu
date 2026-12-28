@@ -1,4 +1,4 @@
-# The Windows 3D driver for Neptune
+# The Windows 3D drivers for Neptune and Venera
 
 Neptune carries Direct3D calls from Windows to a Mac-side library (DXMT or D3DMetal). Inside Windows it needs a display driver.
 `tools/windows-driver/build.py` builds ours and an installer onto a disc image, on the user's Mac: Microsoft's packages may not be
@@ -18,6 +18,8 @@ passed on, so there is no ready-made one. [The guide](../guide/windows-3d.md) is
 
 Both backends use this one driver. It and the renderer on the Mac are a pair: the protocol between them has no version check that
 catches every change, so their pins move together. Neptune's Vulkan driver is left out of the package.
+
+The other disc, `natemu-venera.iso`, has [Venera's driver](#venera).
 
 ## Building it
 
@@ -92,6 +94,38 @@ with the values and without them. So did single GPU jobs of growing length, thre
 macOS ended all ten longer ones in every run ("Impacting Interactivity" in the host's log). Windows logged no graphics time-out. In one
 earlier run with the values, jobs of up to 4.5 s went through; it did not happen again. As macOS ends long jobs first, these runs do not show
 what Windows would do with a job that really hangs. The Windows program is not told that its job was ended: it reads old or partial results.
+
+## Venera
+
+Venera's drivers turn Direct3D into Vulkan inside Windows (DXVK for 10 and 11, vkd3d-proton for 12; 9 goes through Windows' own Direct3D 12 layer) and send it through Venus, as Linux guests do. On the Mac it needs
+nothing of its own, only `[display.acceleration.venus]`. `build.py --venera SETUP.exe` makes its disc, `lib/windows/natemu-venera.iso` (22 MB):
+
+| File in `driver` | From |
+|---|---|
+| `venera.wim` | the driver package, cut unchanged out of the installer that Venera released; `pins.toml` has its SHA-256 and the place of the package in it |
+| `natemu_d3d12.dll`, `natemu_d3d12_32.dll` | `venera12.cpp` |
+| `DriverVer.txt` | the date and version for the INF |
+
+**The user supplies the installer.** Venera is MIT, but the vkd3d-proton in it is LGPL, and natemu passes neither on.
+
+**`venera12.cpp`** stands before Venera's Direct3D 12 driver. That one offers a single version of the driver interface, 0092, which Windows 10 does not know, so
+Direct3D 12, and 9 on top of it, did not start. The DLL offers 0075 too and translates the one structure that differs, the description of a resource.
+
+**The installer** is the same `install.ps1`; it knows the disc by `venera.wim`. It has Windows unpack the image, changes the INF (Windows 10 from build 19041, natemu's
+display adapter, the DLL before `venera_d3d12.dll`, date and name) and then signs and installs as for Neptune. Before that it removes the other disc's driver, because
+Windows would keep the one with the newer date.
+
+**Versions.** The version stays Venera's, which its `viogpu3d.sys` carries, so a change to what is on the disc raises the `date` under `[venera]` in `pins.toml`.
+
+Its INF is otherwise Venera's own. So it writes `TdrDebugMode` = 1 for the whole of Windows, which natemu's INF for Windows 10 [leaves out](#the-installer).
+
+Experiment with Venera v0.2.5 (December 27, 2026, M2 Max, a copy of Windows 10 build 19044, virglrenderer 64f55855 and Mesa bafecf22): installed from the disc with one
+"y" and two restarts; 34 of the test panel's 36 programs pass, all of those for Direct3D 9, 11 and 12. The two Vulkan window tests fail because
+Windows has no `vulkan-1.dll`. Then Neptune's disc went over it: the installer removed Venera's driver and its
+certificate, and with DXMT the panel gave the usual 21. The other direction was not tried.
+
+An earlier experiment found that Unigine Heaven in Direct3D 11 crashes Mesa on the Mac: its blend equations read a fourth component of a second blend colour that has three.
+The two-line fix is on our Mesa fork (7d04a3c8) and not in the renderer natemu builds.
 
 ## Windows 7
 

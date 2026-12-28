@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Builds the disc with natemu's Windows 3D driver for Neptune, on a Mac.
+"""Builds the disc with natemu's Windows 3D driver, for Neptune or for Venera, on a Mac.
 
-  build.py [--work DIR] WDK.nupkg SDK.nupkg OUT.iso
+  build.py [--work DIR] [--venera SETUP.exe] WDK.nupkg SDK.nupkg OUT.iso
 
 WDK.nupkg and SDK.nupkg are Microsoft's packages, downloaded by the user; pins.toml names them. DIR keeps the sources and the unpacked
-packages for the next build. Needs LLVM's clang-cl and lld-link, on PATH or Homebrew's llvm and lld, and git. OUT.iso is replaced only by a finished build.
+packages for the next build. SETUP.exe is the installer Venera released, also downloaded by the user: the disc then carries its driver.
+Needs LLVM's clang-cl and lld-link, on PATH or Homebrew's llvm and lld, and git. OUT.iso is replaced only by a finished build.
 Nothing of Microsoft's goes on the disc. What each part is made from: docs/design/windows-3d-driver.md.
 """
 import argparse, concurrent.futures, datetime, hashlib, os, re, shutil, subprocess, sys, tempfile, zipfile
@@ -83,7 +84,7 @@ def fetch(name, src, work):
 class Build:
     def __init__(self, pins, kits, src, tmp):
         self.kits, self.src, self.tmp = kits, src, tmp
-        self.version = f'100.7.{pins["revision"]}.1'
+        self.version = f'100.7.{pins["revision"]}.1' if src else pins['venera']['version']
         self.commits = {n: s['commit'][:10] for n, s in pins['sources'].items()}
         self.cl = tool('llvm', 'clang-cl')
         self.rc, self.dlltool, self.nm = (self.cl.with_name(n) for n in ('llvm-rc', 'llvm-dlltool', 'llvm-nm'))      # one LLVM's
@@ -187,6 +188,15 @@ BLOCK "VarFileInfo" {{ VALUE "Translation", 0x409, 1200 }} }}\n''')
         run(self.link, *self.link_flags, '/dll', '/nodefaultlib', '/entry:DllMain', f'/def:{s / "npt7/npt7.def"}', '/noimplib', f'/out:{stand_in}',
             self.resource(name, 'npt7.dll', 'Neptune on Windows 7, for natemu', 4), *objects, *self.import_libs(name, arch, objects))
 
+    def venera12(self, arch, out):
+        """What Venera's Direct3D 12 driver lacks for Windows 10, in a DLL before it."""
+        name = 'venera12-' + arch
+        objects = self.compile(name, arch, [HERE / 'venera12.cpp', HERE / 'runtime.cpp'], [*self.user, '-DNTDDI_VERSION=0x0A000010'], HERE)
+        exports = self.tmp / f'{name}.def'
+        exports.write_text('EXPORTS\nOpenAdapter12\n')
+        run(self.link, *self.link_flags, '/dll', '/nodefaultlib', '/entry:start', f'/def:{exports}', '/noimplib', f'/out:{out}',
+            self.resource(name, out.name, 'Venera\'s Direct3D 12 driver for Windows 10, by natemu', 4), *objects, *self.import_libs(name, arch, objects))
+
     def helper(self, folder, out, source='viogpu-wddm', top=''):
         s = self.src[source]
         sources = sorted(str(p.relative_to(s)) for p in (s / top / folder).glob('*.cpp') if p.name != 'pch.cpp') + [f'{top}shared/log.cpp', f'{top}shared/pipe.cpp']
@@ -238,15 +248,51 @@ BLOCK "VarFileInfo" {{ VALUE "Translation", 0x409, 1200 }} }}\n''')
         (out / 'viogpu3d.inf').write_bytes(t.replace('\n', '\r\n').encode('ascii'))
 
 
-def check(folder, version, private):
-    """Refuses a package that Windows would install and then not start, or that names a folder of this Mac."""
+def check(folder, version):
+    """Refuses a package that Windows would install and then not start."""
     if not (m := re.search(rb'DriverVer = [\d/]+,([\d.]+)', (folder / 'viogpu3d.inf').read_bytes())): stop('viogpu3d.inf has no version')
     wide = lambda s: s.encode('utf-16le')
     if m[1].decode() != version or wide('FileVersion') + b'\0' * 2 not in (d := (folder / 'viogpu3d.sys').read_bytes()) or wide(version + '\0') not in d:
         stop(f'viogpu3d.sys and viogpu3d.inf do not both carry version {version}; Windows would leave the device off')
+
+
+def check_paths(folder, private):
+    """Refuses files that name a folder of this Mac."""
     for f in folder.iterdir():
         for p in private:
-            if p.encode() in (d := f.read_bytes()) or wide(p) in d: stop(f'{f.name} contains the path {p}')
+            if p.encode() in (d := f.read_bytes()) or p.encode('utf-16le') in d: stop(f'{f.name} contains the path {p}')
+
+
+def venera_package(pin, setup):
+    """The driver package inside the installer Venera released: a Windows image (WIM), which Windows unpacks."""
+    where = f'Download it from {pin["url"]}'
+    if not setup.is_file(): stop(f'{setup}: no such file. It should be Venera\'s installer, version {pin["version"]}. {where}')
+    data = setup.read_bytes()
+    if hashlib.sha256(data).hexdigest() != pin['sha256']: stop(f'{setup} is not Venera\'s installer, version {pin["version"]}, or the download is damaged. {where}')
+    offset, size = pin['package']
+    return data[offset:offset + size]
+
+
+def neptune(b, driver, date):
+    b.kernel_driver(driver / 'viogpu3d.sys')
+    b.direct3d_driver('x86_64', driver / 'neptune_umd.dll')
+    b.direct3d_driver('i686', driver / 'neptune_umd_x86.dll')
+    b.helper('viogpusc', driver / 'vgpusrv.exe')
+    b.helper('viogpuap', driver / 'viogpuap.exe')
+    b.inf(driver / 'viogpu3d.inf', date)
+    b.licenses(driver.parent / 'licenses')
+    seven = driver.parent / 'windows7/driver'
+    b.windows7(seven, driver, date)
+    for d in (driver, seven): check(d, b.version)
+    return [driver, seven]
+
+
+def venera(b, driver, date, package):
+    (driver / 'venera.wim').write_bytes(package)
+    (driver / 'DriverVer.txt').write_text(f'DriverVer = {date:%m/%d/%Y},{b.version}')       # install.ps1 puts it into the INF of the image
+    b.venera12('x86_64', driver / 'natemu_d3d12.dll')
+    b.venera12('i686', driver / 'natemu_d3d12_32.dll')
+    return [driver]
 
 
 def main():
@@ -256,10 +302,11 @@ def main():
     a.add_argument('wdk', type=Path, help='Microsoft.Windows.WDK.x64, the .nupkg file')
     a.add_argument('sdk', type=Path, help='Microsoft.Windows.SDK.CPP, the .nupkg file')
     a.add_argument('out', type=Path, help='the disc image to make')
+    a.add_argument('--venera', type=Path, metavar='SETUP.exe', help='make Venera\'s disc, from the installer it released')
     a.add_argument('--work', type=Path, help='a folder kept between builds (default: a new one, removed afterwards)')
     a = a.parse_args()
     pins = tomllib.loads((HERE / 'pins.toml').read_text())
-    date = datetime.date.fromisoformat(pins['date'])
+    date = datetime.date.fromisoformat((pins['venera'] if a.venera else pins)['date'])
     if date <= VIRTIO_WIN_DATE: stop(f'the date in pins.toml must be after {VIRTIO_WIN_DATE}, or Windows keeps the display driver of virtio-win\'s disc')
     if not shutil.which('git'): stop('git is missing. Install Apple\'s command line tools with: xcode-select --install')
     os.environ['SOURCE_DATE_EPOCH'] = str(int(datetime.datetime(date.year, date.month, date.day, tzinfo=datetime.timezone.utc).timestamp()))    # clang's __DATE__
@@ -268,27 +315,19 @@ def main():
         work = (a.work or tmp / 'work').resolve()
         work.mkdir(parents=True, exist_ok=True)
         tool('llvm', 'clang-cl'), tool('lld', 'lld-link')     # before the downloads
+        package = a.venera and venera_package(pins['venera'], a.venera)
         kits = unpack(pins, {'wdk': a.wdk, 'sdk': a.sdk}, work)
-        b = Build(pins, kits, {n: fetch(n, s, work) for n, s in pins['sources'].items()}, tmp)
+        b = Build(pins, kits, {} if package else {n: fetch(n, s, work) for n, s in pins['sources'].items()}, tmp)
         driver = tmp / 'disc/driver'
         driver.mkdir(parents=True)
-        b.kernel_driver(driver / 'viogpu3d.sys')
-        b.direct3d_driver('x86_64', driver / 'neptune_umd.dll')
-        b.direct3d_driver('i686', driver / 'neptune_umd_x86.dll')
-        b.helper('viogpusc', driver / 'vgpusrv.exe')
-        b.helper('viogpuap', driver / 'viogpuap.exe')
-        b.inf(driver / 'viogpu3d.inf', date)
-        b.licenses(tmp / 'disc/licenses')
-        seven = tmp / 'disc/windows7/driver'
-        b.windows7(seven, driver, date)
-        for d in (driver, seven): check(d, b.version, {str(tmp), str(work), str(HERE), str(Path.home())})
-        for f in ('install.cmd', 'install.ps1', 'windows7/install.ps1'): (tmp / 'disc' / f).write_bytes((HERE / f).read_bytes().replace(b'\n', b'\r\n'))
+        for d in venera(b, driver, date, package) if package else neptune(b, driver, date): check_paths(d, {str(tmp), str(work), str(HERE), str(Path.home())})
+        for f in ('install.cmd', 'install.ps1', *(() if package else ('windows7/install.ps1',))): (tmp / 'disc' / f).write_bytes((HERE / f).read_bytes().replace(b'\n', b'\r\n'))
         run('hdiutil', 'makehybrid', '-quiet', '-iso', '-joliet', '-default-volume-name', 'NATEMU3D', '-o', tmp / 'disc.iso', tmp / 'disc')
         a.out.parent.mkdir(parents=True, exist_ok=True)
         new = a.out.with_name(a.out.name + '.new')
         shutil.copyfile(tmp / 'disc.iso', new)
         os.replace(new, a.out)
-    print(f'{a.out}: natemu\'s Windows 3D driver for Neptune, version {b.version}')
+    print(f'{a.out}: natemu\'s Windows 3D driver for {"Venera" if package else "Neptune"}, version {b.version}')
 
 
 if __name__ == '__main__': main()

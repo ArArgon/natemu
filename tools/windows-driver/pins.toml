@@ -26,3 +26,13 @@ sha512 = "8e175d6819e1303aaddc656bdf64554ed691d0a1e66438d8d09093327d74390a64e3e0
 name = "Microsoft.Windows.SDK.CPP"
 version = "10.0.26100.6584"
 sha512 = "2ab1d73514f4b2bdc1aa6bd5062af467f72bd48eba32f999e984f005ace2d13cfb3f7e7ab91082ca78e5dffad9c2c4b424b602743ffe7e54d2375d35adc9a6fa"
+
+# The other disc: the driver Venera released, with venera12.cpp in front of it. A change raises this `date`, as above; the version stays Venera's,
+# which its viogpu3d.sys carries. The user downloads the installer: Venera is MIT, but vkd3d-proton in it is LGPL, and natemu does not pass it on.
+[venera]
+name = "venera-setup-0.2.5.193.c71bd5d.exe"
+date = "2026-12-27"
+version = "0.2.5.193"
+url = "https://github.com/Aleksanaa/Venera/releases/tag/v0.2.5"
+sha256 = "bcba564f832fd0557353305af4d4578224dd0f731dff56eba30cd18ee7355607"
+package = [1509064, 21866058]     # where the driver package is in the installer: offset and size

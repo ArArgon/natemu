@@ -50,18 +50,20 @@ NO_ROUTE = "none"
 # which also says what kind of value it is, and what it is for.
 SETTINGS: Dict[str, Tuple[Any, str]] = {
     "graphics.enabled": (False, "3D graphics: guests draw on the Mac's GPU"),
-    "graphics.windows": ([], "what draws Direct3D for Windows guests, one or more: dxmt, d3dmetal; empty for none"),
+    "graphics.windows": ([], "what draws Direct3D for Windows guests, one or more: dxmt, d3dmetal, venera; empty for none"),
     "graphics.unsupported_toolkit": ("", "the version of Apple's toolkit that you use at your own risk, such as 4.0 beta 4"),
     "windows.enabled": (False, "Windows guests: check for what they need"),
     "files.apple_toolkit": ("", "Apple's Game Porting Toolkit: its disk image as downloaded, or a D3DMetal.framework folder"),
     "files.virtio_iso": ("", "virtio-win.iso, the drivers for Windows guests"),
     "files.microsoft_wdk": ("", "Microsoft's package Microsoft.Windows.WDK.x64, a .nupkg file"),
     "files.microsoft_sdk": ("", "Microsoft's package Microsoft.Windows.SDK.CPP, a .nupkg file"),
+    "files.venera": ("", "Venera's released installer, an .exe file"),
 }
 # The workspace's own copies of the files that those settings name (take_in), so that the downloads can go.
 SUPPLIED = "resources/supplied"
 KEPT = {"files.apple_toolkit": "D3DMetal.framework", "files.virtio_iso": "virtio-win.iso",
-        "files.microsoft_wdk": "Microsoft.Windows.WDK.x64.nupkg", "files.microsoft_sdk": "Microsoft.Windows.SDK.CPP.nupkg"}
+        "files.microsoft_wdk": "Microsoft.Windows.WDK.x64.nupkg", "files.microsoft_sdk": "Microsoft.Windows.SDK.CPP.nupkg",
+        "files.venera": "venera-setup.exe"}
 
 
 class Route(NamedTuple):
@@ -75,7 +77,7 @@ class Route(NamedTuple):
 ROUTES = {
     "dxmt": Route("DXMT", "10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D", "Microsoft's two packages", True),
     "d3dmetal": Route("D3DMetal", "10, 11 and 12. 9 works but is slow", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
-    "venera": Route("Venera", "9, 10, 11 and 12", "Microsoft's two packages", False),
+    "venera": Route("Venera", "9, 10, 11 and 12, in Windows 10 only", "Microsoft's two packages, Venera's installer", True),
 }
 TRUST_NOTE = ("Use Direct3D only with a Windows and programs you trust: a hostile program could take over the program that draws on this Mac, "
               "which runs as you.")
@@ -95,7 +97,16 @@ PARTS = {
     "dxmt": Part("Direct3D with DXMT", "renderer/neptune/dxmt", ("dxmt",)),
     "d3dmetal": Part("Direct3D with D3DMetal", "renderer/neptune/d3dmetal", ("d3dmetal",)),
     "driver": Part("3D driver disc for Windows", "windows/natemu-neptune.iso", ("driver",)),
+    "venera": Part("Venera's 3D driver disc for Windows", "windows/natemu-venera.iso", ("driver", "venera")),
 }
+DISCS = ("driver", "venera")     # the parts that are discs. Windows has the driver of one: Neptune's, or Venera's, which draws through Venus
+
+
+def disc_of(route: str) -> str:
+    """The disc with the driver that Windows needs for this route."""
+    return "venera" if route == "venera" else "driver"
+
+
 # Run by the test framework's Python, which has the renderer's recipe and the one list of what each part is made from.
 FRAMEWORK = """
 import pathlib, sys
@@ -667,6 +678,11 @@ def direct3d_routes(settings: Dict[str, Any]) -> List[str]:
     return settings["graphics.windows"] if settings["graphics.enabled"] and settings["windows.enabled"] else []
 
 
+def first_route(settings: Dict[str, Any], system: str) -> str:
+    """What a new Windows VM draws Direct3D with. Venera's driver is for Windows 10."""
+    return next((r for r in direct3d_routes(settings) if r != "venera" or system != "windows7"), NO_ROUTE)
+
+
 def _manifest_with(workspace: Path, *, profile: str, commit: str) -> str:
     return edited_toml(workspace / "workspace.toml", {
         "workspace.version": 1, "workspace.repo": None,     # keep the workspace independent of any checkout
@@ -713,13 +729,13 @@ def check_windows(repo: Path, settings: Dict[str, Any]) -> List[check_setup.Chec
     """What these settings need for Windows guests."""
     if not settings["windows.enabled"]:
         return []
-    packages = _load_file(repo / "tools" / "windows-driver" / "pins.toml").get("packages", {})
-    return check_setup.check_windows(settings, packages, direct3d_routes(settings), check_setup.macos_version())
+    pins = _load_file(repo / "tools" / "windows-driver" / "pins.toml")
+    return check_setup.check_windows(settings, pins, direct3d_routes(settings), check_setup.macos_version())
 
 
 def check_files(repo: Path, settings: Dict[str, Any]) -> List[check_setup.CheckItem]:
     """Every file that the settings name, also one that nothing they turn on needs."""
-    everything = {**settings, "graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
+    everything = {**settings, "graphics.enabled": True, "windows.enabled": True, "graphics.windows": list(ROUTES)}
     return [i for i in check_windows(repo, everything) if i.setting and settings[i.setting]]
 
 
@@ -971,7 +987,7 @@ def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: boo
 def chosen_parts(settings: Dict[str, Any]) -> List[str]:
     """The names in PARTS of what the settings ask for, in the order they are built."""
     routes = direct3d_routes(settings)
-    wanted = {*routes, *(["renderer"] if settings["graphics.enabled"] else []), *(["driver"] if routes else [])}
+    wanted = {*routes, *(["renderer"] if settings["graphics.enabled"] else []), *(disc_of(r) for r in routes)}
     return [name for name in PARTS if name in wanted]
 
 
@@ -1092,10 +1108,10 @@ def _fingerprint(path: Path) -> Path:
     return path / "fingerprint" if path.is_dir() else path.with_name(path.name + ".fingerprint")
 
 
-def _disc_revision(workspace: Path) -> str:
+def _disc_revision(workspace: Path, part: str) -> str:
     """The revision of the driver on the disc, the end of its key; "" without a disc. Windows takes a driver only for a new revision: one that another
     version of the compiler made is the same to it."""
-    disc = workspace / "lib" / PARTS["driver"].path
+    disc = workspace / "lib" / PARTS[part].path
     fingerprint = _fingerprint(disc)
     key = fingerprint.read_text(encoding="utf-8").partition("\n")[0] if fingerprint.is_file() else ""
     return "" if not disc.is_file() else key.rpartition(" revision=")[2] if " revision=" in key else "unknown"
@@ -1127,7 +1143,7 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
     """Build each chosen part that is not current. Returns which were not built and why; the old ones then stay."""
     problems: List[str] = []
     lacking: List[check_setup.CheckItem] = []
-    settings, disc = read_settings(workspace), _disc_revision(workspace)
+    settings, discs = read_settings(workspace), {part: _disc_revision(workspace, part) for part in DISCS}
     for name in chosen_parts(settings):
         part, missing = PARTS[name], _missing_for(chk, name)
         path = workspace / "lib" / part.path
@@ -1137,15 +1153,19 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
         try:
             if missing:
                 raise SetupError("something it needs is missing")
-            if name in ROUTES and not (workspace / "lib" / PARTS["renderer"].path).is_dir():
+            if name in ROUTES and name not in DISCS and not (workspace / "lib" / PARTS["renderer"].path).is_dir():
                 raise SetupError("the 3D graphics it belongs to are not built")
-            {"renderer": build_renderer, "driver": build_driver_disc}.get(name, build_direct3d)(repo, workspace, *([name] if name in ROUTES else []))
+            if name == "renderer":
+                build_renderer(repo, workspace)
+            else:
+                (build_driver_disc if name in DISCS else build_direct3d)(repo, workspace, name)
         except SetupError as exc:
-            problems.append(f"{part.title}: not built: {exc}." + ("" if not path.exists() else " The one from before stays." if name == "driver" else
+            problems.append(f"{part.title}: not built: {exc}." + ("" if not path.exists() else " The one from before stays." if name in DISCS else
                                                                       " The one from before stays, but natemu may refuse it."))
             lacking += [i for i in missing if i not in lacking]
     if direct3d_routes(settings):
-        _tell_windows_vms(workspace, disc)
+        for disc, before in discs.items():
+            _tell_windows_vms(workspace, disc, before)
     if not problems:
         return None
     left = check_setup.CheckResult(lacking)
@@ -1205,13 +1225,13 @@ def build_direct3d(repo: Path, workspace: Path, route: str) -> None:
     print(f"Ready: {out}")
 
 
-def build_driver_disc(repo: Path, workspace: Path) -> None:
+def build_driver_disc(repo: Path, workspace: Path, part: str) -> None:
     """The disc with the driver that Windows needs, at a fixed path, so that the VMs that have it see a new one at their next start."""
-    disc, key, settings = workspace / "lib" / PARTS["driver"].path, _part_key(repo, workspace, "driver"), read_settings(workspace)
+    disc, key, settings = workspace / "lib" / PARTS[part].path, _part_key(repo, workspace, part), read_settings(workspace)
     if key is None:
         raise SetupError("the reason is above")
-    _run_script(repo, "driver", ["python3", repo / "tools" / "windows-driver" / "build.py",
-                                 settings["files.microsoft_wdk"], settings["files.microsoft_sdk"], disc])
+    _run_script(repo, part, ["python3", repo / "tools" / "windows-driver" / "build.py", *(["--venera", settings["files.venera"]] if part == "venera" else []),
+                             settings["files.microsoft_wdk"], settings["files.microsoft_sdk"], disc])
     _write_fingerprint(disc, key)
     print(f"Ready: {disc}")
 
@@ -1227,8 +1247,8 @@ def from_vm(workspace: Path, path: Path) -> str:
     return f"../../{path.relative_to(workspace.resolve())}" if workspace.resolve() in path.parents else str(path)
 
 
-DISC_PATH = f"../../lib/{PARTS['driver'].path}"     # from a VM's folder
-DRIVER_DISC = _cdrom("natemu3d", DISC_PATH)
+DISC_PATHS = {part: f"../../lib/{PARTS[part].path}" for part in DISCS}     # from a VM's folder
+DISC_LINES = {part: _cdrom("natemu3d", path) for part, path in DISC_PATHS.items()}
 DISC_NOTES = {     # the line above each disc
     "iso": "# The installer's disc. Once the system is installed, you can remove this block; some systems start the installer again while it is here.",
     "virtio": "# Optional driver ISO (remove once guest drivers are installed).",
@@ -1239,35 +1259,35 @@ DISC_WAITS = "# It is not built yet. Once it is, take the # off these lines:"
 ROUTE_WAITS = "enabled = false     # not built yet"
 
 
-def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
+def _tell_windows_vms(workspace: Path, part: str, disc_before: str) -> None:
     """After a build: turns on, in the VMs that were made before it, the lines windows_parts wrote for a part that is there now, and nothing else in
-    those files; and with a new driver, whose revision is not `disc_before`, says which VMs need it installed."""
+    those files; and with a new driver, whose revision is not `disc_before`, says which VMs need it installed. For one of DISCS."""
     lib = workspace / "lib"
-    disc = _disc_revision(workspace)
+    disc, disc_lines = _disc_revision(workspace, part), DISC_LINES[part]
     have, without, waiting = [], [], []
     for file in sorted((workspace / "vms").glob("*/vm.toml")):
         text = file.read_text(encoding="utf-8", errors="surrogateescape")
-        has_disc = re.search(r"^[ \t]*path\b.*natemu-neptune\.iso", text, re.M)
-        disc_waits = not has_disc and DISC_WAITS in text and f"\n# {DRIVER_DISC[2]}" in text
-        route = re.search(rf'^{ROUTE_WAITS}.*\nbackend = "(dxmt|d3dmetal)"', text, re.M)
+        has_disc = re.search(rf"^[ \t]*path\b.*{re.escape(Path(PARTS[part].path).name)}", text, re.M)
+        disc_waits = not has_disc and DISC_WAITS in text and f"\n# {disc_lines[2]}" in text
+        route = re.search(rf'^{ROUTE_WAITS}.*\nbackend = "(dxmt|d3dmetal)"', text, re.M) if part == "driver" else None
         if (disc_waits or route) and (disc or not disc_waits) and (not route or (lib / PARTS[route[1]].path).is_dir()):
-            ready = text.replace("\n".join([DISC_WAITS, *(f"# {line}" for line in DRIVER_DISC)]), "\n".join(DRIVER_DISC))
+            ready = text.replace("\n".join([DISC_WAITS, *(f"# {line}" for line in disc_lines)]), "\n".join(disc_lines))
             ready = re.sub(rf"^{ROUTE_WAITS}.*$", "enabled = true", ready, flags=re.M)
             file.write_text(ready, encoding="utf-8", errors="surrogateescape")
             waiting.append(file.parent.name)
         elif has_disc:
             have.append(file.parent.name)
-        elif not disc_waits and re.search(r"^[ \t]*\[display\.acceleration\.neptune\][^\[]*^[ \t]*enabled\s*=\s*true", text, re.M):
+        elif part == "driver" and not disc_waits and re.search(r"^[ \t]*\[display\.acceleration\.neptune\][^\[]*^[ \t]*enabled\s*=\s*true", text, re.M):
             without.append(f"  {file}")
-    install = "run install.cmd on the disc NATEMU3D in Windows"
+    install, driver = "run install.cmd on the disc NATEMU3D in Windows", "Venera's 3D driver for Windows" if part == "venera" else "The 3D driver for Windows"
     if disc and disc != disc_before:
         what, again = ("has changed", " again") if disc_before else ("is ready", "")
         if have:
-            print(f"The 3D driver for Windows {what}, and these VMs have its disc: {', '.join(have)}\n"
+            print(f"{driver} {what}, and these VMs have its disc: {', '.join(have)}\n"
                   f"Start each of them and {install}{again}. A VM that runs now sees the new disc at its next start.")
         if without:
-            print("\n".join([f"The 3D driver for Windows {what}. These VMs draw Direct3D through natemu, but do not have its disc:", *without,
-                             "Add these lines to each file:", *(f"  {line}" for line in DRIVER_DISC), f"Then start the VM and {install}{again}."]))
+            print("\n".join([f"{driver} {what}. These VMs draw Direct3D through natemu, but do not have its disc:", *without,
+                             "Add these lines to each file:", *(f"  {line}" for line in disc_lines), f"Then start the VM and {install}{again}."]))
     if waiting:
         print(f"3D for Windows is ready and now turned on in the VMs that waited for it: {', '.join(waiting)}\n"
               f"It works from a VM's next start. If the driver is not in its Windows yet, copy the VM's disk first and {install}.")
@@ -1539,11 +1559,11 @@ def linux_drivers() -> List[str]:
     return [name for name in LINUX_3D if name != "kosmickrisp" or int(check_setup.macos_version().split(".")[0] or 0) >= 26]
 
 
-def venus(driver: Any) -> List[str]:
-    """The lines of vm.toml for 3D in Linux. `driver`: True for natemu's own choice, or one of LINUX_3D."""
+def venus(driver: Any, what: str = "Vulkan, and OpenGL on top of it, for Linux guests") -> List[str]:
+    """The lines of vm.toml for Vulkan. `driver`: True for natemu's own choice, or one of LINUX_3D."""
     if isinstance(driver, str) and driver not in linux_drivers():
         raise SetupError(f"{LINUX_3D[driver]} needs macOS 26 or later: use moltenvk")
-    return ["", "[display.acceleration.venus]     # Vulkan, and OpenGL on top of it, for Linux guests", "enabled = true",
+    return ["", f"[display.acceleration.venus]     # {what}", "enabled = true",
             *(['backend = "moltenvk"'] if driver == "moltenvk" else [])]
 
 
@@ -1562,18 +1582,22 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
         check_three_d(True, display_dev)
     elif route is None:
         route = routes[0] if routes and display_dev == "virtio-gpu" else NO_ROUTE
-    there = (workspace / "lib" / PARTS["driver"].path).is_file()
+    part = disc_of(route if route != NO_ROUTE else routes[0] if routes else "dxmt")
+    there = (workspace / "lib" / PARTS[part].path).is_file()
     wanted = [*routes, *([route] if route != NO_ROUTE and route not in routes else [])] or ["dxmt"]
     choose = "" if wanted == routes else f"{command(REPO, workspace, 'config graphics.windows=' + ','.join(wanted))}\nand "
     build_first = f"{choose}{command(REPO, workspace, 'build')}, which then turns it on in this VM."
     acceleration, discs, notes, steps = [], [], [], []
     if virtio_iso:
         steps.append("  Run virtio-win-guest-tools.exe on the virtio-win disc. It brings the drivers for the network and the pointer.")
-    if route != NO_ROUTE:
+    if route == "venera":     # Vulkan as for Linux, whose part tools/workspace offers to build
+        acceleration = venus(True, f"Vulkan, which Venera's driver on the disc {Path(PARTS[part].path).name} draws Direct3D with")
+        notes.append(TRUST_NOTE)
+    elif route != NO_ROUTE:
         built = (workspace / "lib" / PARTS[route].path).is_dir()
         acceleration = ["", "[display.acceleration.neptune]     # Direct3D for Windows, with the driver on the disc natemu-neptune.iso",
                         "enabled = true" if built else f"{ROUTE_WAITS}: true once tools/workspace build has made it",
-                        f'backend = "{route}"' + (f"     # or: {', '.join(r for r in routes if r != route)}" if len(routes) > 1 else "")]
+                        f'backend = "{route}"' + (f"     # or: {', '.join(others)}" if (others := [r for r in routes if r != route and disc_of(r) == part]) else "")]
         notes.append(TRUST_NOTE)
         if not built:
             notes.append(f"{PARTS[route].title} is not built yet, so this VM starts without 3D. Run {build_first}")
@@ -1581,7 +1605,7 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
             steps.append("  With DXMT, Direct3D 9 programs do not work in this Windows once the 3D driver is installed.")
     if driver_disc if driver_disc is not None else route != NO_ROUTE:
         discs = ["", DISC_NOTES["3d"],
-                 *(DRIVER_DISC if there else [DISC_WAITS, *(f"# {line}" for line in DRIVER_DISC)])]
+                 *(DISC_LINES[part] if there else [DISC_WAITS, *(f"# {line}" for line in DISC_LINES[part])])]
         if not there:
             notes.append(f"The disc with natemu's 3D driver for Windows is not built yet. Run {build_first}")
         elif route != NO_ROUTE:
@@ -1897,6 +1921,10 @@ def _guest_extras(workspace: Path, system: str, *, three_d: Any, direct3d: Optio
         raise SetupError("a VM has one kind of 3D: --3d for Linux, or --direct3d for Windows")
     if direct3d is None and (three_d or not preset(system).direct3d):
         direct3d = NO_ROUTE
+    if system == "windows7" and direct3d == "venera":
+        raise SetupError("Venera's driver is for Windows 10")
+    if system == "windows7" and direct3d is None and display_dev == "virtio-gpu":
+        direct3d = first_route(read_settings(workspace), system)
     extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=virtio_iso and system == "windows")
     notes = extra.next_steps
     if system == "windows7":

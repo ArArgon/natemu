@@ -89,6 +89,9 @@ backend = "dxmt"
 `[display.acceleration.venus]` is not needed for it. Both may be on; a guest uses the one its driver knows. A change takes a restart of the VM.
 If the backend was not built, natemu does not start and names the command that adds it.
 
+Venera is another driver for Windows 10, for Direct3D 9 to 12. It draws through Vulkan, so it needs `[display.acceleration.venus]` and not Neptune:
+[choosing and building](windows-3d.md#choosing-and-building).
+
 ## macOS 15
 
 On macOS 15, 3D is limited. It uses MoltenVK, a community-maintained driver that lacks some features. The desktop,

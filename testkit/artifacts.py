@@ -425,12 +425,13 @@ def _kosmickrisp_key() -> str:
 
 
 def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
-    """The key of what draws Direct3D for Windows guests: `dxmt`, `d3dmetal` (with Apple's framework from the user, `toolkit`) or `driver`, the disc.
-    The one list of what each is built from, as renderer_key is; tools/workspace builds them. After the key come Homebrew's tools as NAME=VERSION, with
-    `-` for one that is not installed: a finished part does not need it any more. The driver's ends with its revision: Windows takes no other change."""
+    """The key of what draws Direct3D for Windows guests: `dxmt`, `d3dmetal` (with Apple's framework from the user, `toolkit`) or a disc, `driver`
+    (Neptune's) or `venera`. The one list of what each is built from, as renderer_key is; tools/workspace builds them. After the key come Homebrew's tools as NAME=VERSION, with
+    `-` for one that is not installed: a finished part does not need it any more. A disc's ends with the revision of its driver, for
+    Venera's its date: Windows takes no other change."""
     brew = lambda *formulas: [f'{f}={homebrew_version(f)}' for f in formulas]
-    if part == 'driver':          # Microsoft's packages are in it by their hashes, which its pins.toml has
-        revision = _pins('tools/windows-driver/pins.toml', 'revision')[0].split()[2]
+    if part in ('driver', 'venera'):          # the files the user supplies are in it by their hashes, which its pins.toml has
+        revision = _pins('tools/windows-driver/pins.toml', 'revision' if part == 'driver' else 'date')[-1].split()[2].strip('"')
         return ' '.join([source_key(['tools/windows-driver'], part), f'llvm={homebrew_version("llvm", "clang-cl")}', f'lld={homebrew_version("lld", "lld-link")}', f'revision={revision}'])
     if part == 'dxmt':
         return ' '.join([_part_key(['dxmt.sh'], *_pins('tools/renderer/neptune.pins', 'dxmt')), *brew('llvm@15')])

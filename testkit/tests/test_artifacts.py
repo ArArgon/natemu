@@ -204,17 +204,18 @@ def test_a_harness_error_is_reported_without_frame_arguments(pytester):
 def test_each_part_of_the_3d_renderer_is_built_again_exactly_when_something_it_is_made_from_changed(tmp_path, monkeypatch):
     """tools/workspace asks for a part again when its key changes. RENDERER and OLDER, the renderer before macOS 26, are only put together again: what is
     compiled for them is VIRGL and KRISP."""
-    KRISP, VIRGL, RENDERER, OLDER, DXMT, METAL, DRIVER = every = 'kosmickrisp', 'virglrenderer', 'renderer', 'renderer-moltenvk', 'dxmt', 'd3dmetal', 'driver'
+    KRISP, VIRGL, RENDERER, OLDER, DXMT, METAL, DRIVER, VENERA = every = 'kosmickrisp', 'virglrenderer', 'renderer', 'renderer-moltenvk', 'dxmt', 'd3dmetal', 'driver', 'venera'
+    DISCS = {DRIVER, VENERA}
     WITH_KRISP, WITH_VIRGL, WHOLE = {KRISP, RENDERER}, {VIRGL, RENDERER, OLDER, METAL}, {RENDERER, OLDER}
     files = {'tools/renderer/kosmickrisp.sh': WITH_KRISP, 'tools/renderer/opencl/container.sh': WITH_KRISP, 'tools/renderer/build.sh': WITH_VIRGL,
              'tools/renderer/virglrenderer.sh': WITH_VIRGL, 'tools/renderer/dxmt.sh': {DXMT}, 'tools/renderer/d3dmetal.sh': {METAL},
-             'tools/renderer/common.sh': {*every} - {DRIVER}, 'tools/renderer/requirements.lock': {*every} - {DRIVER},
-             'tools/windows-driver/pins.toml': {DRIVER}, 'tools/windows-driver/include/new.h': {DRIVER}, 'README.md': set()}
+             'tools/renderer/common.sh': {*every} - DISCS, 'tools/renderer/requirements.lock': {*every} - DISCS,
+             'tools/windows-driver/pins.toml': DISCS, 'tools/windows-driver/include/new.h': DISCS, 'README.md': set()}
     # (The renderer's folder has the whole of renderer.pins, which natemu compares.)
     pins = {'tools/renderer/neptune.pins': {'dxmt': {DXMT}, 'd3dmetal-native': {METAL}},
             'crates/host/src/display/renderer.pins': {'virglrenderer': WITH_VIRGL, 'libepoxy': WITH_VIRGL, 'mesa': WITH_KRISP | WHOLE,
                                                       'vulkan-headers': WITH_KRISP | WHOLE, 'vulkan-loader': WITH_KRISP | WHOLE, 'moltenvk': WHOLE, 'build': WHOLE}}
-    text = {**dict.fromkeys(files, 'a\nrevision = 1   # x\n'), **{f: ''.join(f'{n} a\n' for n in names) for f, names in pins.items()},
+    text = {**dict.fromkeys(files, 'a\nrevision = 1   # x\ndate = "5"\n'), **{f: ''.join(f'{n} a\n' for n in names) for f, names in pins.items()},
             '.gitmodules': '[submodule "third_party/mesa"]\n\tpath = third_party/mesa\n\turl = https://example.org/mesa\n',
             'tests/resources.toml': '[resource.moltenvk]\nurls = ["https://example.org/v1/a.tar"]\nsha256 = "a"\n'}
     for f, t in text.items(): (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text(t)
@@ -233,7 +234,7 @@ def test_each_part_of_the_3d_renderer_is_built_again_exactly_when_something_it_i
     tool = lambda cmd: said.get(cmd[0]) or said.get(cmd[-1])
     monkeypatch.setattr(artifacts, '_run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, t, '') if (t := tool(cmd)) else run(cmd, **kw))
     keys = lambda: {KRISP: artifacts._kosmickrisp_key(), VIRGL: artifacts._virglrenderer_key('26.0'), **{k: artifacts.renderer_key(k) for k in (RENDERER, OLDER)},
-                    **{p: artifacts.windows_3d_key(p, toolkit) for p in (DXMT, METAL, DRIVER)}}
+                    **{p: artifacts.windows_3d_key(p, toolkit) for p in (DXMT, METAL, DRIVER, VENERA)}}
     before = keys()
     assert len(set(before.values())) == len(every) and artifacts._virglrenderer_key('15.0') != before[VIRGL]
 
@@ -243,10 +244,10 @@ def test_each_part_of_the_3d_renderer_is_built_again_exactly_when_something_it_i
         return {p for p in every if old[p] != before[p]}
     assert rebuilt() == set()
     for f, parts in files.items():
-        (tmp_path / f).write_text('b\nrevision = 1   # x\n')
+        (tmp_path / f).write_text('b\nrevision = 1   # x\ndate = "5"\n')
         assert rebuilt() == parts, f
-    (tmp_path / 'tools/windows-driver/pins.toml').write_text('b\nrevision = 2   # x\n')
-    assert rebuilt() == {DRIVER} and before[DRIVER].endswith(' revision=2')
+    (tmp_path / 'tools/windows-driver/pins.toml').write_text('b\nrevision = 2   # x\ndate = "6"\n')
+    assert rebuilt() == DISCS and before[DRIVER].endswith(' revision=2') and before[VENERA].endswith(' revision=6')
     for f, names in pins.items():
         for n, parts in names.items():
             (tmp_path / f).write_text((tmp_path / f).read_text().replace(f'{n} a\n', f'{n} b\n'))
@@ -257,14 +258,14 @@ def test_each_part_of_the_3d_renderer_is_built_again_exactly_when_something_it_i
     assert rebuilt() == WITH_KRISP, "Mesa's commit"
     for name, value in (('cc', 'clang 2\nTarget: t'), ('clang', 'clang 2'), ('--show-sdk-version', '26.1'), ('--show-sdk-build-version', 'A2')):
         said[name] = value
-        assert rebuilt() == {*every} - {DRIVER}, name
+        assert rebuilt() == {*every} - DISCS, name
     said['cc'] = 'clang 2\nTarget: another macOS'
     assert rebuilt() == set(), 'only the compiler\'s own version counts'
     (toolkit / 'Resources/Info.plist').write_text('3.1')
     assert rebuilt() == {METAL}, "Apple's toolkit"
-    for f, part in (('llvm@15', DXMT), ('llvm', DRIVER), ('lld', DRIVER)):
+    for f, parts in (('llvm@15', {DXMT}), ('llvm', DISCS), ('lld', DISCS)):
         brew[f] = '2'
-        assert rebuilt() == {part} and f'{f}=2' in before[part].split(), f
+        assert rebuilt() == parts and all(f'{f}=2' in before[p].split() for p in parts), f
 
 
 def test_a_renderer_is_put_together_from_parts_that_are_built_only_when_their_own_key_changed(tmp_path, monkeypatch):

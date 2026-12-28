@@ -27,7 +27,7 @@ from test_workspace import setup_page, workspace
 FOLDER = '#!/bin/sh\nset -eu\n[ ! -e "$(dirname "$0")/fail" ] || { echo "it broke" >&2; exit 1; }\n' \
          'rm -rf "$2"; mkdir -p "$2"; echo "$3" > "$2/made-with"; [ ! -d "$3/Resources" ] || cp -R "$3" "$2/D3DMetal.framework"\n'
 DISC = 'import pathlib, sys, time\nhere = pathlib.Path(__file__).parent\nif (here / "fail").exists(): sys.exit("it broke")\n' \
-       'wdk, sdk, out = map(pathlib.Path, sys.argv[1:])\nout.parent.mkdir(parents=True, exist_ok=True)\n' \
+       'out = pathlib.Path(sys.argv[-1])\nout.parent.mkdir(parents=True, exist_ok=True)\n' \
        'out.write_text(f"{(here / \'driver\').read_text()}, written at {time.time_ns()}")\n'     # as hdiutil: never the same bytes twice
 BOTH = {"graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
 
@@ -46,7 +46,8 @@ class WindowsTests(unittest.TestCase):
         (self.repo / "tools/windows-driver/driver").write_text("driver 1")
         self.wdk, self.sdk = self.file("wdk.nupkg", b"wdk"), self.file("sdk.nupkg", b"sdk")
         (self.repo / "tools/windows-driver/pins.toml").write_text("".join(
-            f'[packages.{f.stem}]\nname = "Microsoft.{f.stem}"\nversion = "1.2"\nsha512 = "{hashlib.sha512(f.read_bytes()).hexdigest()}"\n' for f in (self.wdk, self.sdk)))
+            f'[packages.{f.stem}]\nname = "Microsoft.{f.stem}"\nversion = "1.2"\nsha512 = "{hashlib.sha512(f.read_bytes()).hexdigest()}"\n' for f in (self.wdk, self.sdk))
+            + f'[venera]\nname = "setup"\nversion = "0.2"\nurl = "https://venera/v0.2"\nsha256 = "{hashlib.sha256(b"venera").hexdigest()}"\n')
         self.iso = self.file("virtio-win.iso", bytes(0x8001) + b"CD001" + bytes(34) + b"virtio-win-0.1.285" + bytes(40))
         setup_lib.init_workspace(self.repo, self.ws)
         self.kept = self.ws / "resources/supplied"
@@ -143,7 +144,7 @@ class WindowsTests(unittest.TestCase):
         shown = self.run_tool("config", "--show")[1].splitlines()[1:]
         self.assertEqual([line.split(" = ")[0] for line in shown], list(setup_lib.SETTINGS))
         self.assertTrue(all("     # " in line for line in shown))
-        for bad, says in (("graphics.windows=venera", "venera cannot be built yet"), ("graphics.windows=dxvk", "a list of dxmt, d3dmetal"),
+        for bad, says in (("graphics.windows=dxvk", "a list of dxmt, d3dmetal, venera"), (f"files.venera={self.wdk}", "not version 0.2 of setup"),
                           ("windows.enabled=1", "true or false"), (f"files.virtio_iso={self.wdk}", "not an ISO file"), ("files.virtio_iso=/no/x.iso", "no such file"),
                           (f"files.microsoft_wdk={self.sdk}", "not version 1.2 of Microsoft.wdk"), (f"files.apple_toolkit={self.tmp}", "not Apple's")):
             before = (self.ws / "workspace.toml").read_text()
@@ -180,6 +181,37 @@ class WindowsTests(unittest.TestCase):
             self.assertIn(text, lines)
         self.macos = "15.7"
         self.assertEqual([i.group for i in setup_lib.check_windows(self.repo, {**setup_lib.read_settings(self.ws), **self.settings()}) if i.label == "macOS 26"][-1:], ["d3dmetal"])
+
+    @patch.object(setup_lib, "_framework", return_value="r")     # for what `vm` asks about the renderer; build() has its own
+    def test_venera_has_its_own_disc_and_draws_through_vulkan(self, _):
+        setup_lib.write_settings(self.ws, {**self.settings(), "graphics.windows": ["venera"]})
+        item = self.items(graphics__windows=["venera"])["Venera's installer"]
+        self.assertEqual((item.ok, item.download[1]), (False, "https://venera/v0.2"))
+        keys = {"renderer": "r", "venera": "v revision=1", "driver": "d revision=1"}
+        self.assertIn("Venera's installer", self.build(keys)[0])
+        self.assertFalse((self.ws / "lib/windows").exists())
+        _, cfg, _ = self.vm("early", "--os", "windows")
+        self.assertEqual(cfg["display"]["acceleration"], {"venus": {"enabled": True}})
+        self.assertNotIn("natemu3d", [d["id"] for d in cfg["disk"]])
+        setup_lib.write_settings(self.ws, {"files.venera": str(self.file("setup.exe", b"venera"))})
+        problem, built, out = self.build(keys)
+        self.assertEqual((problem, built), (None, ["venera"]))
+        self.assertIn("turned on in the VMs that waited for it: early\n", out)
+        _, cfg, out = self.vm("w", "--os", "windows", "--direct3d", "venera")
+        self.assertEqual([d["path"] for d in cfg["disk"] if d["id"] == "natemu3d"], ["../../lib/windows/natemu-venera.iso"])
+        for text in ("install.cmd", setup_lib.TRUST_NOTE):
+            self.assertIn(text, out)
+        self.assertNotIn("Linux guest", out)
+        keys["venera"] = "v revision=2"
+        self.assertIn("Venera's 3D driver for Windows has changed, and these VMs have its disc: early, w\n", self.build(keys)[2])
+        self.assertNotIn("acceleration", self.vm("w7", "--os", "windows7")[1]["display"], "Venera's driver is for Windows 10")
+        rc, _, err = self.run_tool("vm", "iso", "x", "--iso", str(self.iso), "--os", "windows7", "--direct3d", "venera")
+        self.assertEqual((rc, "is for Windows 10" in err), (1, True))
+        setup_lib.write_settings(self.ws, {"graphics.windows": ["dxmt", "venera"]})
+        self.assertEqual(self.build({**keys, "dxmt": "x"})[1], ["dxmt", "driver"], "each disc is built on its own")
+        text, cfg, _ = self.vm("n", "--os", "windows")
+        self.assertEqual(cfg["display"]["acceleration"], {"neptune": {"enabled": True, "backend": "dxmt"}})
+        self.assertNotIn("# or:", text, "Venera is another table and another disc")
 
     def test_a_path_may_be_dragged_in(self):
         file = self.file("a b.nupkg", b"x").resolve()

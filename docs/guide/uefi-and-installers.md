@@ -101,7 +101,7 @@ the template "Windows 10" in the window of `tools/workspace vm` fills in the sam
 - "Hardware clock" set to local time (`rtc = "localtime"` under `[machine]`), because Windows reads the PC's clock so. In a VM made before December 27, 2026 the clock in
   Windows is off by the time zone: choose "Local time" at "Hardware clock" under System in `tools/workspace vm`.
 - With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
-  `dxmt` and `d3dmetal`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
+  `dxmt`, `d3dmetal` and `venera`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
   is left turned off in `vm.toml`; the build that makes it turns it on.
 
 Installing Windows 10, with the VM made and started as the tool says:

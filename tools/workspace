@@ -32,9 +32,10 @@ def _ask_risk(question: str) -> Optional[bool]:
     return _ask(question, default=False)
 
 
-def _finish_three_d(repo: Path, ws: Path) -> None:
-    """After a VM with 3D was made: natemu does not start it without the Mac's part, so offer to turn 3D on and build it."""
-    print("3D needs a few steps inside the Linux guest too: docs/guide/graphics.md")
+def _finish_three_d(repo: Path, ws: Path, linux: bool = True) -> None:
+    """After a VM with Vulkan was made: natemu does not start it without the Mac's part, so offer to turn 3D on and build it."""
+    if linux:
+        print("3D needs a few steps inside the Linux guest too: docs/guide/graphics.md")
     if setup_lib.read_settings(ws)["graphics.enabled"] and setup_lib.part_is_current(repo, ws, "renderer"):
         return
     print("The Mac's side of 3D is not built yet, and the VM does not start without it.")
@@ -359,7 +360,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 2
                 choice = _run_guided_ui("vm", workspace=ws)
                 if choice.get("three_d"):
-                    _finish_three_d(repo, ws)
+                    _finish_three_d(repo, ws, linux=not choice["venera"])
                 run = str(ws / "bin" / "natemu-run")
                 if choice.get("start"):
                     os.execv(run, [run, choice["name"]])
@@ -420,8 +421,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     **windows,
                     **common,
                 )
-            if args.three_d:
-                _finish_three_d(repo, ws)
+            if args.three_d or "[display.acceleration.venus]" in (ws / "vms" / args.name / "vm.toml").read_text(encoding="utf-8"):
+                _finish_three_d(repo, ws, linux=bool(args.three_d))
             return 0
     except setup_lib.SetupError as exc:
         print(f"workspace: {exc}", file=sys.stderr)

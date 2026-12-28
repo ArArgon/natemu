@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 $me = $MyInvocation.MyCommand.Path; $src = Join-Path (Split-Path $me) 'driver'
 # not ProgramData: a user without administrator rights could make the folder there first, and swap files in it before they are signed
 $work = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'natemu-3d'; $task = 'natemu 3D driver setup'; $subject = 'CN=natemu 3D driver (made on this PC)'
+# Neptune's driver, or Venera's as it was released: an image that holds it, and what natemu adds
+$venera = Test-Path "$src\venera.wim"; $inf = if ($venera) { 'venera.inf' } else { 'viogpu3d.inf' }; $oldest = if ($venera) { 19041 } else { 16299 }
 $gfx = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
 
 # the role, not the group's name: Windows translates that
@@ -20,12 +22,24 @@ function Done($code, $text) { Write-Host $text; Stop-Transcript | Out-Null; if (
 function Native { $c = $args[0]; $r = $args[1..($args.Count - 1)]; $o = & $c $r 2>&1 | Out-String; Write-Host "$c $r -> $LASTEXITCODE`n$o"; return $LASTEXITCODE }
 function Certificates($stores) { foreach ($s in $stores) { Get-ChildItem "Cert:\LocalMachine\$s" | Where-Object { $_.Subject -eq $subject } } }
 function Sign($file) { $r = Set-AuthenticodeSignature "$pkg\$file" $cert -HashAlgorithm SHA256; Write-Host "$file signature: $($r.Status)"; if ($r.Status -ne 'Valid') { throw "$file could not be signed: $($r.StatusMessage)" } }
+function Unpack {      # Venera's package into $pkg, with an INF for Windows 10, natemu's display adapter and natemu's DLL
+    Expand-WindowsImage -ImagePath "$pkg\venera.wim" -Index 1 -ApplyPath $pkg | Out-Null
+    $t = [IO.File]::ReadAllText("$pkg\$inf")
+    foreach ($c in ('NTamd64\.10\.0\.\.\.22000', "NTamd64.10.0...$oldest"), ('SUBSYS_11001AF4', 'SUBSYS_00501AF4'), ('(?m)^DriverVer[^\r\n]*', (Get-Content "$pkg\DriverVer.txt")),
+        ('(?m)^(venera_d3d12)((_32)?\.dll)([^\r\n]*)', "`$1`$2`$4`r`nnatemu_d3d12`$2`$4"), ('(%13%\\)venera_d3d12((_32)?\.dll)', '$1natemu_d3d12$2'),
+        ('"VirtIO GPU [^"]*D3D10/11/12"', '"VirtIO GPU 3D (natemu, Venera)"')) {
+        if ($t -notmatch $c[0]) { throw "$inf has no $($c[0])" }
+        $t = $t -replace $c
+    }
+    [IO.File]::WriteAllText("$pkg\$inf", $t, [Text.Encoding]::ASCII)
+    Remove-Item "$pkg\venera.wim", "$pkg\DriverVer.txt"
+}
 function Restart { Write-Host 'Windows restarts now.'; Stop-Transcript | Out-Null; & shutdown.exe /r /t 5; exit 0 }
 
 try {
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     $v = [Environment]::OSVersion.Version
-    if ($v.Build -lt 16299 -or $v.Build -ge 22000 -or -not [Environment]::Is64BitOperatingSystem) { Done 1 "This driver is for Windows 10, 64 bit, version 1709 or newer; this is build $($v.Build)." }
+    if ($v.Build -lt $oldest -or $v.Build -ge 22000 -or -not [Environment]::Is64BitOperatingSystem) { Done 1 "This driver is for Windows 10, 64 bit, build $oldest or newer; this is build $($v.Build)." }
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     $sb = $false; try { $sb = Confirm-SecureBootUEFI } catch { }      # throws where the firmware has no Secure Boot
     if ($sb) { Done 1 'Secure Boot is on. Windows then refuses this driver. Turn Secure Boot off in the firmware settings and run this again.' }
 
@@ -52,7 +66,7 @@ try {
         Restart
     }
 
-    $new = (Select-String -Path "$src\viogpu3d.inf" -Pattern '^DriverVer.*,([\d.]+)').Matches[0].Groups[1].Value
+    $new = (Select-String -Path "$src\$(if ($venera) { 'DriverVer.txt' } else { $inf })" -Pattern '^DriverVer.*,([\d.]+)').Matches[0].Groups[1].Value
     if (-not $Yes -and -not $Resumed) {
         Write-Host "`nThis installs version $new of natemu's 3D graphics driver.`nSave your work first: Windows restarts afterwards.`n"
         if ((Read-Host 'Go on? (y/n)') -notmatch '^y') { Done 1 'Nothing was changed.' }
@@ -60,12 +74,14 @@ try {
     Write-Host "Installing version $new. The screen may go black for a moment."
 
     # a copy that can be signed (the disc cannot be written)
-    # of the files the INF names: a copy of the disc's folder can hold others (the helper programs write a log where they are started)
-    $inf = [IO.File]::ReadAllText("$src\viogpu3d.inf")
-    $files = @('viogpu3d.inf') + @([regex]::Matches([regex]::Match($inf, '(?s)\[SourceDisksFiles\](.*?)\n\[').Groups[1].Value, '(?m)^([^\s;=]+)\s*=') | ForEach-Object { $_.Groups[1].Value })
+    # only the driver's own files: a copy of the disc's folder can hold others (the helper programs write a log where they are started)
+    $files = if ($venera) { 'venera.wim', 'DriverVer.txt', 'natemu_d3d12.dll', 'natemu_d3d12_32.dll' } else {
+        $inf; [regex]::Matches([regex]::Match([IO.File]::ReadAllText("$src\$inf"), '(?s)\[SourceDisksFiles\](.*?)\n\[').Groups[1].Value, '(?m)^([^\s;=]+)\s*=') | ForEach-Object { $_.Groups[1].Value }
+    }
     $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; New-Item -ItemType Directory $pkg | Out-Null
     $files | ForEach-Object { Copy-Item "$src\$_" $pkg }
     Get-ChildItem $pkg | ForEach-Object { $_.IsReadOnly = $false }
+    if ($venera) { Unpack }
     $cert = $null; $e = $null
     try {
         try {
@@ -74,11 +90,15 @@ try {
                 $t = New-Object Security.Cryptography.X509Certificates.X509Store $s, 'LocalMachine'; $t.Open('ReadWrite')
                 $t.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 @(, $cert.RawData))); $t.Close()
             }
-            $files | Where-Object { $_ -notlike '*.inf' } | ForEach-Object { Sign $_ }
-            New-FileCatalog -Path $pkg -CatalogFilePath "$work\viogpu3d.cat" -CatalogVersion 2.0 | Out-Null
-            Move-Item -Force "$work\viogpu3d.cat" "$pkg\viogpu3d.cat"; Sign 'viogpu3d.cat'
+            Get-ChildItem "$pkg\*" -Include *.sys, *.dll, *.exe | ForEach-Object { Sign $_.Name }
+            $cat = [IO.Path]::ChangeExtension($inf, 'cat')
+            New-FileCatalog -Path $pkg -CatalogFilePath "$work\$cat" -CatalogVersion 2.0 | Out-Null
+            Move-Item -Force "$work\$cat" "$pkg\$cat"; Sign $cat
         } finally { Certificates My | ForEach-Object { Remove-Item $_.PSPath -DeleteKey } }      # and the key of a run that was cut off: nothing else can be signed with them
-        $e = Native pnputil.exe /add-driver "$pkg\viogpu3d.inf" /install
+        # the other kind of driver goes first: Windows would keep the one with the newer date
+        Get-WindowsDriver -Online | Where-Object { $_.ProviderName -in 'natemu', 'Venera project' -and (Split-Path $_.OriginalFileName -Leaf) -ne $inf } |
+            ForEach-Object { Native pnputil.exe /delete-driver $_.Driver /uninstall /force | Out-Null }
+        $e = Native pnputil.exe /add-driver "$pkg\$inf" /install
     } finally {
         # Trusted stays only what signed the driver Windows has now. pnputil also says 0 when it keeps the package of the same version. (CA: Windows itself puts a copy there.)
         $keep = @(Get-CimInstance Win32_SystemDriver -Filter "Name='VioGpu3D'" | ForEach-Object { (Get-AuthenticodeSignature $_.PathName).SignerCertificate.Thumbprint })

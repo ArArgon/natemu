@@ -28,7 +28,7 @@ from textual.widgets import Button, DirectoryTree, Header, Input, Label, OptionL
 from textual.widgets.option_list import Option
 
 import setup_lib
-from vm_file import ADDED, DEVICES, MANY, NEW, TEMPLATES, Device, Setting, Vm
+from vm_file import ADDED, DEVICES, DISCS, MANY, NEW, TEMPLATES, Device, Setting, Vm
 
 
 class Checkbox(widgets.Checkbox):
@@ -274,7 +274,7 @@ class VmApp(App):
         if device.kind == "3d" and vm.get(device, "display.device") != "virtio-gpu":
             made.append(Static("Requires the virtio-gpu display adapter", classes="warn"))
         if vm.waits(device):
-            made.append(Static(vm.disc_problem("3d"), classes="warn", markup=False))
+            made.append(Static(vm.disc_problem(device.disc), classes="warn", markup=False))
         for s in vm.shown_settings(device):
             made += self.widgets_of(device, s)
         if device.kind == "system" and vm.other():
@@ -294,7 +294,7 @@ class VmApp(App):
             disc = s.kind.split(":")[1]
             there = next((d for d in self.vm.devices if d.disc == disc), None)
             field: Any = Button(f"Attached: {self.vm.title(there)}" if there else s.label, disabled=bool(there) or disc == "virtio" and not self.vm.disc_file(disc), id=f"attach-{disc}")
-            label, warn = "Driver", self.vm.disc_problem(disc) if disc == "3d" or not there else ""
+            label, warn = {"3d": "Neptune driver", "venera": "Venera driver"}.get(disc, "Driver"), self.vm.disc_problem(disc) if disc == "3d" or bool(there) == (disc == "venera") else ""
         elif s.kind == "bool":
             field = Checkbox("", value=bool(self.vm.get(device, s.key)))
         elif s.kind == "choice":
@@ -303,7 +303,7 @@ class VmApp(App):
             field = Select(options, value=value, allow_blank=False)
         else:
             field = Input(str(self.vm.get(device, s.key)), placeholder="from the image" if self.vm.kind == "debian" and s.key.startswith("boot.kernel.") else str(s.default))
-            field.disabled = device.disc == "3d" and s.key == "disk.path" or device.index == -1
+            field.disabled = device.disc in DISCS and s.key == "disk.path" or device.index == -1
             if s.kind == "file" and not field.disabled:
                 more = [Button("Choose...", classes="choose")]
                 more[0].picks = (device, s)
@@ -361,8 +361,7 @@ class VmApp(App):
             at = self.shown
             disc = name.removeprefix("attach-")
             self.vm.dropped.discard(disc)
-            self.vm.devices.append(self.vm.attach(disc))
-            self.vm.sort()
+            self.vm.insert(disc)
             self.show_list(self.vm.devices.index(at))
             await self.draw(at)
             self.query_one("#devices").focus()
@@ -428,7 +427,8 @@ def main() -> int:
             if notes:
                 print("\n".join(notes))
             venus = "display.acceleration.venus.enabled"
-            result = {"name": vm.name, "start": vm.start, "three_d": bool(vm.values.get(venus)) and (not had or venus in vm.touched)}
+            result = {"name": vm.name, "start": vm.start, "three_d": bool(vm.values.get(venus)) and (not had or venus in vm.touched),
+                      "venera": any(d.disc == "venera" for d in vm.devices)}
     except (setup_lib.SetupError, OSError) as exc:
         print(f"workspace: {exc}", file=sys.stderr)
         return 1
