@@ -108,11 +108,13 @@ makes individual timings noisy.
 
 ### 3D in Windows, and older Windows
 
-Next, in this order:
+Next: Venera, another way to draw Direct3D on the Mac's GPU. It cannot be chosen yet.
 
-1. Move the 3D parts that all routes share onto UTM's latest, with our changes on top. It brings the missing
-   [safety fixes](design/devices.md#display-display).
-2. Venera, another way to draw Direct3D on the Mac's GPU. It cannot be chosen yet.
+Paused until UTM's direction is clearer (owner, December 27, 2026): the newer renderer, which brings the missing
+[safety fixes](design/devices.md#display-display). It exists only on UTM's development branch, made for
+UTM's new Windows driver, and changes the format the two speak, so installed drivers would break. Take it up again when
+UTM releases it. A port is saved on the branches `natemu-neptune-next` (virglrenderer fork) and `neptune-next` (Mesa
+fork): it builds and passes the Linux 3D tests, and was never run in Windows.
 
 Later:
 
