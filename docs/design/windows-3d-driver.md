@@ -69,7 +69,8 @@ package of a version it has, `pnputil` reports success and Windows keeps its own
 (`pnputil` says 3010), the old certificate stays trusted beside the new one until the installer runs again. A key that an interrupted run left
 behind goes with the next run.
 
-It signs a copy of the files in `C:\Program Files\natemu-3d`, where its log `install.log` also is. Only administrators can write there. In
+It signs a copy of the files in `C:\Program Files\natemu-3d`, where its log `install.log` also is. Only the files that the INF names are copied: when
+the disc's folder was copied to a disk, others can be in it, such as `vgpusvp.log`, which the two helper programs write into the folder they are started from. Only administrators can write there. In
 `C:\ProgramData` any user can make the folder first, keep it, and swap a file before it is signed and loaded into the kernel. Whether it has
 administrator rights is asked by role, because Windows translates the name of the Administrators group.
 

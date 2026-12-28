@@ -109,7 +109,11 @@ try {
     Write-Host "Installing version $new. The screen may go black for a moment."
 
     # a copy that can be signed (the disc cannot be written)
-    if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }; Copy-Item -Recurse $src $pkg
+    # of the files the INF names: a copy of the disc's folder can hold others (the helper programs write a log where they are started)
+    $inf = [IO.File]::ReadAllText("$src\viogpu3d.inf")
+    $files = @('viogpu3d.inf') + @([regex]::Matches([regex]::Match($inf, '(?s)\[SourceDisksFiles\](.*?)\n\[').Groups[1].Value, '(?m)^([^\s;=]+)\s*=') | ForEach-Object { $_.Groups[1].Value })
+    if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }; New-Item -ItemType Directory $pkg | Out-Null
+    $files | ForEach-Object { Copy-Item "$src\$_" $pkg }
     Get-ChildItem $pkg | ForEach-Object { $_.IsReadOnly = $false }
     $cert = $null; $done = $false
     try {
@@ -117,7 +121,6 @@ try {
             DeleteKey       # of a run that was cut off
             $cert = NewCertificate
             foreach ($n in 'Root', 'TrustedPublisher') { $s = Store $n; $s.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 @(, $cert.RawData))); $s.Close() }
-            $files = @(Get-ChildItem $pkg | ForEach-Object { $_.Name })
             $files | Where-Object { $_ -notlike '*.inf' } | ForEach-Object { Sign $_ }
             NewCatalog $files; Sign 'viogpu3d.cat'
         } finally { DeleteKey }

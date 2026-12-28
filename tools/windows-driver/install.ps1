@@ -60,7 +60,11 @@ try {
     Write-Host "Installing version $new. The screen may go black for a moment."
 
     # a copy that can be signed (the disc cannot be written)
-    $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; Copy-Item -Recurse $src $pkg
+    # of the files the INF names: a copy of the disc's folder can hold others (the helper programs write a log where they are started)
+    $inf = [IO.File]::ReadAllText("$src\viogpu3d.inf")
+    $files = @('viogpu3d.inf') + @([regex]::Matches([regex]::Match($inf, '(?s)\[SourceDisksFiles\](.*?)\n\[').Groups[1].Value, '(?m)^([^\s;=]+)\s*=') | ForEach-Object { $_.Groups[1].Value })
+    $pkg = "$work\driver"; Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue; New-Item -ItemType Directory $pkg | Out-Null
+    $files | ForEach-Object { Copy-Item "$src\$_" $pkg }
     Get-ChildItem $pkg | ForEach-Object { $_.IsReadOnly = $false }
     $cert = $null; $e = $null
     try {
@@ -70,7 +74,7 @@ try {
                 $t = New-Object Security.Cryptography.X509Certificates.X509Store $s, 'LocalMachine'; $t.Open('ReadWrite')
                 $t.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 @(, $cert.RawData))); $t.Close()
             }
-            foreach ($f in 'viogpu3d.sys', 'neptune_umd.dll', 'neptune_umd_x86.dll', 'vgpusrv.exe', 'viogpuap.exe') { Sign $f }
+            $files | Where-Object { $_ -notlike '*.inf' } | ForEach-Object { Sign $_ }
             New-FileCatalog -Path $pkg -CatalogFilePath "$work\viogpu3d.cat" -CatalogVersion 2.0 | Out-Null
             Move-Item -Force "$work\viogpu3d.cat" "$pkg\viogpu3d.cat"; Sign 'viogpu3d.cat'
         } finally { Certificates My | ForEach-Object { Remove-Item $_.PSPath -DeleteKey } }      # and the key of a run that was cut off: nothing else can be signed with them
