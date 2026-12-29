@@ -343,6 +343,7 @@ params = { bench = "scimark", emu = "qemu-multi", vcpus = 1, cap = 600 }
 [suite.cases.guest-build-sqlite-qemu]
 uses = ["bench-image"]
 params = { bench = "build-sqlite", emu = "qemu-multi", cap = 600 }
+why_long = "QEMU TCG compiles the 250K-line SQLite amalgamation twice (~4.5 min)"
 
 [suite.cases.guest-sysbench-cpu-qemu]
 uses = ["bench-image"]

@@ -4,9 +4,9 @@ natemu compared with QEMU TCG, both running the same x86 Linux guest on the same
 
 | Workload | natemu vs QEMU |
 | --- | --- |
-| 64-bit programs, 12 items, 1 vCPU | **7.2×** (geometric mean, 2.4× to 42×) |
-| 64-bit programs, 11 items, 4 vCPUs | **6.5×** (2.3× to 43×) |
-| 64-bit, 1-vCPU items plus CPython configure and build (4 vCPUs), 14 items | **6.6×** |
+| 64-bit programs, 16 items, 1 vCPU | **6.2×** (geometric mean, 1.2× to 42×) |
+| 64-bit programs, 15 items, 4 vCPUs | **5.6×** (1.4× to 43×) |
+| 64-bit, 1-vCPU items plus CPython configure and build (4 vCPUs), 18 items | **5.9×** |
 | 32-bit programs, 8 items, 1 vCPU (CPython build at 4 vCPUs) | **6.4×** (1.3× to 94×; **5.3×** without x87) |
 | Geekbench 7.1.2 CPU, 4 vCPUs | **12.6×** Single-Core (**1586** vs **126**); **11.7×** Multi-Core (**4467** vs **383**) |
 | OpenGL on the CPU (`glmark2` on llvmpipe), 4 vCPUs | **25×** (AVX2); **30×** (SSE4.1) |
@@ -47,15 +47,16 @@ cold translation cache). Bench cases `geekbench-natemu` (natemu `6f9d451ca`, Dec
 ## 64-bit programs
 
 Unmodified open-source programs in a RAM-only Debian userland, timed on the host between console markers (boot excluded;
-first run of one boot with translation cache off). Bench cases `guest-build` to `guest-avx` (4 vCPUs with
+first run of one boot with translation cache off). Bench cases `guest-build` to `guest-sysbench-threads` (4 vCPUs with
 `--set machine.vcpus=4`); Apple M4; natemu `6f9d451ca` (December 28, 2026; pure-integer EL1 `SYSCALL`/`SYSRET` fast gate
 and Variant C `DIV`/LSE/range-check/flag-lookahead changes moved `hackbench` and `locks`). QEMU 11.1.2 on the same M4:
-November 14, 2026 (median of 3 boots; `cray-strict` and `scimark` November 21–22, 2026, one boot). Seconds, lower is
-better:
+November 14, 2026 (median of 3 boots; `cray-strict` and `scimark` November 21–22, 2026, one boot; `build-sqlite` and
+`sysbench-*` December 28, 2026, one boot). Seconds, lower is better:
 
 | Program | Workload | natemu 1v | QEMU 1v | speed-up | natemu 4v | QEMU 4v | speed-up |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `build` | `make -jN` of libzstd 1.5.7 (`gcc -O0`) | 5.580 | 29.34 | 5.3× | 2.415 | 12.35 | 5.1× |
+| `build-sqlite` | SQLite 3.46.1 amalgamation (`gcc -O2`) | 26.597 | 135.66 | 5.1× | 28.553 | 139.95 | 4.9× |
 | `zstd` | zstd 1.5.7 `-12` on 64 MiB Silesia | 2.440 | 29.78 | 12.2× | 1.053 | 11.09 | 10.5× |
 | `hackbench` | `hackbench -p -g 4 -l 5000` | 5.114 | 16.34 | 3.2× | 1.505 | 5.39 | 3.6× |
 | `locks` | threaded mutex/atomic/futex contention | 2.170 | 11.08 | 5.1× | 5.338 | 27.55 | 5.2× |
@@ -67,6 +68,9 @@ better:
 | `7zip` | 7-Zip 25.01 LZMA2 (12 MiB Silesia) | 3.544 | 20.80 | 5.9× | 1.468 | 6.44 | 4.4× |
 | `sqlite` | SQLite 3.46.1 `speedtest1 --memdb --size 160` | 3.799 | 22.82 | 6.0× | 3.805 | 22.76 | 6.0× |
 | `avx` | x264 0.164 (300 CIF frames, AVX2) | 6.589 | 45.12 | 6.8× | 2.575 | 16.56 | 6.4× |
+| `sysbench-cpu` | sysbench 1.0.20 CPU (20k prime events) | 5.315 | 35.54 | 6.7× | 1.389 | 12.10 | 8.7× |
+| `sysbench-memory` | sysbench 1.0.20 memory (20 GiB 1 KiB write) | 2.574 | 13.15 | 5.1× | 2.069 | 5.94 | 2.9× |
+| `sysbench-threads` | sysbench 1.0.20 threads (`sched_yield` + mutexes) | 5.451 | 6.77 | 1.2× | 2.499 | 3.42 | 1.4× |
 
 SciMark 2.0 (`guest-scimark`, 1 vCPU; Mflops, higher is better; first run of one boot; natemu `f43a2012`, December 20,
 2026; real x86 on Ryzen, November 20–21, 2026):
