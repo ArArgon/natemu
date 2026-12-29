@@ -4,12 +4,12 @@ natemu compared with QEMU TCG, both running the same x86 Linux guest on the same
 
 | Workload | natemu vs QEMU |
 | --- | --- |
-| 64-bit programs, 12 items, 1 vCPU | **6.8×** (geometric mean, 2.1× to 43×) |
-| 64-bit programs, 11 items, 4 vCPUs | **6.2×** (2.2× to 46×) |
-| 64-bit, 1-vCPU items plus CPython configure and build (4 vCPUs), 14 items | **6.2×** |
+| 64-bit programs, 12 items, 1 vCPU | **7.2×** (geometric mean, 2.4× to 42×) |
+| 64-bit programs, 11 items, 4 vCPUs | **6.5×** (2.3× to 43×) |
+| 64-bit, 1-vCPU items plus CPython configure and build (4 vCPUs), 14 items | **6.6×** |
 | 32-bit programs, 8 items, 1 vCPU (CPython build at 4 vCPUs) | **6.4×** (1.3× to 94×; **5.3×** without x87) |
-| Geekbench 7.1.2 CPU, 4 vCPUs | **12.2×** Single-Core (**1534** vs **126**); **11.6×** Multi-Core (**4433** vs **383**) |
-| OpenGL on the CPU (`glmark2` on llvmpipe), 4 vCPUs | **23×** (AVX2); **25×** (SSE4.1) |
+| Geekbench 7.1.2 CPU, 4 vCPUs | **12.6×** Single-Core (**1586** vs **126**); **11.7×** Multi-Core (**4467** vs **383**) |
+| OpenGL on the CPU (`glmark2` on llvmpipe), 4 vCPUs | **25×** (AVX2); **30×** (SSE4.1) |
 | Web browsing — Speedometer 3.1 (Firefox ESR), 4 vCPUs | **3.5×** (cold **5.04**, warm **5.07**; Chromium **5.90**) |
 | Web browsing — Web Tooling Benchmark v0.5.3 (Node.js), 4 vCPUs | **4.8×** (**8.99** vs **1.88** runs/s) |
 
@@ -21,9 +21,11 @@ used for cross-machine ratios. Diagnostic and synthetic microbenchmarks live in 
 ## Setup
 
 - **Host:** Apple M4 (4 performance + 6 efficiency cores, 16 GiB), macOS 26. Each case ran alone on the machine.
-- **natemu:** `f43a2012` (December 20, 2026; EL1 Tier-0 and hot-page Variant C multiblock promotion on by default,
-  `engine.compile_cache = "off"` unless noted). `geekbench-natemu` ran at `35e0b490` and `web-tooling-natemu` at
-  `bdcba347` (same Linux-boot engine binary).
+- **natemu:** `6f9d451ca` (December 28, 2026; EL1 Tier-0, pure-integer EL1 64-bit `SYSCALL`/`SYSRET` fast
+  gate, hot-page Variant C multiblock promotion with same-page range-check coalescing, `DIV`/`IDIV` + straight-line LSE
+  admission and cross-block flag lookahead on by default, `engine.compile_cache = "off"` unless noted). Unchanged
+  sections (`guest-scimark`, 32-bit programs, Paper, Speedometer, Web Tooling, desktop) stay at `f43a2012` / `bdcba347`
+  (December 20, 2026).
 - **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, pinned Haswell CPU model, on the same M4 (dated per
   table).
 - **Real x86:** Ryzen 7 8845HS (4 cores), native binaries or KVM with the same guest image.
@@ -33,39 +35,41 @@ used for cross-machine ratios. Diagnostic and synthetic microbenchmarks live in 
 ## Geekbench 7.1.2
 
 Geekbench 7.1.2 CPU (`geekbench_avx2 --cpu`) in the stock Debian 13 cloud image (4 vCPUs, 8 GiB, `mitigations=off`,
-cold translation cache). Bench cases `geekbench-natemu` (natemu `35e0b490`, December 20, 2026) and `geekbench-qemu`
+cold translation cache). Bench cases `geekbench-natemu` (natemu `6f9d451ca`, December 28, 2026) and `geekbench-qemu`
 (QEMU 11.1.2, same M4, December 20, 2026); higher scores and lower wall times are better:
 
 | Emulator | Single-Core | Multi-Core | Wall time |
 | --- | ---: | ---: | ---: |
-| natemu | **1534** | **4433** | 426.9 s |
+| natemu | **1586** | **4467** | 415.3 s |
 | QEMU 11.1.2 TCG | **126** | **383** | 4086.6 s |
-| speed-up | **12.2×** | **11.6×** | **9.6×** |
+| speed-up | **12.6×** | **11.7×** | **9.8×** |
 
 ## 64-bit programs
 
 Unmodified open-source programs in a RAM-only Debian userland, timed on the host between console markers (boot excluded;
-first run of one boot with translation cache off). Bench cases `guest-build` to `guest-scimark` (4 vCPUs with
-`--set machine.vcpus=4`); Apple M4; natemu `f43a2012` (December 20, 2026). QEMU 11.1.2 on the same M4: November 14,
-2026 (median of 3 boots; `cray-strict` and `scimark` November 21–22, 2026, one boot). Seconds, lower is better:
+first run of one boot with translation cache off). Bench cases `guest-build` to `guest-avx` (4 vCPUs with
+`--set machine.vcpus=4`); Apple M4; natemu `6f9d451ca` (December 28, 2026; pure-integer EL1 `SYSCALL`/`SYSRET` fast gate
+and Variant C `DIV`/LSE/range-check/flag-lookahead changes moved `hackbench` and `locks`). QEMU 11.1.2 on the same M4:
+November 14, 2026 (median of 3 boots; `cray-strict` and `scimark` November 21–22, 2026, one boot). Seconds, lower is
+better:
 
 | Program | Workload | natemu 1v | QEMU 1v | speed-up | natemu 4v | QEMU 4v | speed-up |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `build` | `make -jN` of libzstd 1.5.7 (`gcc -O0`) | 5.525 | 29.34 | 5.3× | 2.377 | 12.35 | 5.2× |
-| `zstd` | zstd 1.5.7 `-12` on 64 MiB Silesia | 2.438 | 29.78 | 12.2× | 1.074 | 11.09 | 10.3× |
-| `hackbench` | `hackbench -p -g 4 -l 5000` | 7.923 | 16.34 | 2.1× | 2.474 | 5.39 | 2.2× |
-| `locks` | threaded mutex/atomic/futex contention | 3.016 | 11.08 | 3.7× | 6.838 | 27.55 | 4.0× |
-| `luajit` | LuaJIT 2.1 (16 benchmarks) | 2.818 | 18.38 | 6.5× | 0.885 | 5.32 | 6.0× |
-| `luajit-interp` | LuaJIT 2.1 `-joff` | 3.560 | 30.34 | 8.5× | 0.946 | 9.05 | 9.6× |
-| `mem` | stress-ng `vm`, `mmap`, `fork --verify` | 7.028 | 16.64 | 2.4× | 2.249 | 4.99 | 2.2× |
-| `cray` | c-ray 1.1 (`-O3 -ffast-math`, 1280×960) | 2.992 | 130.35 | 43.6× | 0.920 | 42.14 | 45.8× |
-| `cray-strict` | c-ray 1.1 (strict IEEE FP) | 3.146 | 132.40 | 42.1× | 0.973 | — | |
-| `7zip` | 7-Zip 25.01 LZMA2 (12 MiB Silesia) | 3.560 | 20.80 | 5.8× | 1.460 | 6.44 | 4.4× |
-| `sqlite` | SQLite 3.46.1 `speedtest1 --memdb --size 160` | 3.823 | 22.82 | 6.0× | 3.768 | 22.76 | 6.0× |
-| `avx` | x264 0.164 (300 CIF frames, AVX2) | 6.635 | 45.12 | 6.8× | 2.530 | 16.56 | 6.5× |
+| `build` | `make -jN` of libzstd 1.5.7 (`gcc -O0`) | 5.580 | 29.34 | 5.3× | 2.415 | 12.35 | 5.1× |
+| `zstd` | zstd 1.5.7 `-12` on 64 MiB Silesia | 2.440 | 29.78 | 12.2× | 1.053 | 11.09 | 10.5× |
+| `hackbench` | `hackbench -p -g 4 -l 5000` | 5.114 | 16.34 | 3.2× | 1.505 | 5.39 | 3.6× |
+| `locks` | threaded mutex/atomic/futex contention | 2.170 | 11.08 | 5.1× | 5.338 | 27.55 | 5.2× |
+| `luajit` | LuaJIT 2.1 (16 benchmarks) | 2.841 | 18.38 | 6.5× | 0.899 | 5.32 | 5.9× |
+| `luajit-interp` | LuaJIT 2.1 `-joff` | 3.525 | 30.34 | 8.6× | 0.974 | 9.05 | 9.3× |
+| `mem` | stress-ng `vm`, `mmap`, `fork --verify` | 7.018 | 16.64 | 2.4× | 2.170 | 4.99 | 2.3× |
+| `cray` | c-ray 1.1 (`-O3 -ffast-math`, 1280×960) | 3.051 | 130.35 | 42.7× | 0.980 | 42.14 | 43.0× |
+| `cray-strict` | c-ray 1.1 (strict IEEE FP) | 3.251 | 132.40 | 40.7× | 1.028 | — | |
+| `7zip` | 7-Zip 25.01 LZMA2 (12 MiB Silesia) | 3.544 | 20.80 | 5.9× | 1.468 | 6.44 | 4.4× |
+| `sqlite` | SQLite 3.46.1 `speedtest1 --memdb --size 160` | 3.799 | 22.82 | 6.0× | 3.805 | 22.76 | 6.0× |
+| `avx` | x264 0.164 (300 CIF frames, AVX2) | 6.589 | 45.12 | 6.8× | 2.575 | 16.56 | 6.4× |
 
-SciMark 2.0 (`guest-scimark`, 1 vCPU; Mflops, higher is better; first run of one boot; real x86 on Ryzen, November
-20–21, 2026):
+SciMark 2.0 (`guest-scimark`, 1 vCPU; Mflops, higher is better; first run of one boot; natemu `f43a2012`, December 20,
+2026; real x86 on Ryzen, November 20–21, 2026):
 
 | SciMark, 64-bit | FFT | SOR | Monte Carlo | sparse | LU |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -111,29 +115,29 @@ SciMark 2.0, 32-bit (Mflops, higher is better; 1 vCPU; same dates and controls):
 ### CPython 3.13 build (64-bit and i386 chroot)
 
 Stock Debian 13 cloud image (4 vCPUs, 8 GiB, `mitigations=off`) configuring and building (`make -j4`) CPython 3.13 in
-64-bit Debian and then in a 32-bit `i386` chroot. Bench case `io5-solo32`; Apple M4; natemu `f43a2012` (December 20,
+64-bit Debian and then in a 32-bit `i386` chroot. Bench case `io5-solo32`; Apple M4; natemu `6f9d451ca` (December 28,
 2026). Controls: `io5-solo32-qemu` (QEMU 11.1.2, same M4, November 21–22, 2026) and `io5-solo32-reference` (KVM on
 Ryzen, November 21–22, 2026). Seconds, lower is better:
 
 | | i386 configure | i386 make | 64-bit configure | 64-bit make |
 | --- | ---: | ---: | ---: | ---: |
-| natemu | 41.3 | 89.5 | 31.8 | 77.3 |
+| natemu | 39.6 | 92.3 | 30.8 | 75.3 |
 | QEMU 11.1.2 TCG | 110.9 | 464.0 | 94.9 | 357.6 |
-| speed-up | 2.7× | 5.2× | 3.0× | 4.6× |
+| speed-up | 2.8× | 5.0× | 3.1× | 4.7× |
 | real x86 (Ryzen KVM) | 17.5 | 38.2 | 13.3 | 33.0 |
 
 ### UEFI firmware boot
 
 Stock OVMF (`edk2-stable202608`) booting the stock Debian 13 cloud image (2 GiB, virtio-PCI disk, default image command
 line; GRUB menu wait ~5.4 s on both; natemu keeps PTI off via default speculation barriers while QEMU enables PTI).
-Bench case `fw-boot-natemu` (natemu `f43a2012`, December 20, 2026) vs `fw-boot-qemu-modern` (QEMU 11.1.2, same M4,
+Bench case `fw-boot-natemu` (natemu `6f9d451ca`, December 28, 2026) vs `fw-boot-qemu-modern` (QEMU 11.1.2, same M4,
 December 2, 2026). Seconds from launch:
 
 | Milestone | natemu 1v cold | 1v warm | natemu 4v cold | 4v warm | QEMU 1v | QEMU 4v |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Boot manager (`BdsDxe: loading Boot`) | 0.79 | 0.47 | 0.58 | 0.59 | 0.78 | 0.79 |
-| Linux first line | 7.30 | 6.98 | 7.08 | 7.10 | 9.70 | 9.86 |
-| Login prompt | 15.09 | 14.72 | 13.25 | 13.36 | 38.63 | 25.80 |
+| Boot manager (`BdsDxe: loading Boot`) | 0.52 | 0.52 | 0.59 | 0.60 | 0.78 | 0.79 |
+| Linux first line | 6.93 | 6.98 | 7.02 | 7.10 | 9.70 | 9.86 |
+| Login prompt | 14.66 | 14.60 | 13.13 | 13.16 | 38.63 | 25.80 |
 
 ### Paper (Minecraft server) start
 
@@ -150,15 +154,16 @@ median of 3 boots, seconds:
 
 `glmark2` 2023.01 off-screen (`800×600`, Xvfb, Mesa 25.0.7 `llvmpipe`, ten 5-second scenes, 4 vCPUs, 4 GiB, translation
 cache off). Bench cases `glmark2-natemu` (AVX2) and `glmark2-natemu-sse41` (`GALLIUM_OVERRIDE_CPU_CAPS=sse4.1`); Apple
-M4; natemu `f43a2012` (December 20, 2026). Controls: `glmark2-qemu*` (same M4, November 25, 2026) and `glmark2-kvm*`
-(Ryzen KVM, November 25, 2026). Median score (mean FPS, higher is better) of 5 boots:
+M4; natemu `6f9d451ca` (December 28, 2026; same-page range-check coalescing and cross-block flag lookahead lifted both
+scores). Controls: `glmark2-qemu*` (same M4, November 25, 2026) and `glmark2-kvm*` (Ryzen KVM, November 25, 2026).
+Median score (mean FPS, higher is better) of 5 boots:
 
 | | natemu AVX2 | natemu SSE4.1 | QEMU AVX2 | QEMU SSE4.1 | real x86 AVX2 | real x86 SSE4.1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Score** | **871** | **933** | **38** | **37** | **1109** | **931** |
-| 5 boots | 869–893 | 928–965 | 33–42 | 36–40 | 1104–1117 | 925–947 |
+| **Score** | **934** | **1096** | **38** | **37** | **1109** | **931** |
+| 5 boots | 930–964 | 1092–1114 | 33–42 | 36–40 | 1104–1117 | 925–947 |
 
-natemu is **23×** QEMU on AVX2 and **25×** on SSE4.1.
+natemu is **25×** QEMU on AVX2 and **30×** on SSE4.1.
 
 ## Web browsing
 
