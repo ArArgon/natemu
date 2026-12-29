@@ -42,7 +42,7 @@ and **Space** to toggle a checkbox. The requirements change with your selections
 | --- | --- | --- |
 | Windows networking | **Enable Windows guests** | [virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) contains the network driver. Select it under **Windows**. |
 | [Linux 3D](graphics.md#turning-it-on) | **Enable 3D graphics** | Python 3.11+. macOS 15 uses MoltenVK. On macOS 26+, KosmicKrisp also needs a Linux build step, usually via Apple's `container`. |
-| Windows Direct3D | **Both boxes**, then **DXMT** or **D3DMetal** | macOS 26+ and the [driver files below](#windows-graphics-files). Choose both backends if you want to switch between them. |
+| Windows Direct3D | **Both boxes**, then **DXMT**, **D3DMetal** or **Venera** | macOS 26+ and the [driver files below](#windows-graphics-files). Choose several if you want to switch between them. |
 
 Choose **Save** and accept the offer to build the new components. Then [enable 3D in the VM](vms.md#enable-3d-graphics)
 that needs it. You can inspect the saved settings with `tools/workspace config --show`.
@@ -51,11 +51,11 @@ that needs it. You can inspect the saved settings with `tools/workspace config -
 
 **Use Direct3D only with trusted guests and apps.** Read the [security warnings](windows-3d.md)
 before enabling it. Choose **DXMT** for Windows 7 SP1 or for Direct3D 10 and 11 on Windows 10.
-Choose **D3DMetal** if you also need Direct3D 9 or 12 on Windows 10.
+Choose **D3DMetal** or **Venera** (Windows 10 only) if you also need Direct3D 9 or 12.
 
 ![Workspace Settings with both Direct3D backends selected and the WDK, SDK and Game Porting Toolkit download fields visible.](../images/workspace-files.png)
 
-Your Mac builds a Windows driver CD. For **either backend**, choose **Download package** on
+Your Mac builds a Windows driver CD. For **any backend**, choose **Download package** on
 each Microsoft page below and give the wizard the two unopened `.nupkg` files. Both must be
 version `10.0.26100.6584`.
 
@@ -68,6 +68,8 @@ The wizard checks for LLVM and LLD to compile and link the driver. **DXMT** also
 **D3DMetal** needs [Apple’s Game Porting Toolkit (GPTK) 3.0](https://developer.apple.com/games/game-porting-toolkit/)
 and Rosetta to run its Intel code. Select `Game_Porting_Toolkit_3.0.dmg` without opening it.
 The wizard opens the image, presents the license and copies the framework if you accept.
+**Venera** needs `venera-setup-0.2.5.193.c71bd5d.exe` from
+[Venera’s release page](https://github.com/Aleksanaa/Venera/releases/tag/v0.2.5), also left unopened.
 
 Wait for the workspace to confirm it copied your files before deleting the downloads.
 After the build, [install the driver in Windows](windows-3d.md#installing-the-driver).

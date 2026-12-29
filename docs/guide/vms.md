@@ -65,9 +65,11 @@ Open **3D graphics** on the left. If the editor says **Not built**, finish
 
 - **Linux** — Enable **Vulkan (Venus)** and leave **Vulkan backend** on **Automatic**.
   See [Linux graphics](graphics.md) for guest requirements.
-- **Windows** — Use only [trusted guests and apps](windows-3d.md). Enable **Direct3D (Neptune)**,
-  choose a backend and select **Attach driver CD**. Start the VM and
-  [install the driver](windows-3d.md#installing-the-driver). The `virtio-win.iso` network driver is separate.
+- **Windows** — Use only [trusted guests and apps](windows-3d.md). For DXMT or D3DMetal, enable
+  **Direct3D (Neptune)**, choose a backend and select **Neptune driver** under **Attach driver CD**.
+  For Venera (Windows 10 only), select **Venera driver** under **Attach driver CD** (which enables
+  **Vulkan (Venus)**). Start the VM and [install the driver](windows-3d.md#installing-the-driver).
+  The `virtio-win.iso` network driver is separate.
 
 ## Stop and restart
 

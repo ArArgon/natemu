@@ -23,8 +23,8 @@
 <text x="153" y="362" text-anchor="start" font-size="27" font-weight="700" fill="#a7c7ff">QEMU TCG</text>
 <text x="153" y="395" text-anchor="start" font-size="19" font-weight="400" fill="#b7c7df">Also used by UTM</text>
 <text x="567" y="215" text-anchor="middle" font-size="42" font-weight="700" fill="#65e7c0">natemu</text>
-<text x="567" y="251" text-anchor="middle" font-size="24" font-weight="700" fill="#e8fff7">6.8× QEMU TCG</text>
-<text x="567" y="279" text-anchor="middle" font-size="19" font-weight="400" fill="#b7c7df">12 workloads  ·  M4</text>
+<text x="567" y="251" text-anchor="middle" font-size="24" font-weight="700" fill="#e8fff7">6.2× QEMU TCG</text>
+<text x="567" y="279" text-anchor="middle" font-size="19" font-weight="400" fill="#b7c7df">16 workloads  ·  M4</text>
 <text x="567" y="398" text-anchor="middle" font-size="23" font-weight="600" fill="#e8fff7">Windows and Linux</text>
 <text x="567" y="427" text-anchor="middle" font-size="21" font-weight="400" fill="#b7c7df">on Apple Silicon</text>
 <text x="956" y="278" text-anchor="middle" font-size="26" font-weight="700" fill="#a7c7ff">App translators</text>
