@@ -104,6 +104,8 @@ pub struct Translation {
     pub promotion_fallback_samples: u64,
     /// Hot-page `fexc` sample threshold (`K_region`, default 20) before queuing Variant C region turnover.
     pub promotion_region_threshold: u64,
+    /// Enable same-page cross-block flag liveness lookahead in Tier-0 and `fexc` (default on; off disables dead-flag elision across block exits).
+    pub flag_lookahead: bool,
 }
 impl Translation {
     /// Effective non-profile promotion bell interval in microseconds.
@@ -140,6 +142,7 @@ impl Default for Translation {
             promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
             promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
             promotion_region_threshold: cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
+            flag_lookahead: true,
         }
     }
 }
@@ -586,7 +589,7 @@ mod tests {
         assert_eq!((d.pcid.low_cr3.word(), d.memory.ram_ipa.word()), (0, 0));
         assert_eq!((d.translation.pic_test.word(), d.translation.stop_at.word()), (0, 0));
         assert_eq!(d.profile.start, ProfileStart::Run);
-        assert!(d.translation.tier0 && d.translation.promotion);
+        assert!(d.translation.tier0 && d.translation.promotion && d.translation.flag_lookahead);
         assert_eq!(d.translation.promotion_interval_us, None);
         assert_eq!(d.translation.effective_promotion_interval_us(), 10_000);
         assert_eq!(d.translation.promotion_warm_threshold, 4);

@@ -41,6 +41,9 @@ pub(super) fn store(s: &mut State, i: System) -> Result<(), Exception> {
         let raised = simd_fault_flags(fpsr_bits(flags), before);
         // Software flags (no FPSR, so no AFP difference): `no_afp` does not apply.
         s.cpu.mxcsr = before | mxcsr_flags(raised, before, false);
+        if s.cpu.mxcsr != before {
+            crate::cache::control().fast_sys.armed = 0;
+        }
         return Err(if s.cpu.cr4 & CR4_OSXMMEXCPT != 0 {
             [19, 0, 0]
         } else {
@@ -82,5 +85,8 @@ pub(super) fn store(s: &mut State, i: System) -> Result<(), Exception> {
     }
     watch::access(s, va, n as u64, true);
     s.cpu.mxcsr = before | flags;
+    if s.cpu.mxcsr != before {
+        crate::cache::control().fast_sys.armed = 0;
+    }
     Ok(())
 }

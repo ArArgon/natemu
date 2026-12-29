@@ -152,7 +152,32 @@ def upper_half_writes(dis):
     order = sorted(dis)
     target = lambda t: int(t.rsplit(' ', 1)[1], 16)
     is_branch = lambda mn: mn in BRANCHES or mn.startswith('b.')
-    back = {target(dis[o]) for o in order if is_branch(dis[o].partition(' ')[0]) and target(dis[o]) <= o}
+    branch_srcs = {}
+    for o in order:
+        mn = dis[o].partition(' ')[0]
+        if is_branch(mn):
+            branch_srcs.setdefault(target(dis[o]), []).append(o)
+
+    def is_range_filter_return(o):
+        tx = dis[o]
+        if not tx.startswith('cbz x0, '):
+            return False
+        T = target(tx)
+        if T > o or dis.get(o + 4) != 'brk #0xa':
+            return False
+        if not re.fullmatch(r'and x0, x\d+, #0x[37]', dis.get(o - 4, '')):
+            return False
+        before = dis.get(o - 8, '').partition(' ')[0]
+        if before and before not in ('b', 'br', 'ret', 'brk', 'svc', 'udf'):
+            return False
+        srcs = branch_srcs.get(o - 4, [])
+        return bool(srcs) and all(s < T for s in srcs) and not branch_srcs.get(o) and not branch_srcs.get(o + 4)
+
+    back = {
+        target(dis[o])
+        for o in order
+        if is_branch(dis[o].partition(' ')[0]) and target(dis[o]) <= o and not is_range_filter_return(o)
+    }
     narrow, pending, dead, found, dirty = set(), {}, False, [], {}
     ok = lambda r: r is None or (r[1] not in dirty if r[1] in GUEST32 else r[1] in narrow)      # (None: xzr/wzr)
     num = lambda t: int(t.strip().lstrip('#'), 0)

@@ -62,7 +62,11 @@ uint32_t FexcAlignedAfter(uint32_t w, uint32_t m, int slot) {
     if (A.wb && !((m >> rn & 1) && A.delta % slot == 0)) m &= ~bit(rn);   // (delta: the amount's low 8 bits, the same residue mod 8/16)
     m &= ~bit(rd);
     if (((w >> 27) & 7) == 5) m &= ~bit((w >> 10) & 31);
-    if (!A.imm_form) m &= ~bit((w >> 16) & 31);
+    if (!A.imm_form) {
+      const uint32_t rs = (w >> 16) & 31;
+      m &= ~bit(rs);
+      if ((w & 0xbfa07c00u) == 0x08207c00u) m &= ~bit(rs + 1);   // defensive: casp{,a,l,al} overwrites the register pair (Rs, Rs+1)
+    }
     return m & ~3u;
   }
   bool set = false;
@@ -910,6 +914,14 @@ static struct {
 static ARMEmitter::ForwardLabel FexcRunEndStub;
 static ARMEmitter::BackwardLabel FexcRunEndBack;
 static bool FexcRunEndUsed = false;
+// Per-unit straight-line same-page range-check coalescing for non-RSP multi-store runs:
+// FexcRangeSeed maps the first store's IR node ID -> span (2..=2048 bytes starting at [R+0]);
+// FexcPageSpan[R] tracks the proven same-page byte span from [R+0] within the current straight-line segment.
+static std::unordered_map<uint32_t, uint16_t> FexcRangeSeed;
+static std::unordered_map<size_t, ARMEmitter::BackwardLabel> FexcRangeBacks;
+static std::vector<uint32_t> FexcBlockStartIds;
+static uint16_t FexcPageSpan[31] = {};
+static bool FexcPageSpanActive = false;
 // Whether `Op`, of an instruction that is no x87 instruction, needs the x87 run closed before it (FexcBeforeOp).
 static bool FexcRunSensitive(IR::IROps Op) { return FexcNamesByOp().run_sensitive[Op]; }   // (FexcRunSensitiveName)
 void Arm64JITCore::FexcHoistPlan() {
@@ -918,6 +930,103 @@ void Arm64JITCore::FexcHoistPlan() {
   fexc_x87_run_top = false;
   FexcQuietFast = false;
   FexcRunEndStub = {}; FexcRunEndBack = {}; FexcRunEndUsed = false;
+  FexcRangeSeed.clear();
+  FexcRangeBacks.clear();
+  FexcBlockStartIds.clear();
+  std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+  FexcPageSpanActive = false;
+  if (fexc_push_run && !fexc_step_unit && !RequiresFarARM64Jumps) {
+    const uint32_t RspIdx = StaticRegisters.size() > 4 ? StaticRegisters[4].Idx() : 0xffu;
+    const uint32_t Slot = uint32_t(FexcSlot());
+    struct RangeRun {
+      uint32_t FirstNodeID = 0;
+      uint32_t Count = 0;
+      uint16_t MaxEnd = 0;
+      bool HasZero = false;
+    };
+    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+      RangeRun Cur[31] {};
+      auto Flush = [&](uint32_t R) {
+        if (R < 31 && Cur[R].Count >= 2 && Cur[R].HasZero && Cur[R].MaxEnd >= 2 && Cur[R].MaxEnd <= 128) {
+          FexcRangeSeed[Cur[R].FirstNodeID] = Cur[R].MaxEnd;
+        }
+        if (R < 31) Cur[R] = {};
+      };
+      auto FlushAll = [&]() {
+        for (uint32_t R = 2; R < 31; ++R) Flush(R);
+      };
+      bool FirstInBlock = true;
+      for (auto [Node, IROp] : IR->GetCode(BlockNode)) {
+        const uint32_t NodeId = IR->GetID(Node).Value;
+        if (FirstInBlock) {
+          FexcBlockStartIds.push_back(NodeId);
+          FirstInBlock = false;
+        }
+        if (IROp->Op == IR::OP_STOREMEM || IROp->Op == IR::OP_STOREMEMTSO) {
+          const IR::OrderedNodeWrapper* Addr = IROp->Op == IR::OP_STOREMEM ? &IROp->C<IR::IROp_StoreMem>()->Addr : &IROp->C<IR::IROp_StoreMemTSO>()->Addr;
+          const IR::OrderedNodeWrapper* Offset = IROp->Op == IR::OP_STOREMEM ? &IROp->C<IR::IROp_StoreMem>()->Offset : &IROp->C<IR::IROp_StoreMemTSO>()->Offset;
+          const uint32_t W = IR::OpSizeToSize(IROp->Size);
+          if (W >= 2 && W <= Slot && !fexc_rip_relative.count(NodeId)) {
+            int64_t Imm = 0;
+            bool Ok = true;
+            if (!Offset->IsInvalid()) {
+              uint64_t C = 0;
+              if (!IsInlineConstant(*Offset, &C)) Ok = false;
+              else Imm = int64_t(C);
+            }
+            if (Ok && Imm >= 0 && Imm <= 128 - int64_t(W) && Imm % int64_t(W) == 0) {
+              const uint32_t R = GetReg(*Addr).Idx();
+              if (R > 1 && R < 31 && R != RspIdx) {
+                auto& Run = Cur[R];
+                if (Run.Count == 0) Run.FirstNodeID = NodeId;
+                ++Run.Count;
+                if (Imm == 0) Run.HasZero = true;
+                const uint16_t End = uint16_t(Imm + int64_t(W));
+                if (End > Run.MaxEnd) Run.MaxEnd = End;
+              }
+            }
+          }
+          continue;
+        }
+        switch (IROp->Op) {
+        case IR::OP_JUMP: case IR::OP_CONDJUMP: case IR::OP_EXITFUNCTION: case IR::OP_BREAK:
+        case IR::OP_SYSCALL: case IR::OP_THUNK: case IR::OP_CPUID: case IR::OP_XGETBV:
+        case IR::OP_PROCESSORID: case IR::OP_RDRAND: case IR::OP_CALLBACKRETURN:
+        case IR::OP_PRINT: case IR::OP_PRINTMSG: case IR::OP_MONOBACKPATCHERWRITE:
+        case IR::OP_THREADREMOVECODEENTRY: case IR::OP_FEXCX87SVC:
+        case IR::OP_UDIV: case IR::OP_DIV: case IR::OP_MEMSET: case IR::OP_MEMCPY:
+        case IR::OP_CASPAIR: case IR::OP_FEXCSIMDSKIP:
+        case IR::OP_SELECT:
+          FlushAll();
+          continue;
+        case IR::OP_LOADMEMPAIR: {
+          const auto Op = IROp->C<IR::IROp_LoadMemPair>();
+          if (Op->Class == IR::RegClass::GPR) {
+            Flush(GetReg(Op->OutValue1).Idx());
+            Flush(GetReg(Op->OutValue2).Idx());
+          }
+          continue;
+        }
+        case IR::OP_LOADCONTEXTPAIR: {
+          const auto Op = IROp->C<IR::IROp_LoadContextPair>();
+          if (Op->Class == IR::RegClass::GPR) {
+            Flush(GetReg(Op->OutValue1).Idx());
+            Flush(GetReg(Op->OutValue2).Idx());
+          }
+          continue;
+        }
+        case IR::OP_PUSH: Flush(GetReg(IROp->C<IR::IROp_Push>()->Addr).Idx()); continue;
+        case IR::OP_POP: Flush(GetReg(IROp->C<IR::IROp_Pop>()->InoutAddr).Idx()); break;
+        default: break;
+        }
+        FallbackInfo Info;
+        if (InterpreterOps::GetFallbackHandler(IROp, &Info)) { FlushAll(); continue; }
+        if (GetHasDest(IROp->Op) && GetRegClass(Node) == IR::RegClass::GPR) Flush(GetReg(Node).Idx());
+      }
+      FlushAll();
+    }
+    std::sort(FexcBlockStartIds.begin(), FexcBlockStartIds.end());
+  }
   if (fexc_bits32 && FexcX87Runs() && !fexc_step_unit && fexc_x87.empty() && fexc_x87_run == FEXC_RUN_UNKNOWN) {
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks())
       for (auto [Node, IROp] : IR->GetCode(BlockNode)) fexc_x87_run_top |= FexcRunSensitive(IROp->Op);
@@ -1750,6 +1859,45 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
     FexcAligned16Mask = StepMask(FexcAligned16Mask, 16);
     FexcAligned32Mask = StepMask(FexcAligned32Mask, 32);
   }
+  if (FexcPageSpanActive) {
+    const uint32_t End = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+    bool Cleared = false;
+    for (uint32_t off = AlignBegin; off < End; off += 4) {
+      uint32_t w;
+      std::memcpy(&w, CodeData.BlockBegin + off, 4);
+      if ((w & 0xffe0001fu) == 0xd4000001u || (FexcBranchTarget(w, off) >= 0 && (w & 0xfc000000u) != 0x94000000u)) {
+        std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+        FexcPageSpanActive = false;
+        Cleared = true;
+        break;
+      }
+      if ((w & 0xfc000000u) == 0x94000000u || (w & 0xfffffc1fu) == 0xd63f0000u) {
+        FexcPageSpan[30] = 0;
+      } else if (FexcIsMemWord(w)) {
+        const FexcAddr A = FexcDecodeAddr(w);
+        const uint32_t rd = w & 31, rn = (w >> 5) & 31;
+        if (A.wb && rn < 31) FexcPageSpan[rn] = 0;
+        if (rd < 31) FexcPageSpan[rd] = 0;
+        if (((w >> 27) & 7) == 5) {
+          const uint32_t rt2 = (w >> 10) & 31;
+          if (rt2 < 31) FexcPageSpan[rt2] = 0;
+        }
+        if (!A.imm_form) {
+          const uint32_t rs = (w >> 16) & 31;
+          if (rs < 31) FexcPageSpan[rs] = 0;
+          if ((w & 0xbfa07c00u) == 0x08207c00u && rs + 1 < 31) FexcPageSpan[rs + 1] = 0;
+        }
+      } else {
+        const uint32_t rd = w & 31;
+        if (rd < 31) FexcPageSpan[rd] = 0;
+      }
+    }
+    if (!Cleared) {
+      bool Any = false;
+      for (uint32_t r = 2; r < 31; ++r) Any |= FexcPageSpan[r] != 0;
+      FexcPageSpanActive = Any;
+    }
+  }
 }
 
 void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32_t Begin) {
@@ -2120,7 +2268,11 @@ void Arm64JITCore::FexcCheckTarget(IR::Ref Node) {
   const auto Def = IR->GetNode(IR::OrderedNodeWrapper::WrapOffset(it->second.def * sizeof(IR::OrderedNode)));
   const auto DefOp = IR->GetOp<IR::IROp_Header>(Def);
   if (it->second.sra < 0 && DefOp->Op == IR::IROps::OP_CONSTANT) {
-    if (!FexcCanonical(DefOp->C<IR::IROp_Constant>()->Constant)) b_OrRestart(FexcStub(FEXC_SITE_GUARD, false));
+    if (!FexcCanonical(DefOp->C<IR::IROp_Constant>()->Constant)) {
+      b_OrRestart(FexcStub(FEXC_SITE_GUARD, false));
+      std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+      FexcPageSpanActive = false;
+    }
     return;
   }
   const auto T = it->second.sra >= 0 ? ARMEmitter::Register(StaticRegisters[it->second.sra]) : GetReg(Def);
@@ -2132,9 +2284,17 @@ void Arm64JITCore::FexcCheckTarget(IR::Ref Node) {
 
 bool Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   using IR::IROps;
+  if (FexcPageSpanActive && std::binary_search(FexcBlockStartIds.begin(), FexcBlockStartIds.end(), IR->GetID(Node).Value)) {
+    std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+    FexcPageSpanActive = false;
+  }
   if (fexc_x87_held && (IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK))
     FexcX87HoldEnd(*this);   // (an x87 instruction that ends its IR block)
   const bool Leaves = IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK;
+  if (Leaves && FexcPageSpanActive) {
+    std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+    FexcPageSpanActive = false;
+  }
   if (fexc_x87_run != FEXC_RUN_CLOSED || FexcX87Op(IROp)) {   // M2 task 4: where an x87 run ends (fexc_hook.h)
     const bool X87 = fexc_x87.count(FexcGuestBase(Entry) + FexcGuest) != 0;
     fexc_x87_m32_convert = X87 && IROp->Op == IROps::OP_FLOAT_FTOF && IR::OpSizeToSize(IROp->C<IR::IROp_Float_FToF>()->SrcElementSize) == 4;
@@ -2325,27 +2485,61 @@ bool Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   const auto Rip = fexc_rip_relative.find(IR->GetID(Node).Value);
   if (Rip != fexc_rip_relative.end() && !Index) {   // RIP-relative: a compile-time address
     const uint64_t A = Entry + Rip->second + Imm;
-    if (Align && (A & AlignMask)) { b_OrRestart(Stub(Base, Imm, FEXC_SITE_ALIGN)); return false; }
-    if (Split && ((A ^ (A + W - 1)) & 0x1000)) b_OrRestart(Stub(Base, Imm));
+    if (Align && (A & AlignMask)) {
+      b_OrRestart(Stub(Base, Imm, FEXC_SITE_ALIGN));
+      std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+      FexcPageSpanActive = false;
+      return false;
+    }
+    if (Split && ((A ^ (A + W - 1)) & 0x1000)) {
+      b_OrRestart(Stub(Base, Imm));
+      std::memset(FexcPageSpan, 0, sizeof FexcPageSpan);
+      FexcPageSpanActive = false;
+    }
     return false;
   }
-  // --push-run: a store of 2, 4 or 8 bytes (push, call's push, `mov [rsp + k], r`, a spill or argument save) at base + k*width, its
-  // base 8-byte aligned, is naturally aligned and stays inside its page: no split check. The base is known aligned after
-  // `and x0, xB, #7; cbnz x0, stub` (emitted here for the guest RSP only, whose alignment the ABIs keep) and through words that keep
-  // it so (FexcAlignedAfter: pushes, pops, `add/sub rsp, 8n`, `mov rbp, rsp`). At the stub (B not aligned) the state is the state
-  // before the instruction, as at a split stub; the resident steps it alone, in a max-insts 1 unit, which has the split check as
-  // before (fexc_step_unit); so each store of a misaligned run faults at its own instruction with the earlier ones done.
+  // --push-run: a store of 2, 4 or 8 bytes (push, call's push, `mov [rsp + k], r`, a spill or argument save) at base + k*width,
+  // its base 8-byte aligned, is naturally aligned and stays inside its page: no split check. The base is known aligned after
+  // `and x0, xB, #7; cbnz x0, stub` (emitted here strictly for the guest RSP, whose alignment the ABIs keep, so unaligned
+  // general pointers never trip STACK_TRAP_LIMIT) and through words that keep it so (FexcAlignedAfter: pushes, pops,
+  // `add/sub rsp, 8n`, `mov rbp, rsp`). At the stub (B not aligned) the state is the state before the instruction, as at a split
+  // stub; the resident steps it alone, in a max-insts 1 unit, which has the split check as before (fexc_step_unit).
   // M2 task 4, 32-bit code: the slot is 4 bytes, so the check is `and x0, xB, #3` and covers stores of 2 or 4 bytes; an 8-byte
   // store (an x87 double on the stack) keeps its split check.
   if (fexc_push_run && !fexc_step_unit && Split && !Index && !Pair && !Align && W <= FexcSlot() && Imm % int64_t(W) == 0) {
     const uint32_t R = Base.Idx();
     if (R > 1 && R < 31 && (FexcAlignedMask >> R & 1)) return false;
-    if (StaticRegisters.size() > 4 && Base == StaticRegisters[4]) {   // the guest RSP
+    if (StaticRegisters.size() > 4 && Base == StaticRegisters[4]) {   // the guest RSP only
       auto* L = Stub(Base, 0, FEXC_SITE_STACK);
       and_(ARMEmitter::Size::i64Bit, TMP1, Base, FexcSlot() - 1);
       cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, L);
       FexcAlignedMask |= 1u << R;
       return false;
+    }
+  }
+  // Same-page range check for non-RSP naturally-aligned multi-store runs inside one straight-line IR block:
+  // Hot: `add x0, xR, #(span-1); eor x0, x0, xR; tbnz w0, #12, cold_stub` (`FEXC_SITE_STACK` with `imm = span`, 2 <= span <= 128).
+  // Cold: `and x0, xR, #(slot-1); cbz x0, resume; brk #10` so aligned pointers NEVER trap to EL1 even when straddling
+  // a 4 KiB page, unaligned non-straddling pointers pass on the hot path, and only unaligned straddlers step alone
+  // (without touching `stack_traps` or disabling `--push-run`).
+  if (fexc_push_run && !fexc_step_unit && !RequiresFarARM64Jumps && Split && !Index && !Pair && !Align
+      && W >= 2 && W <= uint32_t(FexcSlot()) && Imm >= 0 && Imm % int64_t(W) == 0) {
+    const uint32_t R = Base.Idx();
+    const uint32_t RspIdx = StaticRegisters.size() > 4 ? StaticRegisters[4].Idx() : 0xffu;
+    if (R > 1 && R < 31 && R != RspIdx) {
+      if (FexcPageSpan[R] && Imm <= int64_t(FexcPageSpan[R]) - int64_t(W)) return false;
+      if (const auto It = FexcRangeSeed.find(IR->GetID(Node).Value);
+          It != FexcRangeSeed.end() && Imm <= int64_t(It->second) - int64_t(W)) {
+        const uint32_t Span = It->second;
+        add(ARMEmitter::Size::i64Bit, TMP1, Base, Span - 1);
+        eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, Base);
+        auto* L = Stub(Base, int64_t(Span), FEXC_SITE_STACK);
+        tbnz_OrRestart(TMP1, 12, L);
+        (void)Bind(&FexcRangeBacks[fexc_sites.size() - 1]);
+        FexcPageSpan[R] = uint16_t(Span);
+        FexcPageSpanActive = true;
+        return false;
+      }
     }
   }
   // Skip duplicate 16-byte or 32-byte alignment (and split) check when Base is already proven aligned and Imm is a multiple.
@@ -2441,6 +2635,13 @@ void Arm64JITCore::FexcEmitStubs() {
       fexc_probe_branches.push_back({uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin),
                                      uint32_t(FexcProbeThunk(fexc_bits32, It->second.Reg, It->second.Width))});
       dc32(0x14000000);
+      continue;
+    }
+    if (const auto It = FexcRangeBacks.find(Index); It != FexcRangeBacks.end()) {
+      and_(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Register(fexc_sites[Index].base_reg).X(), FexcSlot() - 1);
+      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &It->second);
+      fexc_sites[Index].native_offset = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+      brk(FexcBrkStack);
       continue;
     }
     const uint8_t K = fexc_sites[Index].kind;

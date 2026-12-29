@@ -1021,7 +1021,72 @@ mod arm64_exec {
         "ldp x29, x30, [sp, #80]",
         "add sp, sp, #112",
         "ret",
+        ".globl _natemu_tier0_test_div_u",
+        "_natemu_tier0_test_div_u:",
+        "mov x3, #0",
+        "b _natemu_tier0_test_div_common",
+        ".globl _natemu_tier0_test_div_s",
+        "_natemu_tier0_test_div_s:",
+        "mov x3, #1",
+        "_natemu_tier0_test_div_common:",
+        "sub sp, sp, #432",
+        "stp x4,  x5,  [sp, #0]",
+        "stp x6,  x7,  [sp, #16]",
+        "stp x8,  x9,  [sp, #32]",
+        "stp x10, x11, [sp, #48]",
+        "stp x12, x13, [sp, #64]",
+        "stp x14, x15, [sp, #80]",
+        "stp x16, x17, [sp, #96]",
+        "stp x29, x30, [sp, #112]",
+        "mrs x4, nzcv",
+        "str x4, [sp, #128]",
+        "add x5, sp, #144",
+        "stp q16, q17, [x5, #0]",
+        "stp q18, q19, [x5, #32]",
+        "stp q20, q21, [x5, #64]",
+        "stp q22, q23, [x5, #96]",
+        "stp q24, q25, [x5, #128]",
+        "stp q26, q27, [x5, #160]",
+        "stp q28, q29, [x5, #192]",
+        "stp q30, q31, [x5, #224]",
+        "add x4, sp, #400",
+        "bl _natemu_tier0_test_div_rust",
+        "add x5, sp, #144",
+        "ldp q16, q17, [x5, #0]",
+        "ldp q18, q19, [x5, #32]",
+        "ldp q20, q21, [x5, #64]",
+        "ldp q22, q23, [x5, #96]",
+        "ldp q24, q25, [x5, #128]",
+        "ldp q26, q27, [x5, #160]",
+        "ldp q28, q29, [x5, #192]",
+        "ldp q30, q31, [x5, #224]",
+        "ldr x4, [sp, #128]",
+        "msr nzcv, x4",
+        "ldp x29, x30, [sp, #112]",
+        "ldp x16, x17, [sp, #96]",
+        "ldp x14, x15, [sp, #80]",
+        "ldp x12, x13, [sp, #64]",
+        "ldp x10, x11, [sp, #48]",
+        "ldp x8,  x9,  [sp, #32]",
+        "ldp x6,  x7,  [sp, #16]",
+        "ldp x4,  x5,  [sp, #0]",
+        "ldp x0,  x1,  [sp, #400]",
+        "ldr x2,       [sp, #416]",
+        "add sp, sp, #432",
+        "ret",
     );
+
+    static DIV_SLOW_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    #[unsafe(no_mangle)]
+    extern "C" fn natemu_tier0_test_div_rust(hi: u64, lo: u64, div: u64, signed: u64, out: *mut [u64; 3]) {
+        DIV_SLOW_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let res = match crate::execution::divide(signed != 0, hi, lo, div) {
+            Some((q, r)) => [q, r, 0],
+            None => [0, 0, 1],
+        };
+        unsafe { *out = res };
+    }
 
     unsafe extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -1029,6 +1094,8 @@ mod arm64_exec {
         fn munmap(addr: *mut u8, len: usize) -> i32;
         fn sys_icache_invalidate(start: *mut u8, len: usize);
         fn natemu_tier0_test_call(state: *mut JitState, entry: *const u8);
+        fn natemu_tier0_test_div_u();
+        fn natemu_tier0_test_div_s();
     }
 
     const TAG_DISPATCH: u64 = 0x100;
@@ -1062,11 +1129,42 @@ mod arm64_exec {
             let mut sites_arr = [unsafe { core::mem::zeroed() }; MAX_SITES];
             let mut links_arr = [LinkPoint::NONE; MAX_LINK_POINTS];
             let emitted = compile_block(rip, guest, cfg, &mut code, &mut sites_arr, &mut links_arr).unwrap();
+            self.stage_compiled(emitted, &code, &sites_arr, &links_arr)
+        }
+
+        fn stage_in_page(&mut self, rip: u64, page: &[u8], cfg: &EmitConfig) -> StagedBlock {
+            assert!(!self.sealed);
+            let mut code = [0u8; 16 * 1024];
+            let mut sites_arr = [unsafe { core::mem::zeroed() }; MAX_SITES];
+            let mut links_arr = [LinkPoint::NONE; MAX_LINK_POINTS];
+            let emitted = compile_block_in_page(rip, page, cfg, &mut code, &mut sites_arr, &mut links_arr).unwrap();
+            self.stage_compiled(emitted, &code, &sites_arr, &links_arr)
+        }
+
+        fn stage_compiled(
+            &mut self,
+            emitted: EmittedBlock,
+            code: &[u8],
+            sites_arr: &[Site],
+            links_arr: &[LinkPoint],
+        ) -> StagedBlock {
 
             let base = (self.len + 15) & !15;
             let mut cursor = base + emitted.code_len as usize;
+            let svc_div_u_word = 0xd400_0001u32 | (u32::from(svc::DIV_U) << 5);
+            let svc_div_s_word = 0xd400_0001u32 | (u32::from(svc::DIV_S) << 5);
+            let mut div_svcs: Vec<(usize, bool)> = Vec::new();
+            for off in (0..emitted.code_len as usize).step_by(4) {
+                let w = u32::from_le_bytes(code[off..off + 4].try_into().unwrap());
+                if w == svc_div_u_word {
+                    div_svcs.push((base + off, false));
+                } else if w == svc_div_s_word {
+                    div_svcs.push((base + off, true));
+                }
+            }
+
             let stubs_needed = emitted.links_len + usize::from(emitted.dispatch_exit != 0) + 1 + emitted.sites_len;
-            assert!(cursor + stubs_needed * 8 <= self.cap, "ExecArena overflow");
+            assert!(cursor + stubs_needed * 8 + div_svcs.len() * 40 <= self.cap, "ExecArena overflow");
 
             unsafe {
                 core::ptr::copy_nonoverlapping(code.as_ptr(), self.ptr.add(base), emitted.code_len as usize);
@@ -1116,7 +1214,6 @@ mod arm64_exec {
                         | kind::ALIGN
                         | kind::STACK
                         | kind::SEGMENT
-                        | kind::STRING_OP
                 ) {
                     write_stub(
                         self.ptr,
@@ -1125,6 +1222,36 @@ mod arm64_exec {
                         (TAG_SITE_BASE + s_idx as u64) as u16,
                     );
                 }
+            }
+            for (svc_off, signed) in div_svcs {
+                let stub_off = cursor;
+                let target = if signed {
+                    natemu_tier0_test_div_s as *const () as usize as u64
+                } else {
+                    natemu_tier0_test_div_u as *const () as usize as u64
+                };
+                let back_disp = (((svc_off + 4) as isize - (stub_off + 36) as isize) >> 2) as i32;
+                let words: [u32; 10] = [
+                    0xd100_43ff,                                              // sub sp, sp, #16
+                    0xa900_7be3,                                              // stp x3, x30, [sp]
+                    0xd280_0003 | (((target & 0xffff) as u32) << 5),          // movz x3, #lo0
+                    0xf2a0_0003 | ((((target >> 16) & 0xffff) as u32) << 5),  // movk x3, #lo1, lsl #16
+                    0xf2c0_0003 | ((((target >> 32) & 0xffff) as u32) << 5),  // movk x3, #lo2, lsl #32
+                    0xf2e0_0003 | ((((target >> 48) & 0xffff) as u32) << 5),  // movk x3, #lo3, lsl #48
+                    0xd63f_0060,                                              // blr x3
+                    0xa940_7be3,                                              // ldp x3, x30, [sp]
+                    0x9100_43ff,                                              // add sp, sp, #16
+                    0x1400_0000 | ((back_disp as u32) & 0x03ff_ffff),         // b svc_off + 4
+                ];
+                unsafe {
+                    for (idx, w) in words.iter().enumerate() {
+                        core::ptr::copy_nonoverlapping(w.to_le_bytes().as_ptr(), self.ptr.add(stub_off + idx * 4), 4);
+                    }
+                    let disp = ((stub_off as isize - svc_off as isize) >> 2) as i32;
+                    let b_word = 0x1400_0000u32 | ((disp as u32) & 0x03ff_ffff);
+                    core::ptr::copy_nonoverlapping(b_word.to_le_bytes().as_ptr(), self.ptr.add(svc_off), 4);
+                }
+                cursor += 40;
             }
             self.len = cursor;
 
@@ -2812,10 +2939,7 @@ mod arm64_exec {
         let b_cx8b = arena.stage(CODE, &[0xf0, 0x0f, 0xc7, 0x0e], &cfg64);       // lock cmpxchg8b [rsi]
         let b_cx16b = arena.stage(CODE, &[0xf0, 0x48, 0x0f, 0xc7, 0x0e], &cfg64); // lock cmpxchg16b [rsi]
 
-        // 8. REP MOVSB zero-count skip (RCX == 0 skips brk #18 cleanly)
-        let b_rep_zero = arena.stage(CODE, &[0xf3, 0xa4], &cfg64);
-
-        // 9. 32-bit block: 1-byte INC/DEC (40..4f), PUSH/POP/LEAVE/RET, 32-bit wrapping
+        // 8. 32-bit block: 1-byte INC/DEC (40..4f), PUSH/POP/LEAVE/RET, 32-bit wrapping
         let b_32_inc_dec = arena.stage(CODE, &[0x40, 0x40, 0x49], &cfg32); // inc eax; inc eax; dec ecx
         let b_32_stack = arena.stage(
             CODE,
@@ -3068,13 +3192,6 @@ mod arm64_exec {
         assert_eq!((ram.read_u64(0x320), ram.read_u64(0x328)), (0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc));
         assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & (CF | ZF), CF | ZF);
 
-        // --- REP MOVSB with RCX == 0 skips brk #18 ---
-        let mut st = init_state_with_flags(2 | CF, &mut fb);
-        st.gpr[1] = 0;
-        arena.run(&b_rep_zero, &mut st);
-        assert_eq!((st.exit_tag, st.exit_rip), (0, CODE + 2));
-        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & CF, CF);
-
         // --- 32-bit 1-byte INC/DEC & 4-byte PUSH/POP ---
         let mut st = init_state_with_flags(2 | CF, &mut fb);
         st.gpr[0] = 0xffff_ffff;
@@ -3089,6 +3206,443 @@ mod arm64_exec {
         st.gpr[4] = ram.va(0x900);
         arena.run(&b_32_stack, &mut st);
         assert_eq!((st.gpr[2], st.gpr[3], st.gpr[4]), (0x9abc_def0, 0x1234_5678, ram.va(0x900)));
+    }
+
+    #[test]
+    fn exec_div64_and_idiv64() {
+        use core::sync::atomic::Ordering;
+        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg64 = EmitConfig::default();
+
+        // Unsigned DIV r64 / m64
+        let b_div_rcx = arena.stage(CODE, &[0x48, 0xf7, 0xf1], &cfg64); // div rcx
+        let b_div_rax = arena.stage(CODE, &[0x48, 0xf7, 0xf0], &cfg64); // div rax
+        let b_div_rdx = arena.stage(CODE, &[0x48, 0xf7, 0xf2], &cfg64); // div rdx
+        let b_div_mem = arena.stage(CODE, &[0x48, 0xf7, 0x37], &cfg64); // div qword [rdi]
+
+        // Signed IDIV r64 / m64
+        let b_idiv_rcx = arena.stage(CODE, &[0x48, 0xf7, 0xf9], &cfg64); // idiv rcx
+        let b_idiv_rax = arena.stage(CODE, &[0x48, 0xf7, 0xf8], &cfg64); // idiv rax
+        let b_idiv_rdx = arena.stage(CODE, &[0x48, 0xf7, 0xfa], &cfg64); // idiv rdx
+        let b_idiv_mem = arena.stage(CODE, &[0x48, 0xf7, 0x3f], &cfg64); // idiv qword [rdi]
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+        let sentinel_flags = 2 | CF | PF | AF | ZF | SF | OF;
+
+        let check_de = |blk: &StagedBlock, st: &JitState, want_flags: u64| {
+            assert!(st.exit_tag >= TAG_SITE_BASE, "expected #DE trap, got tag={}", st.exit_tag);
+            assert_eq!(blk.sites[(st.exit_tag - TAG_SITE_BASE) as usize].kind, kind::DIVIDE);
+            assert_eq!(guest_flags(want_flags, st.nzcv, st.pf, st.af, true), want_flags);
+        };
+
+        // --- Unsigned DIV rcx ---
+        // 1. RDX == 0 (including dividend >= 2^63), preserving all flags via svc::DIV_U.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 0xffff_ffff_ffff_fff5;
+        st.gpr[1] = 17;
+        arena.run(&b_div_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1, "64-bit DIV routes via svc::DIV_U");
+        assert_eq!((st.exit_tag, st.gpr[0], st.gpr[2]), (0, 0xffff_ffff_ffff_fff5u64 / 17, 0xffff_ffff_ffff_fff5u64 % 17));
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        // 2. RDX != 0: 128/64 exact quot/rem via svc::DIV_U, preserving flags.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = 5;
+        st.gpr[0] = 0x1234_5678_9abc_def0;
+        st.gpr[1] = 7;
+        arena.run(&b_div_rcx, &mut st);
+        let n128 = (5u128 << 64) | 0x1234_5678_9abc_def0u128;
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0], st.gpr[2]), (0, (n128 / 7) as u64, (n128 % 7) as u64));
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        // 3. Overflow (RDX >= divisor -> #DE).
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF | ZF, &mut fb);
+        st.gpr[2] = 7;
+        st.gpr[0] = 0;
+        st.gpr[1] = 7;
+        arena.run(&b_div_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_div_rcx, &st, 2 | CF | ZF);
+
+        // 4. Divisor 0 -> #DE, flags untouched.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 42;
+        st.gpr[1] = 0;
+        arena.run(&b_div_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_div_rcx, &st, sentinel_flags);
+
+        // 5. `div rax`: RDX == 0, RDX != 0, and divisor 0.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | SF | OF, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 0xdead_beef_cafe_babe;
+        arena.run(&b_div_rax, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0], st.gpr[2]), (0, 1, 0));
+        assert_eq!(guest_flags(2 | SF | OF, st.nzcv, st.pf, st.af, true), 2 | SF | OF);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[2] = 3;
+        st.gpr[0] = 10;
+        arena.run(&b_div_rax, &mut st);
+        let n_rax = (3u128 << 64) | 10u128;
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0], st.gpr[2]), (0, (n_rax / 10) as u64, (n_rax % 10) as u64));
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 0;
+        arena.run(&b_div_rax, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_div_rax, &st, 2 | CF);
+
+        // 6. `div rdx`: RDX == 0 -> #DE; RDX != 0 -> high == divisor -> #DE.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | ZF, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 99;
+        arena.run(&b_div_rdx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_div_rdx, &st, 2 | ZF);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | ZF, &mut fb);
+        st.gpr[2] = 5;
+        st.gpr[0] = 99;
+        arena.run(&b_div_rdx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_div_rdx, &st, 2 | ZF);
+
+        // 7. `div qword [rdi]`: RDX == 0, RDX != 0, divisor 0.
+        ram.write_u64(0x400, 13);
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[7] = ram.va(0x400);
+        st.gpr[2] = 0;
+        st.gpr[0] = 1_000_000_000_000;
+        arena.run(&b_div_mem, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0], st.gpr[2]), (0, 1_000_000_000_000u64 / 13, 1_000_000_000_000u64 % 13));
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF | OF, &mut fb);
+        st.gpr[7] = ram.va(0x400);
+        st.gpr[2] = 4;
+        st.gpr[0] = 999;
+        arena.run(&b_div_mem, &mut st);
+        let n_mem = (4u128 << 64) | 999u128;
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0], st.gpr[2]), (0, (n_mem / 13) as u64, (n_mem % 13) as u64));
+
+        ram.write_u64(0x408, 0);
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | OF, &mut fb);
+        st.gpr[7] = ram.va(0x408);
+        st.gpr[2] = 0;
+        st.gpr[0] = 123;
+        arena.run(&b_div_mem, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_div_mem, &st, 2 | OF);
+
+        // --- Signed IDIV rcx ---
+        // 1. Positive (RDX == 0, RAX >= 0), preserving all flags via svc::DIV_S.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 0x7fff_ffff_ffff_fffe;
+        st.gpr[1] = (-19i64) as u64;
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1, "64-bit IDIV routes via svc::DIV_S");
+        assert_eq!(
+            (st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64),
+            (0, 0x7fff_ffff_ffff_fffei64 / -19, 0x7fff_ffff_ffff_fffei64 % -19)
+        );
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        // 2. Negative (RDX == -1, RAX < 0), verifying remainder keeps dividend sign.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = (-1_000_000_000_003i64) as u64;
+        st.gpr[1] = 17;
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            (st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64),
+            (0, -1_000_000_000_003i64 / 17, -1_000_000_000_003i64 % 17)
+        );
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        // 3. INT64_MIN / -1 (RDX == -1) -> #DE.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = i64::MIN as u64;
+        st.gpr[1] = u64::MAX;
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_rcx, &st, sentinel_flags);
+
+        // 4. INT64_MIN / 2 (RDX == -1) -> -2^62 rem 0.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF | SF, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = i64::MIN as u64;
+        st.gpr[1] = 2;
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, -(1i64 << 62), 0));
+        assert_eq!(guest_flags(2 | CF | SF, st.nzcv, st.pf, st.af, true), 2 | CF | SF);
+
+        // 5. (+2^63) / -1 (RAX == INT64_MIN, RDX == 0, div == -1): exact INT64_MIN, NOT #DE.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = i64::MIN as u64; // +2^63 when paired with RDX = 0
+        st.gpr[1] = u64::MAX;        // -1
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, i64::MIN, 0));
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        // 6. General 128/64 signed division, overflow, and divisor 0.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | PF | AF, &mut fb);
+        st.gpr[2] = (-3i64) as u64;
+        st.gpr[0] = 0x1234_5678_9abc_def0;
+        st.gpr[1] = 11;
+        arena.run(&b_idiv_rcx, &mut st);
+        let s128 = (((-3i64 as u64) as u128) << 64 | 0x1234_5678_9abc_def0u128) as i128;
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, (s128 / 11) as i64, (s128 % 11) as i64));
+        assert_eq!(guest_flags(2 | PF | AF, st.nzcv, st.pf, st.af, true), 2 | PF | AF);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = i64::MIN as u64; // (+2^63) / +1 -> +2^63 overflows i64 -> #DE
+        st.gpr[1] = 1;
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_rcx, &st, 2 | CF);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = (-5i64) as u64;
+        st.gpr[1] = 0;
+        arena.run(&b_idiv_rcx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_rcx, &st, sentinel_flags);
+
+        // 7. `idiv rax`: negative, 128/64.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | ZF, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = (-777i64) as u64;
+        arena.run(&b_idiv_rax, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, 1, 0));
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | ZF, &mut fb);
+        st.gpr[2] = 1;
+        st.gpr[0] = 10;
+        arena.run(&b_idiv_rax, &mut st);
+        let s_rax = ((1u128 << 64) | 10u128) as i128;
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, (s_rax / 10) as i64, (s_rax % 10) as i64));
+
+        // 8. `idiv rdx`: -100 / -1 = 100, INT64_MIN / -1 -> #DE, RDX==0 -> #DE, overflow -> #DE.
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | OF, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = (-100i64) as u64;
+        arena.run(&b_idiv_rdx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, 100, 0));
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | OF, &mut fb);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = i64::MIN as u64;
+        arena.run(&b_idiv_rdx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_rdx, &st, 2 | OF);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | OF, &mut fb);
+        st.gpr[2] = 0;
+        st.gpr[0] = 123;
+        arena.run(&b_idiv_rdx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_rdx, &st, 2 | OF);
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | OF, &mut fb);
+        st.gpr[2] = 1;
+        st.gpr[0] = 0;
+        arena.run(&b_idiv_rdx, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_rdx, &st, 2 | OF);
+
+        // 9. `idiv qword [rdi]`: negative, (+2^63)/-1, INT64_MIN/-1 #DE, divisor 0 #DE.
+        ram.write_u64(0x410, (-7i64) as u64);
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(sentinel_flags, &mut fb);
+        st.gpr[7] = ram.va(0x410);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = (-1000i64) as u64;
+        arena.run(&b_idiv_mem, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, -1000i64 / -7, -1000i64 % -7));
+        assert_eq!(guest_flags(sentinel_flags, st.nzcv, st.pf, st.af, true), sentinel_flags);
+
+        ram.write_u64(0x418, u64::MAX); // -1
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[7] = ram.va(0x418);
+        st.gpr[2] = 0;
+        st.gpr[0] = i64::MIN as u64;
+        arena.run(&b_idiv_mem, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!((st.exit_tag, st.gpr[0] as i64, st.gpr[2] as i64), (0, i64::MIN, 0));
+
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[7] = ram.va(0x418);
+        st.gpr[2] = u64::MAX;
+        st.gpr[0] = i64::MIN as u64;
+        arena.run(&b_idiv_mem, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_mem, &st, 2 | CF);
+
+        ram.write_u64(0x420, 0);
+        DIV_SLOW_CALLS.store(0, Ordering::Relaxed);
+        let mut st = init_state_with_flags(2 | ZF, &mut fb);
+        st.gpr[7] = ram.va(0x420);
+        st.gpr[2] = 0;
+        st.gpr[0] = 55;
+        arena.run(&b_idiv_mem, &mut st);
+        assert_eq!(DIV_SLOW_CALLS.load(Ordering::Relaxed), 1);
+        check_de(&b_idiv_mem, &st, 2 | ZF);
+    }
+
+    #[test]
+    fn exec_same_page_flag_lookahead_two_block() {
+        let mut ram = HostRam::new(DATA, 8192);
+        let mut fb = [0u8; 0x500];
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::default();
+        let page_base = CODE & !0xfff;
+
+        // Build one 4 KiB page containing four two-block sequences:
+        // 1) +0x000: add rax, rcx (48 01 c8); jmp +0x10 (eb 0b) -> +0x010: mov rdx, rax (48 89 c2); cmp rdx, rbx (48 39 da)
+        // 2) +0x040: add rax, rcx (48 01 c8); jz +0x0d (74 0b)  [max_insns=2]
+        //            fallthrough +0x045: sub r9, r10 (4d 29 d1)
+        //            taken       +0x050: xor r8d, r8d (45 31 c0)
+        // 3) +0x080: add rax, rcx (48 01 c8); jmp +0x0b (eb 0b) -> +0x090: adc rdx, rbx (48 11 da)
+        // 4) +0x0c0: add rax, rcx (48 01 c8); jmp +0x0b (eb 0b) -> +0x0d0: mov rdx, [rdi] (48 8b 17); xor eax, eax (31 c0)
+        let mut page = [0x90u8; 4096];
+        page[0x000..0x005].copy_from_slice(&[0x48, 0x01, 0xc8, 0xeb, 0x0b]);
+        page[0x010..0x016].copy_from_slice(&[0x48, 0x89, 0xc2, 0x48, 0x39, 0xda]);
+
+        page[0x040..0x045].copy_from_slice(&[0x48, 0x01, 0xc8, 0x74, 0x0b]);
+        page[0x045..0x048].copy_from_slice(&[0x4d, 0x29, 0xd1]);
+        page[0x050..0x053].copy_from_slice(&[0x45, 0x31, 0xc0]);
+
+        page[0x080..0x085].copy_from_slice(&[0x48, 0x01, 0xc8, 0xeb, 0x0b]);
+        page[0x090..0x093].copy_from_slice(&[0x48, 0x11, 0xda]);
+
+        page[0x0c0..0x0c5].copy_from_slice(&[0x48, 0x01, 0xc8, 0xeb, 0x0b]);
+        page[0x0d0..0x0d5].copy_from_slice(&[0x48, 0x8b, 0x17, 0x31, 0xc0]);
+
+        let cfg2 = EmitConfig { max_insns: 2, ..cfg };
+        let b1_a = arena.stage_in_page(page_base + 0x000, &page, &cfg);
+        let b1_b = arena.stage_in_page(page_base + 0x010, &page, &cfg2);
+
+        let b2_a = arena.stage_in_page(page_base + 0x040, &page, &cfg2);
+        let b2_fall = arena.stage_in_page(page_base + 0x045, &page, &EmitConfig { max_insns: 1, ..cfg });
+        let b2_taken = arena.stage_in_page(page_base + 0x050, &page, &EmitConfig { max_insns: 1, ..cfg });
+
+        let b3_a = arena.stage_in_page(page_base + 0x080, &page, &cfg);
+        let b3_b = arena.stage_in_page(page_base + 0x090, &page, &EmitConfig { max_insns: 1, ..cfg });
+
+        let b4_a = arena.stage_in_page(page_base + 0x0c0, &page, &cfg);
+        let b4_b = arena.stage_in_page(page_base + 0x0d0, &page, &cfg2);
+        arena.seal();
+
+        // 1) add -> jmp -> mov; cmp: end-to-end result & flags match exact cmp(rax+rcx, rbx)
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 10;
+        st.gpr[1] = 25;
+        st.gpr[3] = 35;
+        arena.run(&b1_a, &mut st);
+        assert_eq!(st.exit_rip, page_base + 0x010);
+        arena.run(&b1_b, &mut st);
+        assert_eq!((st.gpr[0], st.gpr[2]), (35, 35));
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ZF | PF);
+
+        // 2) add -> jz -> taken (xor r8d, r8d) & fallthrough (sub r9, r10)
+        let mut st_t = init_state_with_flags(2, &mut fb);
+        st_t.gpr[0] = u64::MAX;
+        st_t.gpr[1] = 1;
+        st_t.gpr[8] = 0xdead_beef;
+        arena.run(&b2_a, &mut st_t);
+        assert_eq!(st_t.exit_rip, page_base + 0x050);
+        arena.run(&b2_taken, &mut st_t);
+        assert_eq!((st_t.gpr[0], st_t.gpr[8]), (0, 0));
+        assert_eq!(guest_flags(2, st_t.nzcv, st_t.pf, st_t.af, true) & ARITHMETIC_FLAGS, ZF | PF);
+
+        let mut st_f = init_state_with_flags(2, &mut fb);
+        st_f.gpr[0] = 3;
+        st_f.gpr[1] = 4;
+        st_f.gpr[9] = 10;
+        st_f.gpr[10] = 15;
+        arena.run(&b2_a, &mut st_f);
+        assert_eq!(st_f.exit_rip, page_base + 0x045);
+        arena.run(&b2_fall, &mut st_f);
+        assert_eq!((st_f.gpr[0], st_f.gpr[9]), (7, (-5i64) as u64));
+        // 10 - 15 = -5 (low byte 0xfb has 7 ones -> PF=0; borrow -> CF=1, AF=1, SF=1)
+        assert_eq!(guest_flags(2, st_f.nzcv, st_f.pf, st_f.af, true) & ARITHMETIC_FLAGS, CF | AF | SF);
+
+        // 3) add (sets CF=1) -> jmp -> adc rdx, rbx: CF MUST survive!
+        let mut st_c = init_state_with_flags(2, &mut fb);
+        st_c.gpr[0] = u64::MAX;
+        st_c.gpr[1] = 2; // wraps to 1 with CF=1
+        st_c.gpr[2] = 100;
+        st_c.gpr[3] = 50;
+        arena.run(&b3_a, &mut st_c);
+        assert_eq!(st_c.exit_rip, page_base + 0x090);
+        arena.run(&b3_b, &mut st_c);
+        assert_eq!((st_c.gpr[0], st_c.gpr[2]), (1, 151));
+
+        // 4) add (sets AF=1, PF=0, CF=0, ZF=0, SF=0, OF=0 for 0x0f + 0x02 = 0x11) -> jmp -> mov rdx, [rdi]
+        // Faulting memory load at target MUST keep all 6 architectural flags exact at block 1 exit!
+        ram.write_u64(0x100, 0x1234_5678_9abc_def0);
+        let mut st_m = init_state_with_flags(2, &mut fb);
+        st_m.gpr[0] = 0x0f;
+        st_m.gpr[1] = 0x02;
+        st_m.gpr[7] = ram.va(0x100);
+        arena.run(&b4_a, &mut st_m);
+        assert_eq!(st_m.exit_rip, page_base + 0x0d0);
+        // 0x0f + 0x02 = 0x11 (popcount=2 -> PF=1, low nibble 0xf+0x2=0x11 -> AF=1, CF=ZF=SF=OF=0)
+        assert_eq!(guest_flags(2, st_m.nzcv, st_m.pf, st_m.af, true) & ARITHMETIC_FLAGS, PF | AF);
+        arena.run(&b4_b, &mut st_m);
+        assert_eq!((st_m.gpr[0], st_m.gpr[2]), (0, 0x1234_5678_9abc_def0));
     }
 }
 
@@ -3534,7 +4088,7 @@ fn hot_body_end_and_cold_return_invariants() {
             assert!(lp.offset >= h, "{name}: link point at {} inside hot body < {h}", lp.offset);
         }
         for s in &sites[..e.sites_len] {
-            if matches!(s.kind, kind::GUARD | kind::ALIGN | kind::STACK | kind::SPLIT) {
+            if matches!(s.kind, kind::GUARD | kind::ALIGN | kind::STACK | kind::SPLIT | kind::DIVIDE) {
                 assert!(s.native_offset >= h, "{name}: cold stub site {:?} inside hot body < {h}", s.kind);
             }
         }
@@ -3548,7 +4102,8 @@ fn hot_body_end_and_cold_return_invariants() {
             );
         }
         // Every cold SPLIT site preceded by a cold-to-hot return branch (`b` or `cbnz`) must target
-        // an offset in [ENTRY_OFFSET..=h] (and == h only when exit_at_h).
+        // an offset in [ENTRY_OFFSET..=h] (and == h only when exit_at_h), and round-trip cleanly through
+        // `tier0_cold_returns` (rewrite to hot) -> `admitted_tier0_return` (restore for `cache::copy` / `share`).
         for s in &sites[..e.sites_len] {
             if s.kind == kind::SPLIT && s.native_offset >= h + 4 {
                 let ret_off = s.native_offset - 4;
@@ -3564,6 +4119,12 @@ fn hot_body_end_and_cold_return_invariants() {
                 };
                 if let Some(t) = target && t <= h {
                     assert!(t >= ENTRY_OFFSET && (t < h || exit_at_h), "{name}: bad cold return {t} (h={h})");
+                    let at = fake_code + u64::from(ret_off);
+                    let hot_t = fake_hot + u64::from(t - ENTRY_OFFSET);
+                    let rewritten = moved_word(w, at, at, |_| hot_t).expect("cold-to-hot rewrite");
+                    let restored = moved_word(rewritten, at, at, |_| fake_code + u64::from(t))
+                        .expect("admitted_tier0_return restore");
+                    assert_eq!(restored, w, "{name}: cold return restore mismatch at {ret_off:#x}");
                 }
             }
         }
@@ -3674,7 +4235,7 @@ fn tier0_direct_pic_all_reloc_sites_and_pic_reach_fallback() {
 
 #[test]
 fn compat32_decode_reloc_pic_and_segments() {
-    use crate::code_object::{SEG_DS, SEG_FS, SEG_GS, kind, string_completion};
+    use crate::code_object::{SEG_DS, SEG_FS, SEG_GS, kind};
     use crate::execution::{link_point, relocate_code_mode};
     use crate::pic;
 
@@ -3758,11 +4319,117 @@ fn compat32_decode_reloc_pic_and_segments() {
     let elea = compile_block(rip32, &fs_lea, &cfg32_null, &mut code, &mut sites, &mut links).unwrap();
     assert!(sites[..elea.sites_len].iter().all(|s| s.kind != kind::GUARD));
 
-    // 4. REP string helper encodes valid `kind::STRING_OP` (`brk #18`) decoded by `string_completion`.
+    // 4. String / REP instructions decline to fexc (zero-trap native EL0 loops rather than EL1 traps).
     let rep_movsb = [0xf3, 0xa4];
-    let es = compile_block(rip32, &rep_movsb, &cfg32, &mut code, &mut sites, &mut links).unwrap();
-    let ssite = sites[..es.sites_len].iter().find(|s| s.kind == kind::STRING_OP).expect("STRING_OP site");
-    let sc = string_completion(ssite).expect("valid StringCompletion");
-    assert_eq!((sc.op, sc.width, sc.repeat, sc.length), (crate::code_object::StringOp::Movs, 1, crate::code_object::STRING_REP, 2));
-    assert_eq!(u32::from_le_bytes(code[ssite.native_offset as usize..ssite.native_offset as usize + 4].try_into().unwrap()), 0xd420_0000 | (18 << 5));
+    assert!(matches!(
+        compile_block(rip32, &rep_movsb, &cfg32, &mut code, &mut sites, &mut links),
+        Err(EmitStop { reason: StopReason::Unsupported, .. })
+    ));
+    let movsb = [0xa4];
+    assert!(matches!(
+        compile_block(0x401000, &[0x90, 0xa4], &EmitConfig::default(), &mut code, &mut sites, &mut links),
+        Err(EmitStop { reason: StopReason::Handoff, .. })
+    ));
+    let rep_stosb = [0x90, 0xf3, 0xaa];
+    let er = compile_block(0x401000, &rep_stosb, &EmitConfig::default(), &mut code, &mut sites, &mut links).unwrap();
+    assert_eq!(er.guest_bytes, 1);
+    assert!(matches!(
+        compile_block(0x401000, &movsb, &EmitConfig::default(), &mut code, &mut sites, &mut links),
+        Err(EmitStop { reason: StopReason::Unsupported, .. })
+    ));
+}
+
+#[test]
+fn same_page_flag_lookahead() {
+    use liveness::{F_ALL, F_CF, F_OF, F_PF, F_SF, F_ZF, FlagInfo, analyze_decoded_into_in_page, analyze_decoded_into_with_exit, lookahead_flags};
+
+    // 1. Direct `lookahead_flags` unit checks.
+    assert_eq!(lookahead_flags(&[0x31, 0xc0], 0, false), 0); // xor eax, eax -> kills all flags
+    assert_eq!(lookahead_flags(&[0x48, 0x89, 0xc2, 0x48, 0x39, 0xda], 0, false), 0); // mov rdx, rax; cmp rdx, rbx
+    assert_eq!(lookahead_flags(&[0x48, 0x11, 0xda], 0, false), F_CF); // adc rdx, rbx -> reads CF, kills rest
+    assert_eq!(lookahead_flags(&[0x48, 0x0f, 0x44, 0xc1, 0x31, 0xc0], 0, false), F_ZF); // cmove rax, rcx; xor eax, eax
+    assert_eq!(lookahead_flags(&[0x9c, 0x31, 0xc0], 0, false), F_ALL); // pushf -> site barrier + reads all
+    assert_eq!(lookahead_flags(&[0x48, 0x8b, 0x07, 0x31, 0xc0], 0, false), F_ALL); // mov rax, [rdi] -> faulting load barrier!
+    assert_eq!(lookahead_flags(&[0x48, 0xff, 0xc0, 0x48, 0x8b, 0x07], 0, false), F_CF); // inc rax; mov rax, [rdi] -> CF survives to fault!
+    assert_eq!(lookahead_flags(&[0x74, 0x10], 0, false), F_ALL); // jz +0x10 -> stop conservatively
+    assert_eq!(lookahead_flags(&[0x48, 0xff, 0xc0, 0x74, 0x10], 0, false), F_CF); // inc rax; jz +0x10 -> only CF unwritten
+    assert_eq!(lookahead_flags(&[0x66, 0x0f, 0xef, 0xc0, 0x31, 0xc0], 0, false), F_ALL); // pxor xmm0, xmm0 -> SSE barrier!
+    assert_eq!(lookahead_flags(&[0xeb, 0xfe], 0, false), F_ALL); // self-JMP cycle -> bounded & conservative
+    assert_eq!(lookahead_flags(&[0xeb, 0x02, 0xcc, 0xcc, 0x31, 0xc0], 0, false), 0); // JMP skips int3 to xor eax, eax
+    assert_eq!(lookahead_flags(&[0x31, 0xc0], 2, false), F_ALL); // start_off >= len -> F_ALL
+
+    // 8/16-bit rotate zero effective count leaves CF/OF unchanged; multi-bit rotates leave OF undefined (kept live).
+    assert_eq!(lookahead_flags(&[0xc0, 0xc0, 0x08, 0x48, 0x8b, 0x17], 0, false), F_ALL); // rol al, 8; mov rdx, [rdi]
+    assert_eq!(lookahead_flags(&[0x66, 0xc1, 0xc8, 0x10, 0x48, 0x8b, 0x17], 0, false), F_ALL); // ror ax, 16; mov rdx, [rdi]
+    assert_eq!(lookahead_flags(&[0xc0, 0xd0, 0x09, 0x48, 0x8b, 0x17], 0, false), F_ALL); // rcl al, 9; mov rdx, [rdi]
+    assert_eq!(lookahead_flags(&[0x66, 0xc1, 0xd8, 0x11, 0x48, 0x8b, 0x17], 0, false), F_ALL); // rcr ax, 17; mov rdx, [rdi]
+    assert_eq!(lookahead_flags(&[0xc1, 0xc0, 0x02, 0x48, 0x8b, 0x17], 0, false), F_ALL & !F_CF); // rol eax, 2; mov rdx, [rdi] (OF stays live!)
+    assert_eq!(lookahead_flags(&[0xd1, 0xc0, 0x48, 0x8b, 0x17], 0, false), F_ALL & !(F_CF | F_OF)); // rol eax, 1; mov rdx, [rdi]
+    assert_eq!(lookahead_flags(&[0xc1, 0xd0, 0x02, 0x48, 0x8b, 0x17], 0, false), F_ALL); // rcl eax, 2 reads CF, OF stays live!
+
+    // 16-instruction cap: 15 NOPs + xor eax, eax => 0; 16 NOPs + xor eax, eax => F_ALL.
+    let mut nops15 = [0x90u8; 17];
+    nops15[15..17].copy_from_slice(&[0x31, 0xc0]);
+    assert_eq!(lookahead_flags(&nops15, 0, false), 0);
+    let mut nops16 = [0x90u8; 18];
+    nops16[16..18].copy_from_slice(&[0x31, 0xc0]);
+    assert_eq!(lookahead_flags(&nops16, 0, false), F_ALL);
+
+    // 2. `analyze_decoded_into_with_exit` on a block ending in `add; jz`:
+    // before `jz`, live MUST be `exit_live | F_ZF`, NOT `F_ALL`!
+    let add_jz = [0x48, 0x01, 0xc8, 0x74, 0x20];
+    let plan = decode_block(CODE, &add_jz, &EmitConfig { max_insns: 2, ..EmitConfig::default() }).unwrap();
+    let mut live_uninit = [const { core::mem::MaybeUninit::<FlagInfo>::uninit() }; 2];
+    analyze_decoded_into_with_exit(&plan.insns[..2], 0, &mut live_uninit);
+    let live_out0 = unsafe { live_uninit[0].assume_init() }.live_out;
+    let live_out1 = unsafe { live_uninit[1].assume_init() }.live_out;
+    assert_eq!(live_out1, 0);
+    assert_eq!(live_out0, F_ZF);
+
+    // 3. Same-page lookahead across JMP, Jcc, fallthrough, backward loop header, and conservative barriers.
+    let page_base = CODE & !0xfff;
+    let mut page = [0x90u8; 4096];
+    // +0x000: loop header: xor eax, eax (31 c0); add rdx, rcx (48 01 ca); dec rbx (48 ff cb); jnz -7 (75 f7)
+    // +0x00a: fallthrough: mov rdx, rcx (48 89 ca); cmp rdx, r8 (4c 39 c2)
+    page[0x000..0x00a].copy_from_slice(&[0x31, 0xc0, 0x48, 0x01, 0xca, 0x48, 0xff, 0xcb, 0x75, 0xf6]);
+    page[0x00a..0x010].copy_from_slice(&[0x48, 0x89, 0xca, 0x4c, 0x39, 0xc2]);
+    let cfg4 = EmitConfig { max_insns: 4, ..EmitConfig::default() };
+    let lp = decode_block(page_base, &page[0x000..0x010], &cfg4).unwrap();
+    assert_eq!(lp.count, 4);
+    let mut lp_live = [const { core::mem::MaybeUninit::<FlagInfo>::uninit() }; 4];
+    analyze_decoded_into_in_page(page_base, lp.guest_bytes, &page, 0, false, false, &lp.insns[..4], &mut lp_live);
+    let dec_live = unsafe { lp_live[2].assume_init() }.live_out;
+    let jnz_live = unsafe { lp_live[3].assume_init() }.live_out;
+    assert_eq!(jnz_live, 0, "fallthrough mov;cmp kills all flags");
+    assert_eq!(dec_live, F_ZF, "dec before jnz to xor+fallthrough only needs ZF (no CF/PF/AF!)");
+
+    // Step block (max_insns == 1) MUST keep F_ALL even when fallthrough is `xor eax, eax`!
+    let mut step_live = [const { core::mem::MaybeUninit::<FlagInfo>::uninit() }; 1];
+    let step_p = decode_block(page_base + 0x002, &page[0x002..0x010], &EmitConfig { max_insns: 1, ..EmitConfig::default() }).unwrap();
+    analyze_decoded_into_in_page(page_base + 0x002, step_p.guest_bytes, &page, 0, false, true, &step_p.insns[..1], &mut step_live);
+    assert_eq!(unsafe { step_live[0].assume_init() }.live_out, F_ALL);
+
+    // Codegen size check: `add rax, rcx; jmp +0x0b` -> target `xor eax, eax` emits fewer bytes than -> target `mov rax, [rdi]`.
+    let mut page_dead = [0x90u8; 4096];
+    page_dead[0x000..0x005].copy_from_slice(&[0x48, 0x01, 0xc8, 0xeb, 0x0b]);
+    page_dead[0x010..0x012].copy_from_slice(&[0x31, 0xc0]); // xor eax, eax
+
+    let mut page_live = [0x90u8; 4096];
+    page_live[0x000..0x005].copy_from_slice(&[0x48, 0x01, 0xc8, 0xeb, 0x0b]);
+    page_live[0x010..0x013].copy_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]
+
+    let mut code_dead = [0u8; 4096];
+    let mut code_live = [0u8; 4096];
+    let mut sites: [Site; MAX_SITES] = unsafe { core::mem::zeroed() };
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let e_dead = compile_block_in_page(page_base, &page_dead, &EmitConfig::default(), &mut code_dead, &mut sites, &mut links).unwrap();
+    let e_live = compile_block_in_page(page_base, &page_live, &EmitConfig::default(), &mut code_live, &mut sites, &mut links).unwrap();
+    assert!(
+        e_dead.code_len < e_live.code_len,
+        "dead flags across JMP should drop flag materialization ({} vs {})",
+        e_dead.code_len,
+        e_live.code_len
+    );
+    // Unused imports guard check for flag constants:
+    assert_eq!(F_CF | F_PF | F_ZF | F_SF | F_OF | liveness::F_AF, F_ALL);
 }

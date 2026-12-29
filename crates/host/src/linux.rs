@@ -1727,6 +1727,7 @@ impl Prepared {
                     compiles: compiler.compiles,
                     region_compiles: compiler.region_compiles,
                     region_declined: compiler.region_declined,
+                    region_decline_reasons: compiler.region_decline_reasons.clone(),
                     region_admission_failures: compiler.region_admission_failures,
                     hits: compiler.hits,
                     disk_hits: compiler.disk_hits,
@@ -1758,12 +1759,13 @@ impl Prepared {
                         != 0)
             {
                 eprintln!(
-                    "natemu-region vcpu {v} compiles {} declined {} admission_failures {} cache_hits {} neg_hits {}",
+                    "natemu-region vcpu {v} compiles {} declined {} admission_failures {} cache_hits {} neg_hits {}{}",
                     compiler.region_compiles,
                     compiler.region_declined,
                     compiler.region_admission_failures,
                     compiler.region_cache_hits,
                     compiler.region_neg_hits,
+                    execution::format_region_decline_reasons(&compiler.region_decline_reasons),
                 );
             }
             Ok((stop?, compiler.compiles, perf_pending))
@@ -2865,6 +2867,8 @@ struct VcpuState {
     region_compiles: u64,
     #[serde(skip_serializing_if = "is_zero_u64")]
     region_declined: u64,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    region_decline_reasons: std::collections::BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "is_zero_u64")]
     region_admission_failures: u64,
     hits: u64,
@@ -2919,6 +2923,7 @@ mod report_tests {
             compiles: next(),
             region_compiles: 0,
             region_declined: 0,
+            region_decline_reasons: std::collections::BTreeMap::new(),
             region_admission_failures: 0,
             hits: next(),
             disk_hits: next(),

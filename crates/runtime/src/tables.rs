@@ -110,6 +110,7 @@ impl Maintenance for Tlb {
         unsafe { asm!("dsb ish", "isb") }
     }
     fn invalidate_all(&mut self) {
+        crate::cache::control().fast_sys.armed = 0;
         if !self.retain_asids {
             let [s, u, c] = self.all;
             unsafe {
@@ -148,6 +149,7 @@ impl Maintenance for Tlb {
         unsafe { asm!("dsb ish", "isb") }
     }
     fn invalidate_slot(&mut self, slot: usize) {
+        crate::cache::control().fast_sys.armed = 0;
         if !self.retain_asids {
             self.invalidate_all();
             return;
@@ -183,6 +185,7 @@ impl Maintenance for Tlb {
         }
     }
     fn invalidate_kept_and_slot(&mut self, slot: usize) {
+        crate::cache::control().fast_sys.armed = 0;
         if !self.retain_asids {
             self.invalidate_all();
             return;
@@ -219,6 +222,7 @@ impl Maintenance for Tlb {
         }
     }
     fn promote_slot_sup(&mut self, slot: usize, old_lower_vas: &[u64], flush_shared_all: bool) {
+        crate::cache::control().fast_sys.armed = 0;
         if !self.retain_asids {
             return;
         }
@@ -259,6 +263,7 @@ impl Maintenance for Tlb {
         sup_flush_all: bool,
         sup_vas: &[u64],
     ) {
+        crate::cache::control().fast_sys.armed = 0;
         if !self.retain_asids {
             self.invalidate_all();
             return;
@@ -306,8 +311,8 @@ impl Maintenance for Tlb {
 
 /// The owner's `user` (CPL 3) or supervisor space.
 pub fn space(user: bool) -> Space<Tlb> {
-    let (root, tcr): (u64, u64);
-    unsafe { asm!("mrs {0}, ttbr0_el1", "mrs {1}, tcr_el1", out(reg) root, out(reg) tcr) };
+    let root: u64;
+    unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
     let retain_asids = retain_asids_on();
     let (class, slot, all) = if retain_asids {
         retained_decode(root >> 48, current_slot_word(), own_sup_mask())
@@ -327,7 +332,7 @@ pub fn space(user: bool) -> Space<Tlb> {
         ipa,
         // The launch's pool size (checked at start), bounded by the reservation whatever the field holds.
         pool_pages: pool_pages(crate::cache::control().shadow_pool_pages),
-        upper: tcr & 1 << 23 == 0,
+        upper: has_upper(),
         user,
         tlb: Tlb { asid: all[user as usize], all, user, retain_asids, ipa },
     }
@@ -335,6 +340,35 @@ pub fn space(user: bool) -> Space<Tlb> {
 /// The space of an access at `cpl`: x86 grants supervisor rights at CPL 0-2, user rights at 3.
 fn user(cpl: u64) -> bool {
     cpl == 3
+}
+
+/// Returns `(ttbr0_cpl0, ttbr1_cpl0, ttbr0_cpl3, ttbr1_cpl3, tcr_epd1_off, tcr_epd1_on)` for the
+/// current shadow slot when `has_upper()` is true (so `TTBR1_EL1` maps `guest_state_va`/`DL1`/`CTLB`
+/// per privilege class).
+pub fn fast_cpl_roots() -> Option<(u64, u64, u64, u64, u64, u64)> {
+    if !has_upper() {
+        return None;
+    }
+    let (root, tcr): (u64, u64);
+    unsafe { asm!("mrs {0}, ttbr0_el1", "mrs {1}, tcr_el1", out(reg) root, out(reg) tcr) };
+    let retain_asids = retain_asids_on();
+    let (loaded, slot, [supervisor, user64, _]) = if retain_asids {
+        retained_decode(root >> 48, current_slot_word(), own_sup_mask())
+    } else {
+        let (c, a) = asids(root >> 48);
+        (c, 0, a)
+    };
+    if loaded > 1 {
+        return None;
+    }
+    let ipa = (root & OUTPUT) - bank_root(slot, CLASS_ROOTS[loaded][0]) as u64;
+    let ttbr0_cpl0 = (ipa + bank_root(slot, CLASS_ROOTS[0][0]) as u64) | (supervisor << 48);
+    let ttbr1_cpl0 = ipa + bank_root(slot, CLASS_ROOTS[0][1]) as u64;
+    let ttbr0_cpl3 = (ipa + bank_root(slot, CLASS_ROOTS[1][0]) as u64) | (user64 << 48);
+    let ttbr1_cpl3 = ipa + bank_root(slot, CLASS_ROOTS[1][1]) as u64;
+    let tcr_epd1_off = tcr & !(1u64 << 23);
+    let tcr_epd1_on = tcr | (1u64 << 23);
+    Some((ttbr0_cpl0, ttbr1_cpl0, ttbr0_cpl3, ttbr1_cpl3, tcr_epd1_off, tcr_epd1_on))
 }
 
 /// Loads the roots and ASID for `(new_slot, new_class)`. When TTBR1's upper root does not change
@@ -382,6 +416,9 @@ pub fn select(cpl: u64, compat: bool) {
     let (class, asid) = if !user(cpl) { (0, supervisor) } else if compat { (2, user32) } else { (1, user64) };
     if loaded == class && (root >> 48) == asid {
         return;
+    }
+    if loaded == 2 || class == 2 {
+        crate::cache::control().fast_sys.armed = 0;
     }
     let ipa = (root & OUTPUT) - bank_root(slot, CLASS_ROOTS[loaded][0]) as u64;
     load_roots_for(ipa, slot, loaded, slot, class, asid);
@@ -561,15 +598,18 @@ pub fn unmap(va: u64) -> Result<(), Error> {
 }
 /// Removes every shadow of both spaces; the current slot holds PCID `pcid`'s from now on ([`Space::reset`]).
 pub fn reset(pcid: u64) {
-    space(false).reset(pcid)
+    crate::cache::control().fast_sys.armed = 0;
+    space(false).reset(pcid);
 }
 /// Removes every shadow in the kept half and current slot while preserving inactive slots
 /// ([`Space::reset_current_and_kept`]); returns the current slot index.
 pub fn reset_current_and_kept(pcid: u64) -> usize {
+    crate::cache::control().fast_sys.armed = 0;
     space(false).reset_current_and_kept(pcid)
 }
 /// PCID stage 2: `k` shadow slots ([`Space::init_slots`], at start; everything reset).
 pub fn init_slots(k: usize) {
+    crate::cache::control().fast_sys.armed = 0;
     let mut s = space(false);
     s.init_slots(k);
     if !s.tlb.retain_asids {
@@ -597,6 +637,7 @@ pub fn init_slots(k: usize) {
 }
 /// PCID stage 2: a CR3 load of PCID `pcid` that may keep its entries (`keep`): [`Space::switch`].
 pub fn switch(pcid: u64, keep: bool) -> Switch {
+    crate::cache::control().fast_sys.armed = 0;
     space(false).switch(pcid, keep)
 }
 /// PCID stage 3: slot `slot`'s saved code TLB base pointer and entry capacity ([`Space::code_save`]).
@@ -643,11 +684,11 @@ pub fn current_label() -> u64 {
 pub fn slots() -> usize {
     space(false).slots()
 }
-/// Whether TTBR1 (`UPPER_ROOT`, the kept supervisor upper half) is enabled in `TCR_EL1` (`EPD1 == 0`).
+/// Whether TTBR1 (`UPPER_ROOT`, the kept supervisor upper half) is enabled in this profile's boot `TCR_EL1` (`EPD1 == 0`).
 pub fn has_upper() -> bool {
-    let tcr: u64;
-    unsafe { asm!("mrs {0}, tcr_el1", out(reg) tcr) };
-    tcr & (1 << 23) == 0
+    // Read the immutable boot TCR_EL1 recorded in `Shared::tcr` rather than live `TCR_EL1`,
+    // because the EPD1 fast CPL switch leaves live `TCR_EL1.EPD1 == 1` while running CPL 3.
+    unsafe { ptr::read_volatile(&raw const (*crate::shared()).tcr) & (1 << 23) == 0 }
 }
 /// Small limits (tests only, [`Space::set_limits`]).
 pub fn set_limits(list: usize, subpool: usize) {

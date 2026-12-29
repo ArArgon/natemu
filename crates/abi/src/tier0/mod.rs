@@ -209,8 +209,6 @@ pub struct EmitConfig {
     pub seg_null: u8,
     /// 32-bit limited-segment mask (`SEG_LIM_FS | SEG_LIM_GS`).
     pub seg_limited: u8,
-    /// Allow emitting inline `kind::STRING_OP` (`brk #18`) resident helpers for `REP`/string instructions.
-    pub string_helper_ok: bool,
 }
 
 impl Default for EmitConfig {
@@ -227,7 +225,6 @@ impl Default for EmitConfig {
             bits32: false,
             seg_null: 0,
             seg_limited: 0,
-            string_helper_ok: true,
         }
     }
 }
@@ -274,13 +271,13 @@ pub const fn is_sse(i: &decode::Insn) -> bool {
     )
 }
 
-/// Whether `i` belongs to Tier-0's implemented integer, atomic, string helper, and leaf SSE subset.
+/// Whether `i` belongs to Tier-0's implemented integer, atomic, and leaf SSE subset.
 pub const fn is_supported(i: &decode::Insn) -> bool {
-    is_supported_mode(i, false, true)
+    is_supported_mode(i, false)
 }
 
-/// [`is_supported`] parameterized by 32/64-bit mode and string-helper availability.
-pub const fn is_supported_mode(i: &decode::Insn, bits32: bool, string_helper_ok: bool) -> bool {
+/// [`is_supported`] parameterized by 32/64-bit mode.
+pub const fn is_supported_mode(i: &decode::Insn, bits32: bool) -> bool {
     if i.lock {
         if !lockable(i) {
             return false;
@@ -303,7 +300,6 @@ pub const fn is_supported_mode(i: &decode::Insn, bits32: bool, string_helper_ok:
         0x8f => i.group() == 0,
         0x90..=0x99 | 0x9c | 0x9e | 0x9f => true,
         0xa0..=0xa3 | 0xa8..=0xa9 | 0xb0..=0xbf => true,
-        0xa4..=0xa7 | 0xaa..=0xaf => string_helper_ok,
         0xc0 | 0xc1 => {
             !(matches!(i.group(), 2 | 3)
                 && i.mem()
@@ -345,7 +341,7 @@ pub const fn is_supported_for(i: &decode::Insn, sse_enabled: bool) -> bool {
 /// [`is_supported_for`] with full [`EmitConfig`] mode flags.
 #[inline(always)]
 pub const fn is_supported_cfg(i: &decode::Insn, cfg: &EmitConfig) -> bool {
-    (!is_sse(i) || cfg.sse_enabled) && is_supported_mode(i, cfg.bits32, cfg.string_helper_ok)
+    (!is_sse(i) || cfg.sse_enabled) && is_supported_mode(i, cfg.bits32)
 }
 
 /// Whether `fexc` translates the instruction at the start of `bytes`, which Tier-0 does not, into the same block as the
@@ -354,12 +350,13 @@ pub const fn is_supported_cfg(i: &decode::Insn, cfg: &EmitConfig) -> bool {
 /// choice of compiler: whatever the answer, the block then runs as it does with Tier-0 off. The forms are
 /// `tools/fexc/shim/fexc_slice1.inc`'s.
 fn fexc_joins(bytes: &[u8], sse_enabled: bool, bits32: bool) -> bool {
-    let mut lock = false;
+    let (mut rep, mut lock) = (false, false);
     let mut i = 0;
     while let Some(&p) = bytes.get(i) {
         match p {
             0xf0 => lock = true,
-            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf2 | 0xf3 => {}
+            0xf2 | 0xf3 => rep = true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 => {}
             0x40..=0x4f if !bits32 => {}
             _ => break,
         }
@@ -377,6 +374,9 @@ fn fexc_joins(bytes: &[u8], sse_enabled: bool, bits32: bool) -> bool {
         };
     }
     match at(0) {
+        // A string instruction without REP joins into fexc's block; REP strings cut before REP so fexc compiles
+        // native zero-trap EL0 loops without duplicating the preceding instructions.
+        0xa4..=0xa7 | 0xaa..=0xaf => !rep,
         // VEX (AVX, FMA, BMI; in 32-bit mode only when next byte has bits [7:6] == 11) and x87.
         0xc4 | 0xc5 => (!bits32 || (at(1) >> 6 == 3)) && sse_enabled,
         0xd8..=0xdf => sse_enabled,
@@ -590,7 +590,7 @@ pub fn decode_block(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Result<BlockPla
     })
 }
 
-/// Decodes, runs backward 6-bit flag liveness, and emits a Tier-0 AArch64 block into caller buffers.
+/// Decodes, runs backward 6-bit flag liveness (with same-page lookahead over `bytes`), and emits a Tier-0 AArch64 block.
 pub fn compile_block(
     rip: u64,
     bytes: &[u8],
@@ -613,6 +613,53 @@ pub fn compile_block_with_relocs(
     links_buf: &mut [LinkPoint],
     relocs_buf: &mut [u32],
 ) -> Result<EmittedBlock, EmitStop> {
+    let page_off = (rip as usize) & 0xfff;
+    let page_slice = &bytes[..bytes.len().min(4096 - page_off)];
+    compile_block_window(rip, bytes, page_slice, page_off, cfg, code_buf, sites_buf, links_buf, relocs_buf)
+}
+
+/// [`compile_block`] given the full 4 KiB page containing `rip` (`page[0]` is `rip & !0xfff`),
+/// enabling backward and forward same-page cross-block flag lookahead.
+pub fn compile_block_in_page(
+    rip: u64,
+    page: &[u8],
+    cfg: &EmitConfig,
+    code_buf: &mut [u8],
+    sites_buf: &mut [Site],
+    links_buf: &mut [LinkPoint],
+) -> Result<EmittedBlock, EmitStop> {
+    let mut relocs = [0u32; crate::execution::cache::MAX_RELOCS as usize];
+    compile_block_in_page_with_relocs(rip, page, cfg, code_buf, sites_buf, links_buf, &mut relocs)
+}
+
+/// [`compile_block_in_page`] capturing packed `RELOC_MOVE` entries into `relocs_buf`.
+pub fn compile_block_in_page_with_relocs(
+    rip: u64,
+    page: &[u8],
+    cfg: &EmitConfig,
+    code_buf: &mut [u8],
+    sites_buf: &mut [Site],
+    links_buf: &mut [LinkPoint],
+    relocs_buf: &mut [u32],
+) -> Result<EmittedBlock, EmitStop> {
+    let page_off = (rip as usize) & 0xfff;
+    let page = &page[..page.len().min(4096)];
+    let bytes = page.get(page_off..).unwrap_or(&[]);
+    compile_block_window(rip, bytes, page, 0, cfg, code_buf, sites_buf, links_buf, relocs_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_block_window(
+    rip: u64,
+    bytes: &[u8],
+    page: &[u8],
+    page_window_off: usize,
+    cfg: &EmitConfig,
+    code_buf: &mut [u8],
+    sites_buf: &mut [Site],
+    links_buf: &mut [LinkPoint],
+    relocs_buf: &mut [u32],
+) -> Result<EmittedBlock, EmitStop> {
     let mut insns = [const { MaybeUninit::uninit() }; MAX_INSNS];
     let h = decode_block_into(rip, bytes, cfg, &mut insns)?;
     // SAFETY: `decode_block_into` initialized `insns[..h.count]`.
@@ -620,8 +667,17 @@ pub fn compile_block_with_relocs(
         core::slice::from_raw_parts(insns.as_ptr().cast::<DecodedInsn>(), h.count)
     };
     let mut live = [const { MaybeUninit::uninit() }; MAX_INSNS];
-    liveness::analyze_decoded_into(decoded, &mut live[..h.count]);
-    // SAFETY: `analyze_decoded_into` initialized `live[..h.count]`.
+    liveness::analyze_decoded_into_in_page(
+        rip,
+        h.guest_bytes,
+        page,
+        page_window_off,
+        cfg.bits32,
+        cfg.max_insns == 1,
+        decoded,
+        &mut live[..h.count],
+    );
+    // SAFETY: `analyze_decoded_into_in_page` initialized `live[..h.count]`.
     let live_slice = unsafe {
         core::slice::from_raw_parts(live.as_ptr().cast::<liveness::FlagInfo>(), h.count)
     };

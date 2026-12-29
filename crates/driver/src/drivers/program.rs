@@ -1391,6 +1391,7 @@ struct Ran {
     compiles: u64,
     region_compiles: u64,
     region_declined: u64,
+    region_decline_reasons: std::collections::BTreeMap<String, u64>,
     region_admission_failures: u64,
     slowest: std::time::Duration,
     blocks: u64,
@@ -2673,6 +2674,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             compiles: compiler.compiles,
             region_compiles: compiler.region_compiles,
             region_declined: compiler.region_declined,
+            region_decline_reasons: compiler.region_decline_reasons.clone(),
             region_admission_failures: compiler.region_admission_failures,
             slowest: compiler.slowest,
             blocks: requests.blocks,
@@ -3123,8 +3125,11 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                             != 0)
                 {
                     eprintln!(
-                        "natemu-region vcpu {v} compiles {} declined {} admission_failures {}",
-                        ran.region_compiles, ran.region_declined, ran.region_admission_failures,
+                        "natemu-region vcpu {v} compiles {} declined {} admission_failures {}{}",
+                        ran.region_compiles,
+                        ran.region_declined,
+                        ran.region_admission_failures,
+                        natemu::execution::format_region_decline_reasons(&ran.region_decline_reasons),
                     );
                 }
             }

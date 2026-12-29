@@ -58,9 +58,13 @@ pub(super) fn bank(c: &mut Cpu, f: &NativeFrame, fp_trap_flags: bool) {
         }
     });
     // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the field lies inside it.
+    let before = c.mxcsr;
     let mxcsr = unsafe { (FRAME_VA as *const u32).byte_add(frame::MXCSR as usize).read_volatile() };
     if fp_trap_flags {
         c.mxcsr = (c.mxcsr & !0x3f) | u64::from(mxcsr & 0x3f);
+        if c.mxcsr != before {
+            crate::cache::control().fast_sys.armed = 0;
+        }
         return;
     }
     // M2 task 4: inside an x87 run ([`frame::X87_RUN`]) FPSR holds the run's x87 flags, which go into the x87 exception
@@ -72,6 +76,9 @@ pub(super) fn bank(c: &mut Cpu, f: &NativeFrame, fp_trap_flags: bool) {
     c.mxcsr = (c.mxcsr & !0x3f)
         | u64::from(mxcsr & 0x3f)
         | mxcsr_flags(if run { 0 } else { f.fpsr } | checked(), c.mxcsr, c.no_afp != 0);
+    if c.mxcsr != before {
+        crate::cache::control().fast_sys.armed = 0;
+    }
 }
 /// I5c: the SIMD flag byte (FPSR order): the flags of the instructions checked for unmasked SIMD exceptions since the entry.
 fn checked() -> u64 {
@@ -90,6 +97,9 @@ fn checked() -> u64 {
 /// precedence leaves ([`simd_fault_flags`]), then #XM, or #UD without CR4.OSXMMEXCPT. The destination is unchanged.
 pub(super) fn exception(c: &mut Cpu, before: u64, raised: u64) -> Exception {
     c.mxcsr = before | mxcsr_flags(checked() | simd_fault_flags(raised, before), before, c.no_afp != 0);
+    if c.mxcsr != before {
+        crate::cache::control().fast_sys.armed = 0;
+    }
     if c.cr4 & CR4_OSXMMEXCPT != 0 {
         [19, 0, 0]
     } else {

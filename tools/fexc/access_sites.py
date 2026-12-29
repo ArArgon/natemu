@@ -381,7 +381,8 @@ def skips(d, tmp):
     starts = sorted({(e['native_offset'], e['guest_offset']) for e in d['pc_table']['entries']})
     bounds = [s[0] for s in starts] + [end]
     found = []
-    stubs = {s['native_offset'] for s in d['sites'] if s['kind'] in STUBS}   # leave to the runtime, not skips
+    stubs = {s['native_offset'] - 8 if s['kind'] == 'stack' and s['imm'] > 0 else s['native_offset']
+             for s in d['sites'] if s['kind'] in STUBS}   # leave to the runtime, not skips
     for s in d['sites']:
         if s['kind'] in STUBS:
             continue

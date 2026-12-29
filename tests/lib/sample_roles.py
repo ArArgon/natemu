@@ -267,14 +267,22 @@ def roles(code: Code):
         if kind in (RELOC_GUEST_RIP_LITERAL, RELOC_NAMED_SYMBOL_LITERAL) and size:
             for o in range(off - off % 4, off + size, 4): put(o, 'literal')
     stubs = {}
+    range_stubs = set()
     probe_b = {off for off, kind, *_ in code.relocs if kind == RELOC_PROBE_BRANCH}
     for s in code.sites:
-        no, kind = s[0], s[5]
+        no, imm, kind = s[0], s[4], s[5]
         if kind in STUB_KINDS and no % 4 == 0:
-            stubs[no] = kind
-            role = 'split_stub' if kind == SPLIT else 'stub'
-            put(no, role)
-            if no + 4 in probe_b: put(no + 4, role)
+            if kind == STACK and imm > 0 and no >= 8:
+                stubs[no - 8] = kind
+                range_stubs.add(no - 8)
+                put(no - 8, 'stub')
+                put(no - 4, 'stub')
+                put(no, 'stub')
+            else:
+                stubs[no] = kind
+                role = 'split_stub' if kind == SPLIT else 'stub'
+                put(no, role)
+                if no + 4 in probe_b: put(no + 4, role)
     # Exits: a literal exit's guest-RIP move into x0 up to its svc #LINK; a computed exit's mov x0 and its b.
     for off, kind, reg, size, _, _ in code.relocs:
         if kind == RELOC_GUEST_RIP_MOVE and reg == 0:
@@ -307,7 +315,7 @@ def roles(code: Code):
         first = i
         if w & 0xfc00_0000 == 0x1400_0000 and i > 0 and _branch_target(words[i - 1], at - 4) == at + 4:
             out[i - 1] = role; first = i - 1                   # `!cond +8; b stub`
-        j, room = first, CHECK_WORDS[kind]
+        j, room = first, (2 if t in range_stubs else CHECK_WORDS[kind])
         while room and j > 0 and j * 4 not in starts:
             p = words[j - 1]
             d = dest(p)

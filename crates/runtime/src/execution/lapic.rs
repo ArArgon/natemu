@@ -137,11 +137,12 @@ fn cntv(at: Option<u64>) {
 /// an IRQ that comes before the expiry (a halted vCPU's early wake, [`wait`], or one pending while the timer was
 /// re-armed for a later expiry) leaves the timer armed at the expiry, or nothing would wake a halted vCPU then.
 /// Whether the expiry was due.
-fn effective_deadline() -> u64 {
+pub(super) fn effective_deadline() -> u64 {
     lapic().deadline.min(super::hv::next_deadline_current())
 }
 pub(super) fn rearm_timer() {
     let d = effective_deadline();
+    crate::cache::control().fast_sys.deadline = d;
     cntv((d != u64::MAX).then_some(d));
 }
 pub(super) fn frequency() -> u64 {

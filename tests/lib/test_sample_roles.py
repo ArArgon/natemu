@@ -11,8 +11,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRA = [4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29, 26, 27]     # RAX..R15, PF (x26), AF (x27)
 
 
-def site(native, kind, guest=0, g2=0xffff_ffff, insn=None, width=8, base=11, data=(20, 0), cls=0):
-    return struct.pack('<IIIIiBBBBBBBBBBbBBBBBBBBB', native, guest, g2, native if insn is None else insn, 0, kind, width, 0, 0, 0,
+def site(native, kind, guest=0, g2=0xffff_ffff, insn=None, width=8, base=11, data=(20, 0), cls=0, imm=0):
+    return struct.pack('<IIIIiBBBBBBBBBBbBBBBBBBBB', native, guest, g2, native if insn is None else insn, imm, kind, width, 0, 0, 0,
                        base, 0xff, 0, 0, 0, 0, data[0], data[1], cls, 0, 0, 0, 0, 0, 1)
 
 
@@ -93,6 +93,17 @@ class SiteRecords(unittest.TestCase):
         w = [ADD_X0_X1_7, EOR_X0_X0_X1, beq(0x0c, 0x14), b(0x10, 0x18), STR_X4_X11_8, BRK_1]
         r = roles(w, sites=[site(0x14, R.STORE), site(0x18, R.SPLIT, g2=0x14)])
         self.assertEqual(r, ['split_check'] * 4 + ['fex_mem', 'split_stub'])
+
+    def test_range_check_stack_stub_marks_check_and_cold_filter(self):
+        # 4: add x0, x11, #15; eor x0, x0, x11; tbnz w0, #12, 0x18; str x4, [x11, #8] (0x10);
+        # 0x14: str w7, [x11]; 0x18: and x0, x11, #7; cbz x0, 0x10; brk #10 (0x20)
+        cbz_x0_10 = 0xb400_0000 | (((0x10 - 0x1c) // 4) & 0x7ffff) << 5
+        w = [0x9100_3d60, 0xca0b_0000, tbnz_w0_12(0x0c, 0x18), STR_X4_X11_8, 0xb900_0167,
+             0x9240_0960, cbz_x0_10, BRK_10]
+        sites = [site(0x10, R.STORE, insn=4), site(0x14, R.STORE, insn=0x14),
+                 site(0x20, R.STACK, g2=0x10, insn=4, imm=16)]
+        r = roles(w, sites=sites, pcs=((4, 0), (0x14, 4)))
+        self.assertEqual(r, ['stack_check'] * 3 + ['fex_mem'] * 2 + ['stub'] * 3)
 
 
 class Exits(unittest.TestCase):

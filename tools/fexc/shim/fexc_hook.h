@@ -62,8 +62,8 @@ enum FexcSiteKind : uint8_t {
   FEXC_SITE_FMA = 18,                       // slice1 (AFP accurate plan, chunk 4): the NaN check of a fused multiply-add, in the body (FexcFmaCheck)
   FEXC_SITE_DENORM = 19,                    // slice1 stub (in-block DE screen skip): the resident's FP trap handler left a denormal result since the
                                             // last check; exit to the dispatcher at this instruction (no access, no address, the state before it)
-  FEXC_SITE_STACK = 20,                     // slice1 stub (--push-run): the guest RSP is not 8-byte aligned (32-bit code: ESP not 4-byte aligned) at a store it would cover; the
-                                            // resident steps the instruction alone (its step unit has the split check)
+  FEXC_SITE_STACK = 20,                     // slice1 stub (--push-run): imm == 0 is the guest RSP alignment check (8B / 4B in 32-bit); 2 <= imm <= 128 is a same-page
+                                            // range check (`add/eor/tbnz #12`) with 2-insn EL0 cold alignment filter (`and/cbz resume; brk #10`, imm > 0 does not bump stack_traps).
   FEXC_SITE_X87TAG = 22,                    // slice1 stub (M2 task 4): an x87 instruction's stack check (FexcX87Tag), at its start: a register
                                             // it reads is empty or the one it pushes onto is not; the resident steps the instruction alone
                                             // (its step unit has the masked response)
@@ -204,6 +204,16 @@ inline bool fexc_narrow_cmp = false, fexc_step_unit = false;
 // Profile slice1: the guest bytes [Address, Address + Size) the compile was given, or nullptr (set by fexc). The allowlist
 // reads an instruction's prefix bytes with it (FEX's decode keeps only the last segment prefix).
 inline const uint8_t* (*fexc_guest_bytes)(uint64_t Address, uint64_t Size) = nullptr;
+// Same-page cross-block flag lookahead for external literal exits (RedundantFlagCalculationElimination.cpp):
+// bitmask positions match FEX's FLAG_{V,C,Z,N,P,A} constants. Returns flags live at entry to `target_rip`, or FEXC_FLAG_ALL.
+constexpr uint32_t FEXC_FLAG_V = 1U << 0;
+constexpr uint32_t FEXC_FLAG_C = 1U << 1;
+constexpr uint32_t FEXC_FLAG_Z = 1U << 2;
+constexpr uint32_t FEXC_FLAG_N = 1U << 3;
+constexpr uint32_t FEXC_FLAG_P = 1U << 4;
+constexpr uint32_t FEXC_FLAG_A = 1U << 5;
+constexpr uint32_t FEXC_FLAG_ALL = FEXC_FLAG_V | FEXC_FLAG_C | FEXC_FLAG_Z | FEXC_FLAG_N | FEXC_FLAG_P | FEXC_FLAG_A;
+inline uint32_t (*fexc_exit_flags_live)(uint64_t target_rip) = nullptr;
 // Profile slice1: `svc` immediates of the resident entries generated code makes (crates/abi/src/execution.rs `svc`):
 // a literal exit (RIP in x0), the dispatcher's L1 miss (resident code, listed for completeness) and the 128/64
 // unsigned / signed division (FEX's helper registers: x0 high, x1 low, x2 divisor in; quotient, remainder, #DE out).

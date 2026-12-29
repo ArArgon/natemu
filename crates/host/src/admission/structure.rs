@@ -942,6 +942,8 @@ struct Verifier<'a> {
     aligned16_before: Option<Vec<u32>>,
     /// 32-byte alignment from prior 32-byte `ALIGN` checks (lazy: computed only when a 32-byte store omits both `ALIGN` and `SPLIT`).
     aligned32_before: Option<Vec<u32>>,
+    /// Same-page range spans (`[R, R + span)`) from straight-line `STACK` range checks (`imm > 0`; lazy).
+    range_spans_before: Option<Vec<[u16; 31]>>,
     /// M2 checkpoint C: the loads of the read-only FS/GS records, each proved part of an operand check by `segment_checks`.
     segment_view_reads: Vec<u32>,
 }
@@ -1229,7 +1231,11 @@ impl<'a> Verifier<'a> {
             };
             let start = self.c.pcs[first].native_offset;
             let end = self.c.pcs[first..].iter().find(|p| p.guest_offset != g).map(|p| p.native_offset)
-                .unwrap_or_else(|| self.c.stubs.first().map_or(self.c.code.len() as u32, |s| s.native_offset));
+                .unwrap_or_else(|| {
+                    self.c.stubs.first().map_or(self.c.code.len() as u32, |s| {
+                        if s.kind == STACK && s.imm > 0 { s.native_offset.saturating_sub(8) } else { s.native_offset }
+                    })
+                });
             let field = if op.segment == object::SEG_FS { frame::FS_BASE } else { frame::GS_BASE };
             let check = self.c.stubs.iter().find(|s| s.kind == SEGMENT && s.guest_offset == g).map(|s| s.imm as u32);
             let mut chain = 0u32;
@@ -1385,6 +1391,7 @@ impl<'a> Verifier<'a> {
             aligned_before: Vec::new(),
             aligned16_before: None,
             aligned32_before: None,
+            range_spans_before: None,
             segment_view_reads: Vec::new(),
         };
         // A probing split stub's branch back to its store, and the branch back from the run's end of a top x87 run test:
@@ -1393,7 +1400,11 @@ impl<'a> Verifier<'a> {
         returns.clear();
         loops.clear();
         for &(at, t) in &back {
-            if v.run_end_return(at, t) { returns.push((at, t)) } else { loops.push((at, t)) }
+            if v.run_end_return(at, t) || v.range_filter_return(at, t) {
+                returns.push((at, t))
+            } else {
+                loops.push((at, t))
+            }
         }
         s.back = back;
         // A probing split stub's way back from its shared probe: from the stub's `b` to its `adr`'s target.
@@ -1832,8 +1843,21 @@ impl<'a> Verifier<'a> {
     /// Code shape: how each stub is reached (exactly one branch).
     fn stub_checks(&mut self) -> Result<(), String> {
         for s in self.c.stubs {
+            let entry = if s.kind == object::kind::STACK && s.imm > 0 {
+                if s.native_offset < ENTRY_OFFSET + 8
+                    || self.branches_into(s.native_offset - 5, s.native_offset).next().is_some()
+                {
+                    return Err(format!(
+                        "range stub at {:#x}: malformed cold filter entry",
+                        s.native_offset
+                    ));
+                }
+                s.native_offset - 8
+            } else {
+                s.native_offset
+            };
             let reached: Vec<u32> = self
-                .branches_into(s.native_offset - 1, s.native_offset)
+                .branches_into(entry - 1, entry)
                 .map(|(src, _)| src)
                 .collect();
             let [src] = reached[..] else {
@@ -2202,11 +2226,19 @@ impl<'a> Verifier<'a> {
             }
         }
         for s in self.c.stubs {
+            let entry = if s.kind == object::kind::STACK && s.imm > 0 {
+                if s.native_offset < ENTRY_OFFSET + 8 {
+                    return fail(s.native_offset, "range stub before code entry");
+                }
+                s.native_offset - 8
+            } else {
+                s.native_offset
+            };
             if self
-                .insn(s.native_offset - 4)
+                .insn(entry - 4)
                 .is_some_and(|i| i.falls_through())
             {
-                return fail(s.native_offset, "fall-through into a stub");
+                return fail(entry, "fall-through into a stub");
             }
         }
         // Each access site lies inside its guest instruction, and its word is the access it records.
@@ -2353,9 +2385,15 @@ impl<'a> Verifier<'a> {
                 return self.word(k) & 0xffff_fc1f == 0x1200_0800 | index   // and wI, wN, #0x7
                     // (a branch from between the mask and the `add`, as AFP fallback's x87 NaN fix-up has, passed the mask itself;
                     // its target must not be the access, which would skip the `add`)
-                    // (or a probing split stub's return, when the stub was entered from after the mask: [`Self::probe_entry`])
+                    // (or a probing split stub's or cold range-filter's return, when the stub was entered from after the mask:
+                    // [`Self::probe_entry`], [`Self::range_filter_entry`])
                     && self.branches_into(k, at).all(|(src, t)| {
-                        t < at && (src > k && src < at || self.probe_entry(src).is_some_and(|e| e > k))
+                        t < at
+                            && (src > k && src < at
+                                || self
+                                    .probe_entry(src)
+                                    .or_else(|| self.range_filter_entry(src))
+                                    .is_some_and(|e| e > k))
                     });
             }
         }
@@ -2489,6 +2527,35 @@ impl<'a> Verifier<'a> {
                 })
         })
     }
+    /// The backward `cbz x0, t` at `at` is the EL0 cold alignment filter return of a range-check
+    /// `STACK` stub (`and x0, xR, #7|#3; cbz x0, t; brk #10` at `s.native_offset == at + 4`): it is
+    /// not fallen into and every branch entering the stub prefix comes strictly from before `t`,
+    /// so it closes no loop (same proof as [`Self::probe_return`]).
+    fn range_filter_return(&self, at: u32, t: u32) -> bool {
+        let Ok(i) = self.c.stubs.binary_search_by_key(&(at + 4), |s| s.native_offset) else {
+            return false;
+        };
+        let s = &self.c.stubs[i];
+        if s.kind != object::kind::STACK
+            || !(2..31).contains(&s.base_reg)
+            || s.base_reg == 8
+            || !(2..=128).contains(&s.imm)
+            || s.native_offset < ENTRY_OFFSET + 8
+        {
+            return false;
+        }
+        let entry = s.native_offset - 8;
+        let and_want = (if self.c.bits32 { 0x9240_0400 } else { 0x9240_0800 }) | (u32::from(s.base_reg) << 5);
+        t % 4 == 0
+            && t <= s.guest_offset2
+            && self.insn(t).is_some()
+            && self.word(entry) == and_want
+            && self.word(at) & 0xff00_001f == 0xb400_0000
+            && self.insn(entry - 4).is_none_or(|x| !x.falls_through())
+            && self
+                .branches_into(entry - 4, s.native_offset)
+                .all(|(src, to)| src < t && to == entry)
+    }
     /// The way back at `at` (a probing split stub's branch to its shared probe) to `t` (where the probe returns) makes no
     /// loop: `t` is a word at or before the stub's access, the stub is not fallen into, and every branch into the stub comes
     /// from before `t`, so nothing after `t` reaches the stub again.
@@ -2514,6 +2581,27 @@ impl<'a> Verifier<'a> {
         };
         let at = self.c.stubs[i].native_offset;
         self.branches_into(at - 4, src).map(|(from, _)| from).filter(|&from| from < at).min()
+    }
+    /// For a range-check `STACK` stub's cold alignment filter return (`cbz x0, t` at `src == s.native_offset - 4`):
+    /// the earliest word branching into its stub entry `s.native_offset - 8` (every one of them lies before `t`,
+    /// [`Self::range_filter_return`]).
+    fn range_filter_entry(&self, src: u32) -> Option<u32> {
+        let Ok(i) = self.c.stubs.binary_search_by_key(&(src + 4), |s| s.native_offset) else {
+            return None;
+        };
+        let Some(Insn::Cond(t)) = self.insn(src) else {
+            return None;
+        };
+        let t = u32::try_from(t).ok()?;
+        if !self.range_filter_return(src, t) {
+            return None;
+        }
+        let s = &self.c.stubs[i];
+        let entry = s.native_offset - 8;
+        self.branches_into(entry - 4, s.native_offset)
+            .map(|(from, _)| from)
+            .filter(|&from| from < entry)
+            .min()
     }
     fn claim(&mut self, stub: u32) {
         if let Ok(i) = self
@@ -2793,6 +2881,27 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            // Same-page range check coalescing (`add x0, xR, #(span-1); eor x0, x0, xR; tbnz w0, #12, cold_stub`,
+            // cold stub `and x0, xR, #7|#3; cbz x0, resume; brk #10` with `2 <= imm == span <= 128`): covers
+            // straight-line naturally-aligned stores `[R + imm]` of width 2..=slot with `0 <= imm && imm + width <= span`
+            // while `R` is unwritten.
+            let range_eligible = store
+                && (2..=self.slot()).contains(&u64::from(size))
+                && !bulk
+                && splits.is_empty()
+                && addr.index.is_none()
+                && addr.imm >= 0
+                && addr.imm % i64::from(size) == 0
+                && (2..31).contains(&addr.base)
+                && addr.base != 8
+                && matches!(self.insn(at), Some(Insn::Mem(m)) if m.form != Form::Pair);
+            if range_eligible {
+                match self.range_covered(at, lo, addr.base, addr.imm, size) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => return fail(&e),
+                }
+            }
             // Stack check runs (fexc --push-run): a store of 2, 4 or 8 bytes at base + k*width, its base known 8-byte aligned
             // ([`Verifier::aligned`]), is naturally aligned and stays inside its page: it may have instead of the split check
             // its own stack alignment check, or none.
@@ -2853,6 +2962,161 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
+    /// The `add x0, xR, #(span-1)` word, base register `R`, and `span` of stub `i`'s same-page range check:
+    /// hot `add x0, xR, #(span-1); eor x0, x0, xR; tbnz w0, #12, (st.native_offset - 8)` and cold EL0 filter
+    /// `and x0, xR, #7|#3; cbz x0, (c.end + 4); brk #10` (`st.imm == span`, `2 <= span <= 128`, `2 <= R < 31`, `R != 8`).
+    fn range_check(&self, i: usize) -> Option<(u32, u8, u32)> {
+        let (st, c) = (self.c.stubs[i], self.checks.get(i)?);
+        if st.kind != object::kind::STACK
+            || !(2..31).contains(&st.base_reg)
+            || st.base_reg == 8
+            || !(2..=128).contains(&st.imm)
+            || c.cond != Some(TBNZ_W0_12)
+            || st.native_offset < ENTRY_OFFSET + 8
+        {
+            return None;
+        }
+        let add = c.start.checked_sub(8)?;
+        let r = u32::from(st.base_reg);
+        let span = st.imm as u32;
+        let entry = st.native_offset - 8;
+        let cbz_off = st.native_offset - 4;
+        let and_want = (if self.c.bits32 { 0x9240_0400 } else { 0x9240_0800 }) | (r << 5);
+        (self.word(add) == (0x9100_0000 | ((span - 1) << 10) | (r << 5))
+            && self.word(add + 4) == (0xca00_0000 | (r << 16))
+            && self.word(entry) == and_want
+            && self.word(cbz_off) & 0xff00_001f == 0xb400_0000
+            && matches!(self.insn(cbz_off), Some(Insn::Cond(t)) if t == i64::from(c.end + 4))
+            && self.insn(entry - 4).is_none_or(|x| !x.falls_through()))
+            .then_some((add, st.base_reg, span))
+    }
+    /// Straight-line same-page range spans per word (`[R, R + span)`): cleared on any branch target,
+    /// non-fallthrough, `svc`, or write to `R`. Returns empty when no range check exists in the unit.
+    fn range_spans(&self) -> Vec<[u16; 31]> {
+        let checks: Vec<(u32, u32, u32, u8, u16)> = (0..self.c.stubs.len())
+            .filter_map(|i| {
+                let (_, r, span) = self.range_check(i)?;
+                let c = self.checks[i];
+                Some((c.start, c.end, self.c.stubs[i].native_offset - 4, r, span as u16))
+            })
+            .collect();
+        if checks.is_empty() {
+            return Vec::new();
+        }
+        let n = self.c.code.len() / 4;
+        let mut incoming = vec![false; n];
+        for &(src, t) in &self.branches {
+            let is_stub_skip = self
+                .checks
+                .iter()
+                .any(|c| src == c.start && c.start + 4 == c.end && t == c.end + 4);
+            let is_own_filter = checks
+                .iter()
+                .any(|&(_, ce, cbz_off, _, _)| src == cbz_off && t == ce + 4);
+            let is_probe_ret = self.probe_entry(src).is_some_and(|e| {
+                e < t
+                    && (e + 4..t).step_by(4).all(|o| {
+                        self.insn(o).is_some_and(|ins| {
+                            ins.writes() & !3 == 0 && !matches!(ins, Insn::Svc(_))
+                        })
+                    })
+                    && !checks.iter().any(|&(_, ce, ..)| ce >= e && ce < t)
+            });
+            if !is_stub_skip
+                && !is_own_filter
+                && !is_probe_ret
+                && t >= ENTRY_OFFSET
+                && (t as usize / 4) < n
+            {
+                incoming[t as usize / 4] = true;
+            }
+        }
+        let mut before = vec![[0u16; 31]; n];
+        let (mut cur, mut dead) = ([0u16; 31], false);
+        for i in ENTRY_OFFSET as usize / 4..n {
+            let at = i as u32 * 4;
+            if dead || incoming[i] {
+                cur = [0u16; 31];
+            }
+            if !incoming[i] {
+                for &(cs, ce, _, r, span) in &checks {
+                    if cs + 4 == ce && ce + 4 == at {
+                        cur[usize::from(r)] = cur[usize::from(r)].max(span);
+                    }
+                }
+            }
+            dead = false;
+            before[i] = cur;
+            let Some(insn) = self.insn(at) else {
+                cur = [0u16; 31];
+                continue;
+            };
+            match insn {
+                Insn::Svc(_) => cur = [0u16; 31],
+                _ => {
+                    let w = insn.writes();
+                    if w != 0 {
+                        for r in 2..31 {
+                            if w & (1u32 << r) != 0 {
+                                cur[r] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            for &(cs, ce, _, r, span) in &checks {
+                if cs == ce && ce == at {
+                    cur[usize::from(r)] = cur[usize::from(r)].max(span);
+                }
+            }
+            dead = !insn.falls_through() || matches!(insn, Insn::B(_));
+        }
+        before
+    }
+    /// Whether the store at `at` (`[base + imm]`, `size` bytes) is covered by a linked same-page range check
+    /// (`STACK` stub with `imm > 0`, which this claims) or a prior straight-line range check on `base`.
+    fn range_covered(&mut self, at: u32, lo: u32, base: u8, imm: i64, size: u8) -> Result<bool, String> {
+        match self.linked(at, object::kind::STACK)[..] {
+            [i] if self.c.stubs[i].imm > 0 => {
+                let c = self.checks[i];
+                let cbz_off = self.c.stubs[i].native_offset.wrapping_sub(4);
+                let ok = self.range_check(i).filter(|&(add, r, span)| {
+                    add >= lo
+                        && c.end < at
+                        && r == base
+                        && imm + i64::from(size) <= i64::from(span)
+                        && self.branches_into(add, at).all(|(src, t)| {
+                            (src == c.start && c.start + 4 == c.end && t == c.end + 4)
+                                || (src == cbz_off && t == c.end + 4)
+                        })
+                        && (c.end + 4..at)
+                            .step_by(4)
+                            .all(|o| matches!(self.insn(o), Some(Insn::Data(d)) if d.is_none_or(|reg| reg < 2)))
+                });
+                if ok.is_none() {
+                    return Err(
+                        "no same-page range check `add x0, xR, #(span-1); eor x0, x0, xR; tbnz w0, #12` + cold `and/cbz` covering its store"
+                            .into(),
+                    );
+                }
+                self.claim(self.c.stubs[i].native_offset);
+                Ok(true)
+            }
+            [_] => Ok(false), // RSP stack alignment stub (`imm == 0`): handled by `stack_aligned`.
+            [] => {
+                if self.range_spans_before.is_none() {
+                    self.range_spans_before = Some(self.range_spans());
+                }
+                Ok(self
+                    .range_spans_before
+                    .as_ref()
+                    .unwrap()
+                    .get(at as usize / 4)
+                    .is_some_and(|s| i64::from(s[usize::from(base)]) >= imm + i64::from(size)))
+            }
+            _ => Err("several stack alignment stubs".into()),
+        }
+    }
     /// The `and x0, xB, #7` word of stub `i`'s stack alignment check `and x0, xB, #7; cbnz x0, K` (K that `STACK` stub, B its
     /// base register), if it has exactly that form.
     fn stack_check(&self, i: usize) -> Option<u32> {
@@ -4132,6 +4396,10 @@ impl Verifier<'_> {
             if self.probing(st.native_offset).is_some() && idx + 1 < nwords {
                 stop_forbidden[idx + 1] = true;
             }
+            if st.kind == object::kind::STACK && st.imm > 0 && idx >= 2 {
+                stop_forbidden[idx - 2] = true;
+                stop_forbidden[idx - 1] = true;
+            }
         }
         for fma in self.c.fma {
             stop_forbidden[(fma.native_offset / 4) as usize] = true;
@@ -4353,12 +4621,18 @@ impl Verifier<'_> {
                 ));
             }
             // No branch from outside `[lo, target]` may enter `(lo, target]` (bypassing `lo` or `mrs x25, nzcv`),
-            // except a probing split stub returning to its own store.
+            // except a probing split stub or cold range alignment filter returning to its own store.
             for (src, _) in self.branches_into(lo, target) {
                 let own_probe_return = self.probing(src).is_some_and(|(idx, k)| {
                     k == 4 && self.c.stubs[idx].guest_offset2 == s.native_offset
                 });
-                if (src < lo || src > target) && !own_probe_return {
+                let own_range_return = self.c.stubs.iter().any(|st| {
+                    st.kind == object::kind::STACK
+                        && st.imm > 0
+                        && st.guest_offset2 == s.native_offset
+                        && st.native_offset == src + 4
+                });
+                if (src < lo || src > target) && !own_probe_return && !own_range_return {
                     return Err(format!(
                         "region site at {:#x}: branch from {src:#x} bypasses instruction start {lo:#x}",
                         s.native_offset
@@ -4418,8 +4692,16 @@ impl Verifier<'_> {
             check_site_nzcv(fma, fma.native_offset)?;
         }
         for st in self.c.stubs {
+            let entry = if st.kind == object::kind::STACK && st.imm > 0 {
+                if st.native_offset < ENTRY_OFFSET + 8 {
+                    return Err(format!("region range stub at {:#x}: out of bounds", st.native_offset));
+                }
+                st.native_offset - 8
+            } else {
+                st.native_offset
+            };
             let srcs: Vec<u32> = self
-                .branches_into(st.native_offset - 1, st.native_offset)
+                .branches_into(entry - 1, entry)
                 .map(|(s, _)| s)
                 .collect();
             if srcs.is_empty() {
@@ -4570,6 +4852,12 @@ impl Verifier<'_> {
         let is_stub_off = |off: u32| {
             self.c.stubs.binary_search_by_key(&off, |s| s.native_offset).is_ok()
                 || self.probing(off).is_some()
+                || self.c.stubs.iter().any(|s| {
+                    s.kind == object::kind::STACK
+                        && s.imm > 0
+                        && s.native_offset >= 8
+                        && (off == s.native_offset - 8 || off == s.native_offset - 4)
+                })
         };
         let pcs_at = |off: u32| -> &[PcEntry] {
             let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
@@ -9569,5 +9857,160 @@ mod tests {
             .expect("8-YMM pinned region must admit (release)");
         super::super::admit_mode(&wbytes, 0x10_0000, &wide_page, u64::MAX, true, false, false)
             .expect("8-YMM pinned region must admit (code shape)");
+    }
+
+    #[test]
+    fn region_div64_lse_atomics_and_general_reg_align_admission() {
+        let Some(fexc) = std::env::var_os("FEXC").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let cases: &[(&str, &str)] = &[
+            // 1. 64-bit unsigned DIV loop (`mov rax, rbx; xor edx, edx; div rcx; test rdx, rdx; je +6; add rcx, 1; jmp 0; ret`)
+            ("div64", "4889d831d248f7f14885d274064883c101ebedc3"),
+            // 2. 64-bit signed IDIV loop (`mov rax, rbx; cqo; idiv rcx; test rdx, rdx; je +6; add rcx, 1; jmp 0; ret`)
+            ("idiv64", "4889d8489948f7f94885d274064883c101ebedc3"),
+            // 3. LSE atomic loop (`lock add [rdi], rax; xchg [rdi], rax; lock cmpxchg [rdi], rdx; sub rcx, 1; jne 0; ret`)
+            ("lse_atomics", "f0480107488707f0480fb1174883e90175eec3"),
+            // 4. General-register multi-store loop (`mov [r9], rdx; mov [r9+8], rdx; mov [r9+16], rdx; add r9, 24; sub rcx, 1; jne 0; ret`)
+            ("r9_align_stores", "49891149895108498951104983c1184883e90175ebc3"),
+            // 5. `lock cmpxchg16b [rdi]` (`caspal x4, x5, ...`) kills Rs+1 (x5 = RDX) alignment -> must re-check RDX!
+            ("caspal_kills_rdx_align", "48893248897208f0480fc70f4889324883e90175ebc3"),
+        ];
+        for &(name, hx) in cases {
+            let mut page = [0x90u8; 4096];
+            let raw: Vec<u8> = (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16).unwrap()).collect();
+            page[..raw.len()].copy_from_slice(&raw);
+            let bin = std::env::temp_dir().join(format!("natemu_reg_{name}_{}.bin", std::process::id()));
+            let objp = std::env::temp_dir().join(format!("natemu_reg_{name}_{}.obj", std::process::id()));
+            std::fs::write(&bin, page).unwrap();
+            let out = std::process::Command::new(&fexc)
+                .args([
+                    "--region",
+                    "--file", bin.to_str().unwrap(),
+                    "--rip", "0x100000",
+                    "--profile", "slice1",
+                    "--push-run",
+                    "--object", objp.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&bin);
+            assert!(out.status.success(), "fexc {name} failed: {}", String::from_utf8_lossy(&out.stderr));
+            let obj = std::fs::read(&objp).unwrap();
+            let _ = std::fs::remove_file(&objp);
+            super::super::admit_mode(&obj, 0x10_0000, &page, u64::MAX, false, false, false)
+                .unwrap_or_else(|e| panic!("{name} must admit (release): {e}"));
+            super::super::admit_mode(&obj, 0x10_0000, &page, u64::MAX, true, false, false)
+                .unwrap_or_else(|e| panic!("{name} must admit (code shape + iced): {e}"));
+            if name == "r9_align_stores" {
+                let h: Header = super::super::record(&obj, 0);
+                let sz = size_of::<object::Site>();
+                let sites: Vec<object::Site> = (0..h.sites_count as usize)
+                    .map(|i| super::super::record::<object::Site>(&obj, h.sites_offset as usize + i * sz))
+                    .collect();
+                let stacks: Vec<&object::Site> = sites.iter().filter(|s| s.kind == object::kind::STACK).collect();
+                assert_eq!(stacks.len(), 1);
+                assert_eq!((stacks[0].base_reg, stacks[0].imm), (13, 24));
+                assert_eq!(sites.iter().filter(|s| s.kind == object::kind::SPLIT).count(), 0);
+                // Negative tamper: shrink range-check immediate `#23 -> #15` in `add x0, x13, #23` -> must fail admission!
+                let code_at = h.code_offset as usize;
+                let add_word = 0x9100_0000u32 | (23u32 << 10) | (13u32 << 5);
+                let add_off = (0..h.code_region_end as usize)
+                    .step_by(4)
+                    .find(|&o| u32::from_le_bytes(obj[code_at + o..code_at + o + 4].try_into().unwrap()) == add_word)
+                    .expect("range check add x0, x13, #23");
+                let mut bad = obj.clone();
+                let shrunk = 0x9100_0000u32 | (15u32 << 10) | (13u32 << 5);
+                bad[code_at + add_off..code_at + add_off + 4].copy_from_slice(&shrunk.to_le_bytes());
+                let e = super::super::admit_mode(&bad, 0x10_0000, &page, u64::MAX, true, false, false).unwrap_err();
+                assert!(e.contains("range check"), "tampered range check must be refused: {e}");
+                // Negative tamper 2: corrupt cold alignment filter `and x0, x13, #7` -> `and x0, x13, #3` -> must fail!
+                let filter_off = (stacks[0].native_offset - 8) as usize;
+                let mut bad_and = obj.clone();
+                let bad_mask = 0x9240_0400u32 | (13u32 << 5);
+                bad_and[code_at + filter_off..code_at + filter_off + 4].copy_from_slice(&bad_mask.to_le_bytes());
+                let e2 = super::super::admit_mode(&bad_and, 0x10_0000, &page, u64::MAX, true, false, false).unwrap_err();
+                assert!(e2.contains("range check"), "tampered cold filter `and` must be refused: {e2}");
+                // Negative tamper 3: corrupt cold filter `cbz x0, resume` -> `nop` -> must fail!
+                let cbz_off = (stacks[0].native_offset - 4) as usize;
+                let mut bad_cbz = obj.clone();
+                bad_cbz[code_at + cbz_off..code_at + cbz_off + 4].copy_from_slice(&0xd503_201fu32.to_le_bytes());
+                let e3 = super::super::admit_mode(&bad_cbz, 0x10_0000, &page, u64::MAX, true, false, false).unwrap_err();
+                assert!(e3.contains("range check"), "tampered cold filter `cbz` must be refused: {e3}");
+            }
+        }
+    }
+
+    #[test]
+    fn range_spans_intervening_probe_and_x87_slot_cold_filter() {
+        let Some(fexc) = std::env::var_os("FEXC").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let compile = |name: &str, hx: &str, rip: u64| -> (Vec<u8>, Vec<u8>) {
+            let p = std::env::temp_dir().join(format!("natemu-rc-{name}-{}.obj", std::process::id()));
+            let out = std::process::Command::new(&fexc)
+                .args(["--hex", hx, "--rip", &format!("{rip:#x}"), "--profile", "slice1", "--push-run", "--object"])
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "fexc {name} failed: {}", String::from_utf8_lossy(&out.stderr));
+            let obj = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            let src: Vec<u8> = (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16).unwrap()).collect();
+            (obj, src)
+        };
+        let sz = size_of::<object::Site>();
+        let sites_of = |obj: &[u8]| -> Vec<object::Site> {
+            let h: Header = super::super::record(obj, 0);
+            (0..h.sites_count as usize)
+                .map(|i| super::super::record::<object::Site>(obj, h.sites_offset as usize + i * sz))
+                .collect()
+        };
+
+        // 1. Range check on rdi spanning an intervening probing split stub on rsi:
+        //    `mov [rdi], rax; mov [rsi], rbx; mov [rdi+8], rcx; ret`
+        let (obj, src) = compile("probe_between_range", "48890748891e48894f08c3", 0x10_0000);
+        let sites = sites_of(&obj);
+        let stacks: Vec<_> = sites.iter().filter(|s| s.kind == object::kind::STACK && s.imm > 0).collect();
+        let splits: Vec<_> = sites.iter().filter(|s| s.kind == object::kind::SPLIT).collect();
+        assert_eq!(stacks.len(), 1, "expected 1 range STACK stub");
+        assert_eq!(splits.len(), 1, "expected 1 intervening probing SPLIT stub");
+        super::super::admit(&obj, 0x10_0000, &src, u64::MAX, true, false)
+            .expect("range check across intervening probing split stub must admit");
+
+        // Negative: shrink the range check's span (#15 -> #7) so the second [rdi+8] store is no longer covered.
+        let h: Header = super::super::record(&obj, 0);
+        let code = h.code_offset as usize;
+        let add_want = 0x9100_0000u32 | (15u32 << 10) | (11u32 << 5);
+        let add_off = (0..h.code_region_end as usize)
+            .step_by(4)
+            .find(|&o| u32::from_le_bytes(obj[code + o..code + o + 4].try_into().unwrap()) == add_want)
+            .expect("range add x0, x11, #15");
+        let mut bad = obj.clone();
+        let shrunk = 0x9100_0000u32 | (7u32 << 10) | (11u32 << 5);
+        bad[code + add_off..code + add_off + 4].copy_from_slice(&shrunk.to_le_bytes());
+        let err = super::super::admit(&bad, 0x10_0000, &src, u64::MAX, true, false).unwrap_err();
+        assert!(err.contains("range check"), "shrunk range check must be refused: {err}");
+
+        // 2. x87_slot with a cold range-filter return between `and wI, wN, #7` and `add x0, x28, xI, lsl #4`:
+        //    `fstp qword [rdi]; fstp qword [rdi+8]; ret`
+        let (xobj, xsrc) = compile("x87_cold_filter", "dd1fdd5f08c3", 0x10_0000);
+        let xsites = sites_of(&xobj);
+        let xstacks: Vec<_> = xsites.iter().filter(|s| s.kind == object::kind::STACK && s.imm > 0).collect();
+        assert_eq!(xstacks.len(), 1, "expected 1 range STACK stub in fstp pair");
+        super::super::admit(&xobj, 0x10_0000, &xsrc, u64::MAX, true, false)
+            .expect("x87_slot with cold range-filter return must admit");
+
+        // Negative: corrupt the cold filter's `and x0, x11, #7` -> `and x0, x11, #3` so `range_filter_return`/`range_filter_entry` rejects it.
+        let xh: Header = super::super::record(&xobj, 0);
+        let xcode = xh.code_offset as usize;
+        let xfilter = (xstacks[0].native_offset - 8) as usize;
+        let mut xbad = xobj.clone();
+        xbad[xcode + xfilter..xcode + xfilter + 4].copy_from_slice(&(0x9240_0400u32 | (11u32 << 5)).to_le_bytes());
+        let xerr = super::super::admit(&xbad, 0x10_0000, &xsrc, u64::MAX, true, false).unwrap_err();
+        assert!(
+            xerr.contains("not forward"),
+            "tampered cold filter in x87 block must be refused: {xerr}"
+        );
     }
 }

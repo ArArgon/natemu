@@ -132,7 +132,7 @@ vectors:
     .balign 128
     b exception_capture
     .balign 128
-    b exception_capture
+    b fast_sync_gate
     .balign 128
     b irq_gate
     .balign 128
@@ -168,6 +168,395 @@ irq_gate:
     mov x1, #3
     bl finish
     b .
+
+// Loads native flags (SPSR_EL1 = BLOCK_SPSR | NZCV, x26 = PF, x27 = AF) from \rflags, clobbering \t0 and \t1.
+.macro load_native_flags rflags, t0, t1
+    mov \t0, #{block_spsr}
+    ubfx \t1, \rflags, #7, #1
+    orr \t0, \t0, \t1, lsl #31
+    ubfx \t1, \rflags, #6, #1
+    orr \t0, \t0, \t1, lsl #30
+    and \t1, \rflags, #1
+    eor \t1, \t1, #1
+    orr \t0, \t0, \t1, lsl #29
+    ubfx \t1, \rflags, #11, #1
+    orr \t0, \t0, \t1, lsl #28
+    msr spsr_el1, \t0
+    ubfx x26, \rflags, #2, #1
+    eor x26, x26, #1
+    and x27, \rflags, #16
+    eor x27, x27, x26
+.endm
+
+// Pure-integer EL0 synchronous fast gate for SYSCALL and 64-bit SYSRET (`svc #LINK` only).
+// Spills 8 non-SRA scratch GPRs (64 B), touches zero SIMD/FP registers or FPCR/FPSR,
+// and falls back untouched to `exception_capture` on any miss or edge case.
+.global fast_sync_gate
+fast_sync_gate:
+    sub sp, sp, #64
+    stp x1, x2, [sp, #0]
+    stp x3, x18, [sp, #16]
+    stp x20, x21, [sp, #32]
+    stp x22, x23, [sp, #48]
+
+    // 1. Require AArch64 SVC #LINK: ESR_EL1 == (0x15 << 26) | (1 << 25) | svc::LINK.
+    mrs x2, esr_el1
+    mov w3, #0x56000000
+    add w3, w3, #{svc_link}
+    cmp x2, x3
+    b.ne .Lfast_bail
+
+    // 2. Require FastSyscall armed.
+    ldr x1, ={fast_sys_addr}
+    ldr x2, [x1, #{fs_armed}]
+    cbz x2, .Lfast_bail
+
+    // 3. Require x0 != stop_at.
+    ldr x2, [x1, #{fs_stop_at}]
+    cmp x0, x2
+    b.eq .Lfast_bail
+
+    // 4. Require no pending GIC IRQ (ISR_EL1.I == 0).
+    mrs x2, isr_el1
+    tbnz x2, #7, .Lfast_bail
+
+    // 5. Require no pending local invalidation or VM-wide store barrier.
+    ldr x2, [x1, #{fs_pending_ptr}]
+    ldar x3, [x2]
+    cbnz x3, .Lfast_bail
+    ldr x2, [x1, #{fs_barrier_req_ptr}]
+    ldar x3, [x2]
+    ldr x2, ={barrier_epoch_addr}
+    ldr x2, [x2]
+    cmp x3, x2
+    b.ne .Lfast_bail
+
+    // 6. Require no pending I/O window request.
+    ldr x2, [x1, #{fs_io_req_ptr}]
+    ldar x3, [x2]
+    ldr x2, [x1, #{fs_io_ack_ptr}]
+    ldar x2, [x2]
+    cmp x3, x2
+    b.hi .Lfast_bail
+
+    // 7. Require LAPIC + Hyper-V STIMER deadline not due and backlog == 0.
+    ldr x20, ={lapic_va}
+    ldr x2, [x20, #{lapic_backlog}]
+    cbnz x2, .Lfast_bail
+    ldr x3, [x1, #{fs_deadline}]
+    cmn x3, #1
+    b.eq 1f
+    mrs x2, cntvct_el0
+    cmp x2, x3
+    b.hs .Lfast_bail
+1:
+    // 8. Require all Events words (pending, vectors[0..4], lint0) == 0.
+    ldr x20, [x1, #{fs_events_ptr}]
+    add x2, x20, #{events_pending}
+    ldar x3, [x2]
+    ldp x2, x21, [x20, #{events_vectors}]
+    orr x3, x3, x2
+    orr x3, x3, x21
+    ldp x2, x21, [x20, #({events_vectors} + 16)]
+    orr x3, x3, x2
+    orr x3, x3, x21
+    ldr x2, [x20, #{events_lint0}]
+    orr x3, x3, x2
+    cbnz x3, .Lfast_bail
+
+    // 9. Dispatch on CPL: 3 -> SYSCALL, 0 -> SYSRET.
+    ldr x18, ={state_va}
+    ldr x20, ={frame_va}
+    mrs x21, elr_el1
+    ldr x2, [x18, #{cpu_cpl}]
+    cbz x2, .Lfast_sysret
+    cmp x2, #3
+    b.ne .Lfast_bail
+
+    // === FAST SYSCALL (CPL 3 -> CPL 0) ===
+    ldr x22, [x1, #{fs_lstar_entry}]
+    cbz x22, .Lfast_bail
+    ldr x23, [x1, #{fs_l1_table_cpl0}]
+    cmn x23, #1
+    b.eq .Lfast_bail
+
+    // Direct-mapped (elr, rip) check in syscall_sites[(elr >> 2) & 15].
+    ubfx x2, x21, #2, #4
+    add x3, x1, #{fs_syscall_sites}
+    add x3, x3, x2, lsl #4
+    ldp x2, x3, [x3]
+    cmp x2, x21
+    b.ne .Lfast_bail
+    cmp x3, x0
+    b.ne .Lfast_bail
+
+    // Reconstruct old_rflags from s.cpu.rflags, SPSR_EL1 (NZCV, C=!CF), x26 (PF), x27 (AF), FRAME_VA[DF].
+    mrs x21, spsr_el1
+    ldr x2, [x18, #{cpu_rflags}]
+    movz w3, #0x0cd5
+    movk w3, #0x1, lsl #16
+    bic x2, x2, x3
+    ldrsb w3, [x20, #{frame_df}]
+    tbz w3, #31, 2f
+    orr x2, x2, #0x400
+2:
+    ubfx x3, x21, #29, #1
+    eor x3, x3, #1
+    orr x2, x2, x3
+    ubfx x3, x21, #30, #1
+    orr x2, x2, x3, lsl #6
+    ubfx x3, x21, #31, #1
+    orr x2, x2, x3, lsl #7
+    ubfx x3, x21, #28, #1
+    orr x2, x2, x3, lsl #11
+    eor x3, x27, x26
+    and x3, x3, #16
+    orr x2, x2, x3
+    and w3, w26, #0xff
+    eor w3, w3, w3, lsr #4
+    eor w3, w3, w3, lsr #2
+    eor w3, w3, w3, lsr #1
+    mvn w3, w3
+    and w3, w3, #1
+    orr x2, x2, x3, lsl #2
+
+    // new_rflags = (old_rflags & !fmask) | 2; bail before mutation if TF is set.
+    ldr x3, [x1, #{fs_fmask}]
+    bic x3, x2, x3
+    orr x3, x3, #2
+    tbnz x3, #8, .Lfast_bail
+
+    // Commit SYSCALL state: RCX (x7) = rip + 2, R11 (x15) = old_rflags.
+    add x7, x0, #2
+    mov x15, x2
+    str x3, [x18, #{cpu_rflags}]
+    str xzr, [x18, #{cpu_cpl}]
+    ldr x2, [x1, #{fs_cs_cpl0_lo}]
+    stp x2, xzr, [x18, #{cpu_seg_cs}]
+    ldr x2, [x1, #{fs_ss_cpl0_lo}]
+    stp x2, xzr, [x18, #{cpu_seg_ss}]
+
+    // Write FRAME_VA flag bytes and CPL-0 mirrors.
+    strb wzr, [x20, #({frame_flags} + 8)]
+    ubfx x2, x3, #9, #1
+    strb w2, [x20, #({frame_flags} + 9)]
+    tst x3, #0x400
+    mov w2, #1
+    csinv w2, w2, wzr, eq
+    strb w2, [x20, #({frame_flags} + 10)]
+    ubfx x2, x3, #12, #2
+    strb w2, [x20, #({frame_flags} + 12)]
+    ubfx x2, x3, #14, #1
+    strb w2, [x20, #({frame_flags} + 14)]
+    strb wzr, [x20, #({frame_flags} + 16)]
+    strb wzr, [x20, #({frame_flags} + 17)]
+    ubfx x2, x3, #18, #1
+    strb w2, [x20, #({frame_flags} + 18)]
+    ubfx x2, x3, #19, #1
+    strb w2, [x20, #({frame_flags} + 19)]
+    ubfx x2, x3, #20, #1
+    strb w2, [x20, #({frame_flags} + 20)]
+    ubfx x2, x3, #21, #1
+    strb w2, [x20, #({frame_flags} + 21)]
+    strb wzr, [x20, #({frame_flags} + 22)]
+    strb wzr, [x20, #{frame_irr_any}]
+    strb wzr, [x20, #{frame_watch_armed}]
+
+    ldr x2, [x18, #{cpu_fs_base}]
+    str x2, [x20, #{frame_fs_base}]
+    ldr x2, [x18, #{cpu_gs_base}]
+    str x2, [x20, #{frame_gs_base}]
+    ldr x21, ={msrs_va}
+    ldr x2, [x21, #{msr_kernel_gs_base_off}]
+    str x2, [x20, #{frame_kernel_gs_base}]
+    ldr x2, [x18, #{cpu_cr2}]
+    str x2, [x20, #{frame_cr2}]
+    ldrb w2, [x18, #{cpu_cr8}]
+    strb w2, [x20, #{frame_cr8}]
+    ldp x2, x21, [x1, #{fs_verw_gdt_base}]
+    str x2, [x20, #{frame_verw_gdt_base}]
+    str x21, [x20, #{frame_verw_gdt_limit}]
+
+    load_native_flags x3, x2, x21
+
+    ldr x2, ={control_l1_table_addr}
+    str x23, [x2]
+    ldr x2, [x1, #{fs_syscall_hits}]
+    add x2, x2, #1
+    str x2, [x1, #{fs_syscall_hits}]
+    ldr x2, [x18, #{state_systems}]
+    add x2, x2, #1
+    str x2, [x18, #{state_systems}]
+    ldr x2, [x18, #{state_blocks}]
+    add x2, x2, #1
+    str x2, [x18, #{state_blocks}]
+
+    // CPL 3 -> CPL 0: EPD1=1, isb, TTBR1=UPPER_ROOT, TTBR0=sup|asid, isb, EPD1=0 (eret syncs TCR_EL1).
+    ldp x2, x3, [x1, #{fs_ttbr0_cpl0}]
+    ldp x20, x21, [x1, #{fs_tcr_epd1_off}]
+    msr tcr_el1, x21
+    isb
+    msr ttbr1_el1, x3
+    msr ttbr0_el1, x2
+    isb
+    msr tcr_el1, x20
+
+    ldr x0, [x1, #{fs_lstar}]
+    msr elr_el1, x22
+    b .Lfast_eret
+
+.Lfast_sysret:
+    // === FAST 64-BIT SYSRET (CPL 0 -> CPL 3) ===
+    ldr x22, [x1, #{fs_dl1_cpl3}]
+    cbz x22, .Lfast_bail
+    ldr x23, [x1, #{fs_l1_table_cpl3}]
+    cmn x23, #1
+    b.eq .Lfast_bail
+
+    // Direct-mapped (elr, rip) check in sysret_sites[(elr >> 2) & 3].
+    ubfx x2, x21, #2, #2
+    add x3, x1, #{fs_sysret_sites}
+    add x3, x3, x2, lsl #4
+    ldp x2, x3, [x3]
+    cmp x2, x21
+    b.ne .Lfast_bail
+    cmp x3, x0
+    b.ne .Lfast_bail
+
+    // Bail if an unbound x87 64-bit integer needs binding on SYSRET.
+    ldr x2, [x20, #{frame_x87_int_kept_rip}]
+    cmn x2, #1
+    b.eq .Lfast_bail
+
+    // Validate next_rip = RCX (x7): canonical and != stop_at.
+    sbfx x2, x7, #0, #48
+    cmp x2, x7
+    b.ne .Lfast_bail
+    ldr x2, [x1, #{fs_stop_at}]
+    cmp x7, x2
+    b.eq .Lfast_bail
+
+    // new_rflags = (R11 (x15) & 0x3c_7fd7) | 2; bail on TF=1 or (CR0.AM && AC).
+    movz w3, #0x7fd7
+    movk w3, #0x003c, lsl #16
+    and x3, x15, x3
+    orr x3, x3, #2
+    tbnz x3, #8, .Lfast_bail
+    tbz x3, #18, 3f
+    ldr x2, [x1, #{fs_cr0_am}]
+    cbnz x2, .Lfast_bail
+3:
+    // Probe 2-way CPL-3 DL1 at x22 for next_rip = x7.
+    eor x2, x7, x7, lsr #15
+    eor x2, x2, x7, lsr #30
+    bfi x22, x2, #5, #15
+    ldp x2, x21, [x22, #0]
+    cmp x2, x7
+    b.eq 4f
+    ldp x2, x21, [x22, #16]
+    cmp x2, x7
+    b.ne .Lfast_bail
+4:
+    ldr x2, [x1, #{fs_dispatch_miss_va}]
+    cmp x21, x2
+    b.eq .Lfast_bail
+
+    // Commit SYSRET state: bank CPL-0 GS_BASE, KERNEL_GS_BASE, CR8, then zero CPL-0 secrets.
+    ldr x2, [x20, #{frame_gs_base}]
+    str x2, [x18, #{cpu_gs_base}]
+    ldr x2, [x20, #{frame_kernel_gs_base}]
+    ldr x22, ={msrs_va}
+    str x2, [x22, #{msr_kernel_gs_base_off}]
+    ldrb w2, [x20, #{frame_cr8}]
+    str x2, [x18, #{cpu_cr8}]
+    str xzr, [x20, #{frame_kernel_gs_base}]
+    str xzr, [x20, #{frame_cr2}]
+    strb wzr, [x20, #{frame_cr8}]
+    str xzr, [x20, #{frame_verw_gdt_base}]
+    str xzr, [x20, #{frame_verw_gdt_limit}]
+
+    str x3, [x18, #{cpu_rflags}]
+    mov x2, #3
+    str x2, [x18, #{cpu_cpl}]
+    ldr x2, [x1, #{fs_cs_cpl3_lo}]
+    stp x2, xzr, [x18, #{cpu_seg_cs}]
+    ldr x2, [x1, #{fs_ss_cpl3_lo}]
+    stp x2, xzr, [x18, #{cpu_seg_ss}]
+
+    strb wzr, [x20, #({frame_flags} + 8)]
+    ubfx x2, x3, #9, #1
+    strb w2, [x20, #({frame_flags} + 9)]
+    tst x3, #0x400
+    mov w2, #1
+    csinv w2, w2, wzr, eq
+    strb w2, [x20, #({frame_flags} + 10)]
+    ubfx x2, x3, #12, #2
+    strb w2, [x20, #({frame_flags} + 12)]
+    ubfx x2, x3, #14, #1
+    strb w2, [x20, #({frame_flags} + 14)]
+    strb wzr, [x20, #({frame_flags} + 16)]
+    strb wzr, [x20, #({frame_flags} + 17)]
+    ubfx x2, x3, #18, #1
+    strb w2, [x20, #({frame_flags} + 18)]
+    ubfx x2, x3, #19, #1
+    strb w2, [x20, #({frame_flags} + 19)]
+    ubfx x2, x3, #20, #1
+    strb w2, [x20, #({frame_flags} + 20)]
+    ubfx x2, x3, #21, #1
+    strb w2, [x20, #({frame_flags} + 21)]
+    strb wzr, [x20, #({frame_flags} + 22)]
+    strb wzr, [x20, #{frame_irr_any}]
+    strb wzr, [x20, #{frame_watch_armed}]
+
+    load_native_flags x3, x2, x22
+
+    ldr x2, ={control_l1_table_addr}
+    str x23, [x2]
+    ldr x2, [x1, #{fs_sysret_hits}]
+    add x2, x2, #1
+    str x2, [x1, #{fs_sysret_hits}]
+    ldr x2, [x18, #{state_systems}]
+    add x2, x2, #1
+    str x2, [x18, #{state_systems}]
+    ldr x2, [x18, #{state_blocks}]
+    add x2, x2, #1
+    str x2, [x18, #{state_blocks}]
+
+    // CPL 0 -> CPL 3: EPD1=1, isb, TTBR1=USER_UPPER_ROOT, TTBR0=user64|asid, isb, EPD1=0 (eret syncs TCR_EL1).
+    ldp x2, x3, [x1, #{fs_ttbr0_cpl3}]
+    ldp x20, x22, [x1, #{fs_tcr_epd1_off}]
+    msr tcr_el1, x22
+    isb
+    msr ttbr1_el1, x3
+    msr ttbr0_el1, x2
+    isb
+    msr tcr_el1, x20
+
+    mov x0, x7
+    msr elr_el1, x21
+
+.Lfast_eret:
+    ldr x2, ={synced_ptr}
+    ldr x2, [x2]
+    cbz x2, 5f
+    mrs x3, cntvct_el0
+    str x3, [x2]
+5:
+    ldp x22, x23, [sp, #48]
+    ldp x20, x21, [sp, #32]
+    ldp x3, x18, [sp, #16]
+    ldp x1, x2, [sp, #0]
+    add sp, sp, #64
+    eret
+
+.Lfast_bail:
+    ldp x22, x23, [sp, #48]
+    ldp x20, x21, [sp, #32]
+    ldp x3, x18, [sp, #16]
+    ldp x1, x2, [sp, #0]
+    add sp, sp, #64
+    b exception_capture
+.ltorg
 
 // Resumes EL0 from the frame at x0 (x1 = ELR, x2 = SPSR, x3 = alignment checking). The frame is read from, never written to,
 // and it may be the gate's own frame on the exception stack (`miss_fast`, which serves a dispatcher miss from the frame the

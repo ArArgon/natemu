@@ -508,13 +508,14 @@ static void ResetGlobals() {
   fexc_args_read = 0; Extent = 0; fexc_null_segments = 0; fexc_limited_segments = 0; fexc_x87_run = FEXC_RUN_CLOSED; fexc_probe_branches.clear();
   fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_limit_links = false; fexc_region_link_targets.clear(); fexc_region_link_calls.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
   fexc_region_pin_count = 0; std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
+  fexc_exit_flags_live = nullptr;
   fexc_request_arena.release();   // (after the clears above: every table on the arena is empty now)
 }
 
 // One FEX context per configuration (everything fixed at its creation: the Config values set below, the host features, the
 // profile), created at its first request and kept: a context is never torn down (FEX's destructors assume a running emulator
 // thread). A request leaves nothing behind in it (see the compile below), so a kept context compiles exactly as a new one.
-struct Ctx { fextl::unique_ptr<Context::Context> ctx; Core::InternalThreadState* thread = nullptr; Handler handler; Signals signals; Core::CPUState::gdt_segment gdt[32] {}; };
+struct Ctx { fextl::unique_ptr<Context::Context> ctx; Core::InternalThreadState* thread = nullptr; fextl::unique_ptr<Frontend::Decoder> lookahead_decoder; Handler handler; Signals signals; Core::CPUState::gdt_segment gdt[32] {}; };
 
 // Everything a request's arguments decide (ParseArgs, with the Config values), and what follows from them alone (Configure: the
 // host features, the kept context). --serve keeps one per distinct argument list less the --rip value (Serve, perf chunk 20).
@@ -528,7 +529,7 @@ struct Setup {
   std::vector<std::pair<std::string, bool>> overrides;
   std::vector<std::pair<std::string, std::string>> configs;   // --config NAME=VALUE, applied after fexc's own Config::Set calls
   // The gating arguments (shim FexcArg values; Arm sets them for each request).
-  bool sse_gated = false, avx_gated = false, alignment_gated = false, x87_gated = false, wait_gated = false, cpl0 = false, tsc = false, bulk = false, no_bulk_movs = false, no_inline_gather = false, no_inline_maskmov = false, fp_trap_flags = false, string_svc = false, daz = false, ftz = false, accurate = false, push_run = false, sse_pe_set = false, narrow_cmp = false;
+  bool sse_gated = false, avx_gated = false, alignment_gated = false, x87_gated = false, wait_gated = false, cpl0 = false, tsc = false, bulk = false, no_bulk_movs = false, no_inline_gather = false, no_inline_maskmov = false, fp_trap_flags = false, string_svc = false, no_flag_lookahead = false, daz = false, ftz = false, accurate = false, push_run = false, sse_pe_set = false, narrow_cmp = false;
   uint64_t x87_fpcr = 0, simd_unmasked = 0, x87_unmasked = 0, x87_guess = 0;
   uint8_t limited_segments = 0;   // M2 checkpoint C (--fs-limited 1, --gs-limited 2): 32-bit code only
   uint8_t null_segments = 0;   // M2 task 3a (--fs-null 1, --gs-null 2, --ds-null 4, --es-null 8): 32-bit code only
@@ -590,6 +591,7 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
     else if (a == "--no-inline-maskmov") s.no_inline_maskmov = true; // slice1: every VMASKMOV/VPMASKMOV a system cut, as without --bulk
     else if (a == "--fp-trap-flags") s.fp_trap_flags = true;   // slice1 (Fix 2): trap-once sticky FP flag tracking in 32-bit masked fast mode without AFP
     else if (a == "--string-svc") s.string_svc = true; // slice1, tests only: PCMPxSTRx through the resident's `svc #STRING`, not inline
+    else if (a == "--no-flag-lookahead") s.no_flag_lookahead = true; // slice1: disable same-page cross-block flag liveness lookahead
     else if (a == "--bulk") s.bulk = true;             // slice1 (perf chunk 26): not a step, no alignment gating: bulk REP STOS
     else if (a == "--push-run") s.push_run = true;     // (slice1; the host always asks) one RSP alignment check covers aligned stack stores (fexc_hook.h)
     else if (a == "--pe-set") s.sse_pe_set = true;     // slice1: MXCSR.PM == 1 && MXCSR.PE == 1 && !trap_flags_mode
@@ -668,6 +670,7 @@ static int CheckWindow(uint64_t rip, uint64_t bitness, size_t size, bool region 
 // The process-wide state a compile (and a context's creation) reads from `s`: the shim's gating arguments and hooks, the log
 // handlers. Set for every request (ResetGlobals clears the gating arguments).
 static bool ExtAbandon(IR::IRListView& View);   // (below, with the compile attempt)
+static uint32_t LookaheadExitFlags(uint64_t target_rip);   // (below: same-page cross-block flag lookahead)
 static void Arm(const Setup& s) {
   fexc_sse_gated = s.sse_gated; fexc_avx_gated = s.avx_gated; fexc_alignment_gated = s.alignment_gated; fexc_x87_gated = s.x87_gated;
   fexc_cpl0 = s.cpl0; fexc_tsc = s.tsc; fexc_bulk = s.bulk; fexc_no_bulk_movs = s.no_bulk_movs; fexc_no_inline_gather = s.no_inline_gather; fexc_no_inline_maskmov = s.no_inline_maskmov; fexc_fp_trap_flags = s.fp_trap_flags; fexc_string_svc = s.string_svc; fexc_wait_gated = s.wait_gated; fexc_x87_fpcr = s.x87_fpcr; fexc_simd_unmasked = s.simd_unmasked;
@@ -677,6 +680,7 @@ static void Arm(const Setup& s) {
   fexc_push_run = s.push_run && s.slice1; fexc_sse_pe_set = s.sse_pe_set && s.slice1; fexc_narrow_cmp = s.narrow_cmp && s.slice1; fexc_step_unit = s.st.max_insts == 1;
   fexc_compile_hook = Hook;
   fexc_ext_abandon = ExtAbandon;
+  fexc_exit_flags_live = (s.slice1 && s.st.max_insts == 0 && !s.no_flag_lookahead) ? LookaheadExitFlags : nullptr;
   Utils::PoolBufferKeepClaimed = true;   // (one compile thread compiling all the time: FEX's pools keep their buffers)
   fexc_guest_bytes = [](uint64_t a, uint64_t n) -> const uint8_t* { return InWindow(a, n) ? W.bytes + (a - W.base) : nullptr; };
   fexc_dense_pc_table = s.st.dense_pc;
@@ -742,6 +746,7 @@ static int Configure(Setup& s) {   // (Prepare has run for this request)
     kc->ctx->SetSyscallHandler(&kc->handler);
     if (!kc->ctx->InitCore()) { kept.erase(key); return Fail("InitCore failed", 3); }
     kc->thread = kc->ctx->CreateThread();
+    kc->lookahead_decoder = fextl::make_unique<Frontend::Decoder>(kc->thread);
   }
   s.kc = kc;
   return 0;
@@ -842,6 +847,295 @@ static bool Attempt(Context::ContextImpl* impl, Core::InternalThreadState* threa
   return true;
 }
 
+// ---------------------------------------------------------------- Same-page cross-block flag lookahead
+namespace {
+struct FlagLookaheadCtx {
+  Frontend::Decoder* decoder = nullptr;
+  uint64_t page_base = 0;
+  bool bits64 = true;
+  bool has_cuts = false;
+  uint64_t cut_mask[64] {};
+} LookaheadCtx;
+
+inline uint32_t CondReadsFex(uint8_t cc) {
+  switch ((cc >> 1) & 7) {
+  case 0: return FEXC_FLAG_V;
+  case 1: return FEXC_FLAG_C;
+  case 2: return FEXC_FLAG_Z;
+  case 3: return FEXC_FLAG_C | FEXC_FLAG_Z;
+  case 4: return FEXC_FLAG_N;
+  case 5: return FEXC_FLAG_P;
+  case 6: return FEXC_FLAG_N | FEXC_FLAG_V;
+  default: return FEXC_FLAG_Z | FEXC_FLAG_N | FEXC_FLAG_V;
+  }
+}
+} // namespace
+
+static uint32_t LookaheadExitFlags(uint64_t target_rip) {
+  using S = Frontend::Decoder::DecodedBlockStatus;
+  using namespace X86Tables;
+  if (!fexc_slice1 || fexc_step_unit || !LookaheadCtx.decoder || !W.bytes || W.size == 0) {
+    return FEXC_FLAG_ALL;
+  }
+  const uint64_t page_base = LookaheadCtx.page_base;
+  if ((target_rip & ~0xfffULL) != page_base) return FEXC_FLAG_ALL;
+  if (!LookaheadCtx.bits64 && (target_rip >> 32) != 0) return FEXC_FLAG_ALL;
+  if (target_rip < W.base) return FEXC_FLAG_ALL;
+  const uint64_t rel_off = target_rip - W.base;
+  const uint64_t page_rem = 4096ULL - (W.base & 0xfffULL);
+  const uint32_t window_hi = uint32_t(std::min<uint64_t>(W.size, page_rem));
+  if (rel_off >= window_hi) {
+    // Truncated same-page window (e.g. host stop_at / breakpoint limit): record window-size dependence.
+    if (rel_off < page_rem) {
+      Extent = std::max<uint64_t>(Extent, W.size);
+    }
+    return FEXC_FLAG_ALL;
+  }
+
+  // Save/restore Extent and fexc_args_read so conservative FEXC_FLAG_ALL stops neither inflate Extent nor pollute args_read.
+  const uint64_t saved_extent = Extent;
+  const uint32_t saved_args_read = fexc_args_read;
+
+  auto* decoder = LookaheadCtx.decoder;
+  const bool bits64 = LookaheadCtx.bits64;
+  uint32_t off = uint32_t(rel_off);
+  uint32_t read_before_write = 0;
+  uint32_t written = 0;
+  uint64_t max_end = 0;
+  bool hit_trunc_end = false;
+
+  for (int step = 0; step < 16; ++step) {
+    if (off >= window_hi) {
+      if (window_hi < page_rem) hit_trunc_end = true;
+      break;
+    }
+    const uint32_t page_off = uint32_t((W.base + off) - page_base);
+    if (LookaheadCtx.has_cuts && ((LookaheadCtx.cut_mask[page_off >> 6] >> (page_off & 63)) & 1ULL)) break;
+
+    auto res = decoder->DecodeSinglePageOffset(bits64, W.bytes, 0, window_hi, off, W.base);
+    if (res.Status != S::SUCCESS) {
+      if (window_hi < page_rem && (res.Status == S::PARTIAL_DECODE_INST || res.Status == S::NOEXEC_INST)) {
+        hit_trunc_end = true;
+      }
+      break;
+    }
+    const auto& d = res.Inst;
+    if (d.InstSize == 0 || uint64_t(off) + d.InstSize > window_hi) {
+      if (window_hi < page_rem) hit_trunc_end = true;
+      break;
+    }
+    if (LookaheadCtx.has_cuts) {
+      bool cut = false;
+      for (uint32_t b = page_off; b < page_off + d.InstSize; ++b) {
+        if ((LookaheadCtx.cut_mask[b >> 6] >> (b & 63)) & 1ULL) { cut = true; break; }
+      }
+      if (cut) break;
+    }
+
+    const FexcSlice1::Verdict v = FexcSlice1::Classify(d, true);
+    if (v.kind != FexcSlice1::ALLOW || v.x87 != 0 || v.mmx || v.mmreg || v.simd || v.avx) break;
+
+    const uint8_t op = d.OPRaw;
+    const uint8_t map = d.FexcMap;
+    const uint32_t f = d.Flags;
+    const bool has_modrm = (f & DecodeFlags::FLAG_DECODED_MODRM) != 0;
+    const uint8_t mod = (d.ModRM >> 6) & 3;
+    const uint8_t reg = (d.ModRM >> 3) & 7;
+    const bool is_mem = has_modrm && mod != 3;
+
+    if ((f & DecodeFlags::FLAG_LOCK) != 0) break;
+    // Allow only non-faulting register forms (plus LEA / PREFETCH / hint NOPs which do not access memory).
+    const bool is_lea = map == FEXC_MAP_PRIMARY && op == 0x8D;
+    const bool is_nop_prefetch = (map == FEXC_MAP_TWO && (op == 0x0D || (op >= 0x18 && op <= 0x1F))) ||
+                                 (map == FEXC_MAP_TWO_F3 && op == 0x1E) ||
+                                 (map == FEXC_MAP_TWO_66 && (op >= 0x18 && op <= 0x1F));
+    if (is_mem && !is_lea && !is_nop_prefetch) break;
+    if (f & (DecodeFlags::FLAG_REP_PREFIX | DecodeFlags::FLAG_REPNE_PREFIX)) {
+      const bool ok_rep = (map == FEXC_MAP_PRIMARY && op == 0x90 && !(f & DecodeFlags::FLAG_REX_XGPR_B) && !(f & DecodeFlags::FLAG_REPNE_PREFIX)) ||
+                          (map == FEXC_MAP_TWO_F3 && (op == 0x1E || op == 0xB8 || op == 0xBC || op == 0xBD));
+      if (!ok_rep) break;
+    }
+
+    uint32_t reads = 0;
+    uint32_t writes = 0;
+    bool classified = false;
+    bool stop_after_reads = false;
+
+    if (map == FEXC_MAP_PRIMARY) {
+      if (op < 0x40 && (op & 7) < 6) {
+        const uint8_t alu = (op >> 3) & 7;
+        reads = (alu == 2 || alu == 3) ? FEXC_FLAG_C : 0;
+        writes = FEXC_FLAG_ALL;
+        classified = true;
+      } else if (!bits64 && op >= 0x40 && op <= 0x4F) {
+        writes = FEXC_FLAG_ALL & ~FEXC_FLAG_C;
+        classified = true;
+      } else if (op == 0x63 || (op >= 0x86 && op <= 0x8B) || op == 0x8D || (op >= 0x90 && op <= 0x99) ||
+                 (op >= 0xB0 && op <= 0xBF) || ((op == 0xC6 || op == 0xC7) && reg == 0) || op == 0xFC || op == 0xFD || op == 0xF5) {
+        classified = true;
+      } else if (op == 0x69 || op == 0x6B) {
+        writes = FEXC_FLAG_C | FEXC_FLAG_V;
+        classified = true;
+      } else if (op >= 0x70 && op <= 0x7F) {
+        reads = CondReadsFex(op & 15);
+        classified = true;
+        stop_after_reads = true;
+      } else if (op == 0x80 || op == 0x81 || op == 0x83 || (!bits64 && op == 0x82)) {
+        reads = (reg == 2 || reg == 3) ? FEXC_FLAG_C : 0;
+        writes = FEXC_FLAG_ALL;
+        classified = true;
+      } else if (op == 0x84 || op == 0x85 || op == 0xA8 || op == 0xA9) {
+        writes = FEXC_FLAG_ALL;
+        classified = true;
+      } else if (op == 0x9E) {
+        writes = FEXC_FLAG_ALL & ~FEXC_FLAG_V;
+        classified = true;
+      } else if (op == 0x9F) {
+        reads = FEXC_FLAG_ALL & ~FEXC_FLAG_V;
+        classified = true;
+      } else if (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1) {
+        const bool is_byte = (op & 1) == 0;
+        const bool is_w64 = !is_byte && (f & DecodeFlags::FLAG_REX_WIDENING) != 0;
+        const bool is_w16 = !is_byte && !is_w64 && (f & DecodeFlags::FLAG_OPERAND_SIZE) != 0;
+        const uint32_t mask = is_w64 ? 63u : 31u;
+        const uint32_t count = (op >= 0xD0) ? 1u : (uint32_t(W.bytes[off + d.InstSize - 1]) & mask);
+        if (count != 0) {
+          if (reg < 2) {
+            // ROL, ROR: 8/16-bit zero effective count leaves CF/OF unchanged; OF is undefined for count > 1.
+            const uint32_t eff = is_byte ? (count % 8u) : is_w16 ? (count % 16u) : count;
+            if (eff != 0) {
+              writes = (count == 1u) ? (FEXC_FLAG_C | FEXC_FLAG_V) : FEXC_FLAG_C;
+            }
+          } else if (reg < 4) {
+            // RCL, RCR: 8/16-bit zero effective count (% 9 / % 17) leaves CF/OF unchanged; OF is undefined for count > 1.
+            const uint32_t eff = is_byte ? (count % 9u) : is_w16 ? (count % 17u) : count;
+            if (eff != 0) {
+              reads = FEXC_FLAG_C;
+              writes = (count == 1u) ? (FEXC_FLAG_C | FEXC_FLAG_V) : FEXC_FLAG_C;
+            }
+          } else {
+            writes = FEXC_FLAG_ALL;
+          }
+        }
+        classified = true;
+      } else if (op == 0xD2 || op == 0xD3) {
+        reads = (reg == 2 || reg == 3) ? FEXC_FLAG_C : 0;
+        classified = true;
+      } else if (op == 0xE0 || op == 0xE1) {
+        reads = FEXC_FLAG_Z;
+        classified = true;
+        stop_after_reads = true;
+      } else if (op == 0xE2 || op == 0xE3) {
+        classified = true;
+        stop_after_reads = true;
+      } else if ((op == 0xEB || op == 0xE9) && !(f & DecodeFlags::FLAG_OPERAND_SIZE)) {
+        int64_t rel = 0;
+        if (op == 0xEB && d.InstSize >= 2) {
+          rel = int8_t(W.bytes[off + d.InstSize - 1]);
+        } else if (op == 0xE9 && d.InstSize >= 5) {
+          int32_t rel32 = 0;
+          std::memcpy(&rel32, W.bytes + off + d.InstSize - 4, 4);
+          rel = rel32;
+        } else {
+          break;
+        }
+        max_end = std::max<uint64_t>(max_end, uint64_t(off) + d.InstSize);
+        const int64_t next_off = int64_t(off) + d.InstSize + rel;
+        if (next_off >= 0 && uint64_t(next_off) < window_hi) {
+          off = uint32_t(next_off);
+          continue;
+        }
+        break;
+      } else if (op == 0xF6 || op == 0xF7) {
+        if (reg == 0 || reg == 1 || reg == 3) {
+          writes = FEXC_FLAG_ALL;
+          classified = true;
+        } else if (reg == 2) {
+          classified = true;
+        } else if (reg == 4 || reg == 5) {
+          writes = FEXC_FLAG_C | FEXC_FLAG_V;
+          classified = true;
+        }
+      } else if (op == 0xF8 || op == 0xF9) {
+        writes = FEXC_FLAG_C;
+        classified = true;
+      } else if ((op == 0xFE || op == 0xFF) && reg <= 1) {
+        writes = FEXC_FLAG_ALL & ~FEXC_FLAG_C;
+        classified = true;
+      }
+    } else if (map == FEXC_MAP_TWO) {
+      if (op == 0x0D || (op >= 0x18 && op <= 0x1F) || op == 0xB6 || op == 0xB7 || op == 0xBE || op == 0xBF || (op >= 0xC8 && op <= 0xCF)) {
+        classified = true;
+      } else if ((op >= 0x40 && op <= 0x4F) || (op >= 0x90 && op <= 0x9F)) {
+        reads = CondReadsFex(op & 15);
+        classified = true;
+      } else if (op >= 0x80 && op <= 0x8F) {
+        reads = CondReadsFex(op & 15);
+        classified = true;
+        stop_after_reads = true;
+      } else if (op == 0xA3 || op == 0xAB || op == 0xB3 || op == 0xBB || (op == 0xBA && reg >= 4)) {
+        writes = FEXC_FLAG_C;
+        classified = true;
+      } else if (op == 0xAF) {
+        writes = FEXC_FLAG_C | FEXC_FLAG_V;
+        classified = true;
+      } else if (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1) {
+        writes = FEXC_FLAG_ALL;
+        classified = true;
+      } else if (op == 0xBC || op == 0xBD) {
+        writes = FEXC_FLAG_Z;
+        classified = true;
+      }
+    } else if (map == FEXC_MAP_TWO_F3) {
+      if (op == 0x1E) {
+        classified = true;
+      } else if (op == 0xB8) {
+        writes = FEXC_FLAG_ALL;
+        classified = true;
+      } else if (op == 0xBC || op == 0xBD) {
+        writes = FEXC_FLAG_Z | FEXC_FLAG_C;
+        classified = true;
+      }
+    } else if (map == FEXC_MAP_TWO_66) {
+      if ((op >= 0x18 && op <= 0x1F) || op == 0xB6 || op == 0xBE) {
+        classified = true;
+      } else if (op >= 0x40 && op <= 0x4F) {
+        reads = CondReadsFex(op & 15);
+        classified = true;
+      } else if (op == 0xA3 || op == 0xAB || op == 0xB3 || op == 0xBB || (op == 0xBA && reg >= 4)) {
+        writes = FEXC_FLAG_C;
+        classified = true;
+      } else if (op == 0xAF) {
+        writes = FEXC_FLAG_C | FEXC_FLAG_V;
+        classified = true;
+      } else if (op == 0xB1 || op == 0xC1) {
+        writes = FEXC_FLAG_ALL;
+        classified = true;
+      } else if (op == 0xBC || op == 0xBD) {
+        writes = FEXC_FLAG_Z;
+        classified = true;
+      }
+    }
+
+    if (!classified) break;
+    max_end = std::max<uint64_t>(max_end, uint64_t(off) + d.InstSize);
+    read_before_write |= reads & ~written;
+    written |= writes;
+    if (written == FEXC_FLAG_ALL || stop_after_reads) break;
+    off += d.InstSize;
+  }
+
+  const uint32_t result = read_before_write | (FEXC_FLAG_ALL & ~written);
+  Extent = saved_extent;
+  fexc_args_read = saved_args_read;
+  if (hit_trunc_end) {
+    Extent = std::max<uint64_t>(Extent, W.size);
+  } else if (result != FEXC_FLAG_ALL) {
+    Extent = std::max(Extent, max_end);
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------- Stage 2 Variant C region discovery & stop bound
 namespace {
 constexpr uint32_t kRegionNoOff = 0xFFFFFFFFu;
@@ -931,14 +1225,15 @@ static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint6
     out.cut_why = "string_svc";
     return out;
   }
-  // Cut LOCK and implicitly-atomic memory operations; plain (non-LOCK) memory RMWs stay inside Variant C regions.
-  if ((f & DecodeFlags::FLAG_LOCK) != 0) { out.cut_why = "lock"; return out; }
-  if (map == FEXC_MAP_PRIMARY && (op == 0x86 || op == 0x87) && is_mem) { out.cut_why = "rmw_lock"; return out; }
-  if (map == FEXC_MAP_TWO && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1 || op == 0xC7) && is_mem) { out.cut_why = "rmw_lock"; return out; }
-  // Cut string / REP operations.
+  // Cut LOCK NEG (FexcLockNeg emits a literal self-exit on lost CAS race); all other LOCK LSE atomics,
+  // memory XCHG, CMPXCHG, XADD, and CMPXCHG8B/16B lower to straight-line single LSE instructions admitted in Variant C.
+  if ((f & DecodeFlags::FLAG_LOCK) != 0 && map == FEXC_MAP_PRIMARY && (op == 0xF6 || op == 0xF7) && reg == 3) {
+    out.cut_why = "lock_neg";
+    return out;
+  }
+  // Cut string / REP operations (multi-iteration loops).
   if (map == FEXC_MAP_PRIMARY && ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF))) { out.cut_why = "rep_string"; return out; }
-  // Cut helper-based 64-bit DIV / IDIV.
-  if (map == FEXC_MAP_PRIMARY && op == 0xF7 && (reg == 6 || reg == 7) && rex_w) { out.cut_why = "helper_div"; return out; }
+  // 64-bit DIV / IDIV is admitted in Variant C regions (`verify_region` and `divisions()` validate inline + svc #DIV_U/S).
   // Cut ENTER (SYSTEM anyway); CALL [mem], PUSH [mem], POP [mem] are admitted in Variant C regions.
   if (map == FEXC_MAP_PRIMARY && op == 0xC8) {
     out.cut_why = "multi_access";
@@ -2098,6 +2393,17 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
   }
   uint32_t region_lo = 0, region_hi = 0, region_max_words = 0;
   std::string region_decline;
+  LookaheadCtx = {};
+  LookaheadCtx.decoder = kc->lookahead_decoder.get();
+  LookaheadCtx.page_base = rip & ~0xfffULL;
+  LookaheadCtx.bits64 = bitness == 64;
+  if (!s.region_cuts.empty()) {
+    LookaheadCtx.has_cuts = true;
+    for (uint32_t c : s.region_cuts) {
+      if (c < 4096) LookaheadCtx.cut_mask[c >> 6] |= 1ULL << (c & 63);
+    }
+  }
+  struct LookaheadGuard { ~LookaheadGuard() { LookaheadCtx = {}; } } lookahead_guard;
   if (st.region) {
     auto* impl = static_cast<Context::ContextImpl*>(kc->ctx.get());
     for (int core_attempt = 0; core_attempt < 2; ++core_attempt) {

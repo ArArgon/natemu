@@ -250,6 +250,15 @@ Each one is known and kept; the code or test named pins it. The floating-point l
   Case `fs-generic-flat-limit-offset-overrun-deviation` (`tests/smp/compat_limits.py`).
 - **CR0.NE = 0** (x87 external-error mode): a pending x87 exception stops the VM (`unsupported_ferr`); the board wires
   no FERR#/IGNNE#. `tests/faults/run_i5c.py`.
+- **Async-IRQ `RFLAGS` snapshot at block boundaries** (same-page cross-block flag lookahead; owner, December 28, 2026:
+  *"prefer \"debug.translation.flag_lookahead\". note it in the deviation"*):
+  both Tier-0 (`crates/abi/src/tier0/liveness.rs`) and `fexc` (`LookaheadExitFlags` in `tools/fexc/fexc.cpp`) look up to
+  16 instructions ahead on the same 4 KiB page and elide flag updates provably overwritten before any read or faulting
+  site. Synchronous faults, `INT3`, `TF=1`, `stop_at`, and normal execution after `iretq` are unaffected (the
+  resumed block overwrites the elided flags before reading them; Tier-0 also disables lookahead whenever any `DR7`
+  breakpoint is enabled), but an asynchronous IRQ/signal handler (or a `DR7` breakpoint landing inside a `fexc`
+  same-page lookahead window) inspecting `pt_regs->flags` at a block boundary may observe stale values in those dead
+  arithmetic flags. Disable with `--set debug.translation.flag_lookahead=false`.
 
 ## The CPU natemu presents
 

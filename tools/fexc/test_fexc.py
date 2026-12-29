@@ -443,9 +443,7 @@ class FexcRegionVariantC(unittest.TestCase):
             ('x87', bytes.fromhex('d9e8dec1c3'), [], 'root_cut:x87'),
             ('mmx', bytes.fromhex('0f77c3'), [], 'root_cut:mmx'),
             ('evex_root', bytes.fromhex('62f17c4858c1c3'), [], 'root_cut:decoder_error'),
-            ('lock_add_root', bytes.fromhex('f0480107c3'), [], 'root_cut:lock'),
-            ('xchg_mem_root', bytes.fromhex('488707c3'), [], 'root_cut:rmw_lock'),
-            ('cmpxchg_mem_root', bytes.fromhex('480fb107c3'), [], 'root_cut:rmw_lock'),
+            ('lock_neg_root', bytes.fromhex('f048f71fc3'), [], 'root_cut:lock_neg'),
             ('sti_cpl0', bytes.fromhex('fb4883c001ebfbc3'), ['--cpl0'], 'root_cut:system'),
             ('verw_cpl0', bytes.fromhex('0f00284883c001ebf9c3'), ['--cpl0'], 'root_cut:system'),
             ('mov_cr8_cpl0', bytes.fromhex('440f22c04883c001ebf8c3'), ['--cpl0'], 'root_cut:system'),
@@ -811,10 +809,10 @@ class FexcRegionVariantC(unittest.TestCase):
         blk_call_off = blk_cut_off + 9
         c = bytes.fromhex('4883fb05') + jcc32(0x84, base + p + 4, base + blk_call_off)
         page[p:p + len(c)] = c; p += len(c)
-        # blk_cut (tier 4): add rdx, 1 (4 B); lock add [rdi], rax (4 B, cut!); ret (1 B)
+        # blk_cut (tier 4): add rdx, 1 (4 B); lock neg qword [rdi] (4 B, cut!); ret (1 B)
         assert p == blk_cut_off
         cut_rip = base + p + 4
-        c = bytes.fromhex('4883c201' + 'f0480107' + 'c3')
+        c = bytes.fromhex('4883c201' + 'f048f71f' + 'c3')
         page[p:p + len(c)] = c; p += len(c)
         # blk_call (tier 3): call 0x10a000
         assert p == blk_call_off
@@ -861,7 +859,7 @@ class FexcRegionVariantC(unittest.TestCase):
             page2[p:p + len(c)] = c; p += len(c)
         c = bytes.fromhex('4883e901') + b'\x75' + bytes([(0 - (p + 6)) & 0xff])
         page2[p:p + len(c)] = c; p += len(c)
-        page2[p:p + 5] = bytes.fromhex('f0480107c3')  # cut at lock add
+        page2[p:p + 5] = bytes.fromhex('f048f71fc3')  # cut at lock neg
         for idx, co in enumerate(call_offs):
             page2[co:co + 5] = call32(base + co, 0x102000 + idx * 0x100)
         d2, rc2, obj2 = run_region_bytes(bytes(page2), base)
@@ -875,34 +873,118 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertEqual(len(x0_relocs2), 10)
         self.assertEqual(len(disp_relocs2), 1)
 
-    def test_region_plain_rmw_allowed_and_lock_still_cut(self):
+    def test_region_plain_rmw_allowed_and_lock_neg_still_cut(self):
         # Plain non-LOCK memory RMWs (`add [rdi], rax; inc dword [rsi]; xor [rdx], rbx`) stay inside the region,
-        # while a non-root `lock add [rdi], rax` or `xchg [rdi], rax` is cleanly cut to an external literal exit.
+        # while a non-root `lock neg qword [rdi]` is cleanly cut to an external literal exit.
         # 0x00: add [rdi], rax (48 01 07)
         # 0x03: inc dword [rsi] (ff 06)
         # 0x05: xor [rdx], rbx (48 31 1a)
         # 0x08: test r8, r8 (4d 85 c0)
-        # 0x0b: je 0x13 (74 06) -> non-root lock add
+        # 0x0b: je 0x13 (74 06) -> non-root lock neg
         # 0x0d: sub rcx, 1 (48 83 e9 01)
         # 0x11: jne 0x00 (75 ed)
-        # 0x13: lock add [rdi], rax (f0 48 01 07) -> cut!
+        # 0x13: lock neg qword [rdi] (f0 48 f7 1f) -> cut!
         # 0x17: ret (c3)
-        code = bytes.fromhex('480107ff0648311a4d85c074064883e90175edf0480107c3')
+        code = bytes.fromhex('480107ff0648311a4d85c074064883e90175edf048f71fc3')
         d, rc, obj = run_region_bytes(code, 0x100000)
         self.assertEqual(rc, 0, d)
         self.assertIsNotNone(obj)
         goffs = {i['offset'] for i in d['guest']['instructions']}
         self.assertTrue({0x00, 0x03, 0x05}.issubset(goffs), f'plain RMWs must stay inside region; got {goffs}')
-        self.assertNotIn(0x13, goffs, 'non-root lock add must be cut')
+        self.assertNotIn(0x13, goffs, 'non-root lock neg must be cut')
         # Verify the cut target 0x100013 appears as an external literal exit.
         link_targets = {int(r['guest_rip'], 16) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0}
         self.assertIn(0x100013, link_targets)
 
-        # Also check non-root `xchg [rdi], rax` (48 87 07) is cut:
-        code_xchg = bytes.fromhex('4801074d85c074064883e90175f2488707c3')
-        dx, rcx, _ = run_region_bytes(code_xchg, 0x100000)
-        self.assertEqual(rcx, 0, dx)
-        self.assertNotIn(0x0e, {i['offset'] for i in dx['guest']['instructions']})
+    def test_region_div64_lse_atomics_and_general_reg_align(self):
+        # 1. 64-bit `div rcx` and `idiv rcx` loops compile cleanly as Variant C regions.
+        #    0x00: mov rax, rbx (48 89 d8); xor edx, edx (31 d2); div rcx (48 f7 f1);
+        #          test rdx, rdx (48 85 d2); je 0x14 (74 08); add rcx, 1 (48 83 c1 01); jmp 0x00 (eb ec);
+        #    0x14: ret (c3)
+        div_loop = bytes.fromhex('4889d831d248f7f14885d274064883c101ebedc3')
+        d_div, rc_div, obj_div = run_region_bytes(div_loop, 0x100000, '--push-run')
+        self.assertEqual((rc_div, d_div.get('status')), (0, 'ok'), d_div)
+        self.assertIsNotNone(obj_div)
+        self.assertIn(0x05, {i['offset'] for i in d_div['guest']['instructions']})
+        self.assertTrue(any(s['kind'] == 'divide' and s['guest_offset'] == 0x05 for s in d_div['sites']), d_div['sites'])
+
+        #    0x00: mov rax, rbx (48 89 d8); cqo (48 99); idiv rcx (48 f7 f9);
+        #          test rdx, rdx (48 85 d2); je 0x14 (74 06); add rcx, 1 (48 83 c1 01); jmp 0x00 (eb ed);
+        #    0x14: ret (c3)
+        idiv_loop = bytes.fromhex('4889d8489948f7f94885d274064883c101ebedc3')
+        d_idiv, rc_idiv, obj_idiv = run_region_bytes(idiv_loop, 0x100000, '--push-run')
+        self.assertEqual((rc_idiv, d_idiv.get('status')), (0, 'ok'), d_idiv)
+        self.assertIsNotNone(obj_idiv)
+        self.assertIn(0x05, {i['offset'] for i in d_idiv['guest']['instructions']})
+        self.assertTrue(any(s['kind'] == 'divide' and s['guest_offset'] == 0x05 for s in d_idiv['sites']), d_idiv['sites'])
+
+        # 2. LSE atomics (`lock add qword [rdi], rax`, `xchg [rdi], rax`, `lock cmpxchg [rdi], rdx`) stay inside Variant C regions.
+        #    0x00: lock add [rdi], rax (f0 48 01 07)
+        #    0x04: xchg [rdi], rax     (48 87 07)
+        #    0x07: lock cmpxchg [rdi], rdx (f0 48 0f b1 17)
+        #    0x0c: sub rcx, 1          (48 83 e9 01)
+        #    0x10: jne 0x00            (75 ee)
+        #    0x12: ret                 (c3)
+        atomic_loop = bytes.fromhex('f0480107488707f0480fb1174883e90175eec3')
+        d_at, rc_at, obj_at = run_region_bytes(atomic_loop, 0x100000, '--push-run')
+        self.assertEqual((rc_at, d_at.get('status')), (0, 'ok'), d_at)
+        self.assertIsNotNone(obj_at)
+        at_goffs = {i['offset'] for i in d_at['guest']['instructions']}
+        self.assertTrue({0x00, 0x04, 0x07}.issubset(at_goffs), f'LSE atomics must stay inside region; got {at_goffs}')
+
+        # 3. General-register multi-store loop (`mov [r9], rdx; mov [r9+8], rdx; mov [r9+16], rdx; add r9, 24; sub rcx, 1; jne 0; ret`)
+        #    emits 1 same-page range check (`add x0, x13, #23; eor x0, x0, x13; tbnz w0, #12` -> STACK stub with imm=24)
+        #    instead of 3 SPLIT checks (0 stack_traps even on unaligned pointers!).
+        #    0x00: mov [r9], rdx     (49 89 11)
+        #    0x03: mov [r9+8], rdx   (49 89 51 08)
+        #    0x07: mov [r9+16], rdx  (49 89 51 10)
+        #    0x0b: add r9, 24        (49 83 c1 18)
+        #    0x0f: sub rcx, 1        (48 83 e9 01)
+        #    0x13: jne 0x00          (75 eb)
+        #    0x15: ret               (c3)
+        store_loop = bytes.fromhex('49891149895108498951104983c1184883e90175ebc3')
+        d_st, rc_st, obj_st = run_region_bytes(store_loop, 0x100000, '--push-run')
+        self.assertEqual((rc_st, d_st.get('status')), (0, 'ok'), d_st)
+        self.assertIsNotNone(obj_st)
+        stack_sites = [s for s in d_st['sites'] if s['kind'] == 'stack']
+        split_sites = [s for s in d_st['sites'] if s['kind'] == 'split']
+        self.assertEqual(len(stack_sites), 1, f'expected 1 same-page range check on r9, got {stack_sites}')
+        self.assertEqual((stack_sites[0]['base_reg'], stack_sites[0]['imm']), (13, 24), stack_sites[0])
+        self.assertEqual(split_sites, [], f'expected 0 SPLIT checks after r9 range coalescing, got {split_sites}')
+        # Verify 2-insn EL0 cold alignment filter (`and x0, x13, #7; cbz x0, resume`) immediately before `brk #10`.
+        w_st = words_in(d_st['code']['hex'], d_st['code']['layout']['code_region_end'])
+        brk_idx = stack_sites[0]['native_offset'] // 4
+        self.assertEqual(w_st[brk_idx - 2], 0x92400800 | (13 << 5), 'expected cold `and x0, x13, #7`')
+        self.assertEqual(w_st[brk_idx - 1] & 0xff00001f, 0xb4000000, 'expected cold `cbz x0, resume`')
+
+        # 4. End-to-end Variant C `lock cmpxchg16b` (`caspal`) + RDX range check:
+        #    the 2 stores before `cmpxchg16b` coalesce into 1 range check (`imm=16`), then `caspal` kills
+        #    `FexcPageSpan[5]` (RDX) so the single store after `cmpxchg16b` gets its own `SPLIT` check!
+        #    0x00: mov [rdx], rsi          (48 89 32)
+        #    0x03: mov [rdx+8], rsi        (48 89 72 08)
+        #    0x07: lock cmpxchg16b [rdi]   (f0 48 0f c7 0f)
+        #    0x0c: mov [rdx], rsi          (48 89 32)
+        #    0x0f: sub rcx, 1              (48 83 e9 01)
+        #    0x13: jne 0x00                (75 eb)
+        #    0x15: ret                     (c3)
+        casp_loop = bytes.fromhex('48893248897208f0480fc70f4889324883e90175ebc3')
+        d_cp, rc_cp, obj_cp = run_region_bytes(casp_loop, 0x100000, '--push-run')
+        self.assertEqual((rc_cp, d_cp.get('status')), (0, 'ok'), d_cp)
+        self.assertIsNotNone(obj_cp)
+        cp_stacks = [s for s in d_cp['sites'] if s['kind'] == 'stack']
+        cp_splits = [s for s in d_cp['sites'] if s['kind'] == 'split']
+        self.assertEqual(len(cp_stacks), 1, f'expected 1 range check before cmpxchg16b; got {cp_stacks}')
+        self.assertEqual((cp_stacks[0]['base_reg'], cp_stacks[0]['imm']), (5, 16), cp_stacks[0])
+        self.assertEqual(len(cp_splits), 1, f'cmpxchg16b must kill RDX range span, requiring SPLIT after; got {cp_splits}')
+
+        # 5. Single-store non-RSP region loop stays SPLIT (range coalescing requires >=2 stores on the same base).
+        #    0x00: mov [r9], rdx (49 89 11); add r9, 8 (49 83 c1 08); sub rcx, 1 (48 83 e9 01); jne 0 (75 f3); ret (c3)
+        one_store_loop = bytes.fromhex('4989114983c1084883e90175f3c3')
+        d_one, rc_one, obj_one = run_region_bytes(one_store_loop, 0x100000, '--push-run')
+        self.assertEqual((rc_one, d_one.get('status')), (0, 'ok'), d_one)
+        self.assertIsNotNone(obj_one)
+        self.assertEqual([s for s in d_one['sites'] if s['kind'] == 'stack'], [])
+        self.assertEqual(len([s for s in d_one['sites'] if s['kind'] == 'split']), 1)
 
     def test_region_non_root_evex_cuts(self):
         # Loop with both branch-to-EVEX (0x14) and fallthrough-to-EVEX (0x1a): both must cleanly cut to external exits.
@@ -957,6 +1039,57 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertIsNotNone(obj2)
         self.assertGreaterEqual(len(d2['region']['stops']), 1)
         self.assertLessEqual(d2['region']['max_words_to_stop'], 256)
+
+    def test_same_page_exit_flag_lookahead(self):
+        # Same-page cross-block flag lookahead drops dead flags at external literal exits while preserving
+        # all 6 architectural flags before faulting memory ops, flag readers, off-window exits, and step units.
+        def compile_slice1(hexs, *extra):
+            d, rc = run(hexs, 0x100000, 64, '--profile', 'slice1', *extra)
+            self.assertEqual(rc, 0, d)
+            end = d['code']['layout']['code_region_end']
+            return words_in(d['code']['hex'], end)
+
+        # add rax, rcx; jmp +0 -> xor eax, eax (dead flags) vs mov rdx, [rdi] (faulting load) vs end-of-window
+        w_dead = compile_slice1('4801c8eb0031c0')
+        w_fault = compile_slice1('4801c8eb00488b17')
+        w_end = compile_slice1('4801c8eb00')
+        w_adc = compile_slice1('4801c8eb004811da')
+        self.assertEqual(w_fault, w_end, 'faulting memory load target must preserve identical full flags')
+        self.assertLess(len(w_dead), len(w_fault), 'dead-flag target should drop flag computation')
+        self.assertLess(len(w_adc), len(w_fault), 'adc target keeps CF/cfinv but drops PF/AF')
+        self.assertIn(0xd500401f, w_adc, 'adc target must preserve cfinv for CF')
+        self.assertNotIn(0xd500401f, w_dead, 'dead-flag target must drop cfinv')
+
+        # Step unit (--max-insts 1), capped blocks (--max-insts 2), and --no-flag-lookahead must keep full flags.
+        w_step = compile_slice1('4801c831c0', '--max-insts', '1')
+        self.assertIn(0xd500401f, w_step)
+        w_cap2 = compile_slice1('4801c8eb0031c0', '--max-insts', '2')
+        self.assertEqual(w_cap2, w_end, '--max-insts > 0 must disable cross-block flag lookahead')
+        w_no_la = compile_slice1('4801c8eb0031c0', '--no-flag-lookahead')
+        self.assertEqual(w_no_la, w_end, '--no-flag-lookahead must disable cross-block flag lookahead')
+
+        # 8/16-bit rotate with zero effective count leaves CF/OF unchanged before faulting load!
+        # stc; jmp +0 -> rol al, 8; mov rdx, [rdi]  vs  rcl al, 9; mov rdx, [rdi]  vs  end-of-window
+        w_stc_end = compile_slice1('f9eb00')
+        w_stc_rol8 = compile_slice1('f9eb00c0c008488b17')
+        w_stc_rcl9 = compile_slice1('f9eb00c0d009488b17')
+        w_stc_rol16 = compile_slice1('f9eb0066c1c010488b17')
+        w_stc_rcr17 = compile_slice1('f9eb0066c1d811488b17')
+        w_stc_rol1 = compile_slice1('f9eb00d0c0488b17')
+        self.assertEqual(w_stc_rol8, w_stc_end, 'rol al, 8 has zero effective count: CF must stay live!')
+        self.assertEqual(w_stc_rcl9, w_stc_end, 'rcl al, 9 has zero effective count: CF must stay live!')
+        self.assertEqual(w_stc_rol16, w_stc_end, 'rol ax, 16 has zero effective count: CF must stay live!')
+        self.assertEqual(w_stc_rcr17, w_stc_end, 'rcr ax, 17 has zero effective count: CF must stay live!')
+        self.assertLess(len(w_stc_rol1), len(w_stc_end), 'rol al, 1 writes CF so stc before jmp is dead')
+
+        # test eax, eax; jz +2; xor ecx, ecx; xor eax, eax -> folds to single cbz w4!
+        w_cbz = compile_slice1('85c0740231c931c0')
+        self.assertTrue(any((ins & 0x7f00001f) == 0x34000004 for ins in w_cbz),
+                        f'expected folded cbz w4 when both exits kill flags: {[hex(x) for x in w_cbz]}')
+        # Faulting fallthrough prevents cbz fold and matches off-window codegen.
+        w_nocbz = compile_slice1('85c07403488b1731c0')
+        w_test_end = compile_slice1('85c07403')
+        self.assertEqual(w_nocbz, w_test_end)
 
 
 if __name__ == '__main__':

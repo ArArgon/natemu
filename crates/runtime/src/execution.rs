@@ -202,6 +202,7 @@ pub unsafe fn start() -> ! {
     tables::init_ram_ipa();
     // PCID stage 2: the launch's shadow slots (the host's `debug.pcid.slots`), everything reset.
     tables::init_slots(cache::control().pcid_slots as usize);
+    cache::fast_sys_invalidate_all();
     {
         let c = cache::control();
         if c.pcid_list_max != 0 || c.pcid_subpool != 0 {
@@ -409,8 +410,8 @@ unsafe fn find_from(
             let armed = s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().next().is_some();
             let rearmed = armed && cache::control().bp_armed == 0;
             cache::set_armed(armed);
-            // (New limits with no direct link made yet under the old ones need no flush: the first run's own.)
-            if (cache::publish_limits(s.stop_at) && cache::direct_links_made()) || rearmed {
+            // (New limits with no blocks or direct links placed yet under the old ones need no flush: the first run's own.)
+            if (cache::publish_limits(s.stop_at) && (cache::direct_links_made() || cache::has_blocks())) || rearmed {
                 cache::control().reset_cause = area::unified::RESET_BREAKPOINT as u64 + 1;
                 flush(s);
             }
@@ -1179,7 +1180,6 @@ unsafe fn try_tier0_step(s: &mut State, walks: &mut WalkCache) -> Option<&'stati
         bits32,
         seg_null: if bits32 { ((context >> 5) & 0xf) as u8 } else { 0 },
         seg_limited: if bits32 { ((context >> 34) & 0x3) as u8 } else { 0 },
-        string_helper_ok: false,
         max_insns: 1,
         ..natemu_abi::tier0::EmitConfig::default()
     };
@@ -2105,6 +2105,8 @@ unsafe fn try_frame_sys(
     first_pages: u64,
     ran_id: Option<u32>,
     generation: u64,
+    svc_elr: Option<u64>,
+    ran_tail: bool,
 ) -> FrameSysResult {
     if cfg!(feature = "io-test-hooks")
         || (cache::control().stop_test | cache::control().store_test) != 0
@@ -2114,6 +2116,12 @@ unsafe fn try_frame_sys(
     }
     let context = s.cpu.code_context();
     let compat = s.cpu.seg[SREG_CS].attributes & ATTR_L == 0;
+    let entry_rip = rip;
+    let entry_cpl = s.cpu.cpl;
+    let entry_i = cache::system_of(first);
+    let entry_global = svc_elr.is_some()
+        && matches!(entry_i.kind, system::SYSCALL | system::SYSRET)
+        && cache::sys_current_is_global(entry_rip, context, generation);
     let mut committed = false;
     let mut cur = (first, first_pages);
     for step_idx in 0..2 {
@@ -2463,6 +2471,7 @@ unsafe fn try_frame_sys(
             }
         }
         if recheck_context && s.cpu.code_context() != context {
+            cache::control().fast_sys.armed = 0;
             return FrameSysResult::Fallback(rip);
         }
         if force_fallback {
@@ -2515,6 +2524,46 @@ unsafe fn try_frame_sys(
         s.stale_links += 1;
     }
     let (target_entry, ac) = prepare_fast_enter(s, target, used_hits, true);
+    if let Some(elr) = svc_elr
+        && !ran_tail
+    {
+        if entry_i.kind == system::SYSCALL
+            && entry_i.length == 2
+            && entry_cpl == 3
+            && target.spec == 0
+        {
+            let target_global = cache::l1_current_with_global(rip, target_context).is_some_and(|(_, g)| g);
+            let fs = &mut cache::control().fast_sys;
+            if fs.syscall_context != context {
+                fs.syscall_sites = [[0; 2]; area::FAST_SYSCALL_SLOTS];
+                fs.syscall_context = context;
+            }
+            let slot = ((elr >> 2) as usize) & (area::FAST_SYSCALL_SLOTS - 1);
+            fs.syscall_sites[slot] = [elr, entry_rip];
+            fs.lstar_entry = target_entry;
+            fs.lstar = rip;
+            fs.lstar_context = target_context;
+            fs.lstar_global = u64::from(target_global);
+            fs.armed = 0;
+            refresh_fast_sys(s);
+        } else if entry_i.kind == system::SYSRET && entry_i.size == 8 && entry_cpl == 0 {
+            let fs = &mut cache::control().fast_sys;
+            if fs.sysret_context != context {
+                fs.sysret_sites = [[0; 2]; area::FAST_SYSRET_SLOTS];
+                fs.sysret_global_mask = 0;
+                fs.sysret_context = context;
+            }
+            let slot = ((elr >> 2) as usize) & (area::FAST_SYSRET_SLOTS - 1);
+            fs.sysret_sites[slot] = [elr, entry_rip];
+            if entry_global {
+                fs.sysret_global_mask |= 1u64 << slot;
+            } else {
+                fs.sysret_global_mask &= !(1u64 << slot);
+            }
+            fs.armed = 0;
+            refresh_fast_sys(s);
+        }
+    }
     FrameSysResult::Enter(target_entry, ac)
 }
 #[inline(never)]
@@ -2702,7 +2751,19 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
     }
     let ran_id = cache::id_of(ran);
     if frame_sys_kind(&i) {
-        match unsafe { try_frame_sys(frame_ptr, s, rip, sys_b, sys_pages, Some(ran_id), generation) } {
+        match unsafe {
+            try_frame_sys(
+                frame_ptr,
+                s,
+                rip,
+                sys_b,
+                sys_pages,
+                Some(ran_id),
+                generation,
+                Some(elr),
+                ran.flags & cache::TAIL_FLAG != 0,
+            )
+        } {
             FrameSysResult::Enter(entry, ac) => {
                 unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
             }
@@ -3120,7 +3181,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
         if let Some(b) = current {
             let i = cache::system_of(b);
             if frame_sys_kind(&i) {
-                match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation) } {
+                match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation, None, false) } {
                     FrameSysResult::Enter(entry, ac) => {
                         cache::control().guard_dead_stub = 0;
                         unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
@@ -3164,7 +3225,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }
             if frame_sys_kind(&i) {
-                match unsafe { try_frame_sys(frame_ptr, s, rip, target, used_hits, None, s.generation) } {
+                match unsafe { try_frame_sys(frame_ptr, s, rip, target, used_hits, None, s.generation, None, false) } {
                     FrameSysResult::Enter(entry, ac) => {
                         cache::control().guard_dead_stub = 0;
                         unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
@@ -4425,7 +4486,8 @@ unsafe fn try_tier0(
     let avail = (4096 - page_off).min(natemu_abi::tier0::MAX_GUEST_BYTES);
     let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
     // SAFETY: `ram_page` covers 4096 bytes of guest RAM and `page_off + avail <= 4096`.
-    let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
+    let page = unsafe { core::slice::from_raw_parts(ram_page, 4096) };
+    let guest_bytes = &page[page_off..page_off + avail];
     let reuse_fences = cache::control().reuse_fences;
     let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
     let can_pic = cache::shares(context)
@@ -4488,7 +4550,25 @@ unsafe fn try_tier0(
             header.count,
         )
     };
-    natemu_abi::tier0::liveness::analyze_decoded_into(decoded, &mut scratch.live[..header.count]);
+    let lookahead_blocked = cfg.max_insns == 1
+        || cache::control().flag_lookahead_off != 0
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])
+        || reuse_fences.iter().any(|&f| page_fenced(f));
+    if lookahead_blocked {
+        natemu_abi::tier0::liveness::analyze_decoded_into(decoded, &mut scratch.live[..header.count]);
+    } else {
+        natemu_abi::tier0::liveness::analyze_decoded_into_in_page(
+            rip,
+            header.guest_bytes,
+            page,
+            0,
+            cfg.bits32,
+            false,
+            decoded,
+            &mut scratch.live[..header.count],
+        );
+    }
     // SAFETY: `analyze_decoded_into` initialized `scratch.live[..header.count]`.
     let live_slice = unsafe {
         core::slice::from_raw_parts(
@@ -6047,6 +6127,9 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         // Shared-code plan chunk 3, the stop tests ([`area::STOP_TEST_TAIL`]): this round's steps before its doorbell.
         let c = cache::control();
         c.rf_entry_pc = if s.cpu.rflags & RFLAGS_RF != 0 && s.mid_string == 0 { pc } else { 0 };
+        if is_step || c.rf_entry_pc != 0 {
+            c.fast_sys.armed = 0;
+        }
         let scheduled = match c.stop_test {
             area::STOP_TEST_TAIL
             | area::STOP_TEST_STEP
@@ -6260,10 +6343,126 @@ unsafe fn division(signed: bool, f: *mut NativeFrame, elr: u64, spsr: u64) -> ! 
     }
 }
 
+/// Fast-path guard for `Control::fast_sys` on every [`select_guest_space`]: returns in a few
+/// register checks when already armed (or when no SYSCALL/SYSRET site has been cached yet),
+/// deferring all `mrs`/MSR/L1/deadline refreshes to cold [`arm_fast_sys`].
+#[inline(always)]
+fn refresh_fast_sys(s: &State) {
+    if cfg!(any(feature = "perf", feature = "profile", feature = "io-test-hooks")) {
+        cache::control().fast_sys.armed = 0;
+        return;
+    }
+    let c = cache::control();
+    let ineligible = (c.stop_test | c.store_test | c.pic_test | c.stepping) != 0
+        || (c.uncached_count | c.uncached_fence) != 0
+        || s.debug != 0
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || (s.cpu.mov_ss | s.sti_shadow | s.mid_string | s.plain_step | s.stop_wanted) != 0
+        || s.cpu.rflags & (RFLAGS_TF | RFLAGS_RF) != 0
+        || s.cpu.efer & EFER_SCE == 0
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || alignment_check(&s.cpu) != 0
+        || fp::active();
+    if ineligible {
+        c.fast_sys.armed = 0;
+        return;
+    }
+    if c.fast_sys.armed != 0 {
+        return;
+    }
+    if c.fast_sys.lstar_entry == 0 && !c.fast_sys.sysret_sites.iter().any(|&[e, _]| e != 0) {
+        return;
+    }
+    arm_fast_sys(s);
+}
+
+#[cold]
+#[inline(never)]
+fn arm_fast_sys(s: &State) {
+    let Some((ttbr0_cpl0, ttbr1_cpl0, ttbr0_cpl3, ttbr1_cpl3, tcr_epd1_off, tcr_epd1_on)) =
+        tables::fast_cpl_roots()
+    else {
+        cache::control().fast_sys.armed = 0;
+        return;
+    };
+    let base_ctx = s.cpu.code_context() & !3u64 & !(1u64 << 36);
+    let cpl0_ctx = base_ctx;
+    let cpl3_ctx = base_ctx | 3u64 | (u64::from(s.cpu.cr4 & CR4_TSD != 0) << 36);
+    let l1_cpl0 = cache::l1_table_for(cpl0_ctx);
+    let l1_cpl3 = cache::l1_table_for(cpl3_ctx);
+    let lstar = msr_get(const { cpu::msr(cpu::MSR_LSTAR).unwrap() });
+    let star = msr_get(const { cpu::msr(cpu::MSR_STAR).unwrap() });
+    let fmask = msr_get(const { cpu::msr(cpu::MSR_FMASK).unwrap() });
+    let sel_sys = (star >> 32) as u16;
+    let sel_ret = (star >> 48) as u16;
+    let seg_lo = |sel: u16, attr: u16| u64::from(sel) | (u64::from(attr) << 16) | (0xffff_ffffu64 << 32);
+    let (verw_base, verw_limit) = {
+        let g = s.cpu.gdtr;
+        let end = g.base.wrapping_add(g.limit);
+        if g.base & 7 == 0 && g.limit >= 8 && end >= g.base && paging::canonical(g.base) && paging::canonical(end) {
+            (g.base, g.limit - 7)
+        } else {
+            (0, 0)
+        }
+    };
+    let (pending_ptr, barrier_req_ptr) = cache::fast_sys_ptrs(s.vcpus as usize);
+    let events_ptr = lapic::event_word(s.vcpu, 0) as *const _ as u64;
+    let io_req_ptr = io_word(core::mem::offset_of!(area::IoWindow, request)) as *const _ as u64;
+    let io_ack_ptr = io_word(core::mem::offset_of!(area::IoWindow, acknowledged) + s.vcpu as usize * 8) as *const _ as u64;
+    let dispatch_miss_va = cache::exec_code_va() + area::DISPATCH_MISS as u64;
+    let fs = &mut cache::control().fast_sys;
+    if fs.lstar != lstar || fs.lstar_context != cpl0_ctx {
+        fs.lstar_entry = 0;
+        fs.lstar_global = 0;
+    }
+    if fs.syscall_context != cpl3_ctx {
+        fs.syscall_sites = [[0; 2]; area::FAST_SYSCALL_SLOTS];
+        fs.syscall_context = cpl3_ctx;
+    }
+    if fs.sysret_context != cpl0_ctx {
+        fs.sysret_sites = [[0; 2]; area::FAST_SYSRET_SLOTS];
+        fs.sysret_global_mask = 0;
+        fs.sysret_context = cpl0_ctx;
+    }
+    let has_sysret = fs.sysret_sites.iter().any(|&[e, _]| e != 0);
+    if fs.lstar_entry == 0 && !has_sysret {
+        fs.armed = 0;
+        return;
+    }
+    fs.lstar = lstar;
+    fs.fmask = fmask;
+    fs.cs_cpl0_lo = seg_lo(sel_sys & 0xfffc, syscalls::CS64);
+    fs.ss_cpl0_lo = seg_lo(sel_sys.wrapping_add(8), syscalls::SS_FLAT);
+    fs.cs_cpl3_lo = seg_lo(sel_ret.wrapping_add(16) | 3, syscalls::CS64 | syscalls::DPL3);
+    fs.ss_cpl3_lo = seg_lo(sel_ret.wrapping_add(8) | 3, syscalls::SS_FLAT | syscalls::DPL3);
+    fs.verw_gdt_base = verw_base;
+    fs.verw_gdt_limit = verw_limit;
+    fs.ttbr0_cpl0 = ttbr0_cpl0;
+    fs.ttbr1_cpl0 = ttbr1_cpl0;
+    fs.ttbr0_cpl3 = ttbr0_cpl3;
+    fs.ttbr1_cpl3 = ttbr1_cpl3;
+    fs.tcr_epd1_off = tcr_epd1_off;
+    fs.tcr_epd1_on = tcr_epd1_on;
+    fs.l1_table_cpl0 = l1_cpl0.map_or(u64::MAX, |t| t as u64);
+    fs.l1_table_cpl3 = l1_cpl3.map_or(u64::MAX, |t| t as u64);
+    fs.dl1_cpl3 = l1_cpl3.map_or(0, cache::dl1_va_of);
+    fs.dispatch_miss_va = dispatch_miss_va;
+    fs.cr0_am = u64::from(s.cpu.cr0 & (1 << 18) != 0);
+    fs.stop_at = s.stop_at;
+    fs.deadline = lapic::effective_deadline();
+    fs.pending_ptr = pending_ptr;
+    fs.barrier_req_ptr = barrier_req_ptr;
+    fs.events_ptr = events_ptr;
+    fs.io_req_ptr = io_req_ptr;
+    fs.io_ack_ptr = io_ack_ptr;
+    fs.armed = 1;
+}
+
 /// Every entry or resume selects the roots of the current privilege and code mode ([`tables::select`]): user code that
 /// is not 64-bit code, the condition under which [`access_aborted`] wraps an address, runs under the compat root.
 fn select_guest_space(s: &State) {
     tables::select(s.cpu.cpl, s.cpu.code_mode() != Some(CodeMode::Bits64));
+    refresh_fast_sys(s);
 }
 
 /// Resumes generated code mid-block at `pc` (a division, a retried access, a split store): with a stop still wanted, in
@@ -6787,6 +6986,7 @@ enum Ring {
 /// Anything else halts.
 #[inline(never)]
 unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring: Ring) -> ! {
+    cache::control().fast_sys.armed = 0;
     let test = matches!(ring, Ring::Test | Ring::Second);
     let bad = |mut s: State| -> ! {
         s.native[2] = elr;
@@ -7163,6 +7363,9 @@ fn system(s: &mut State, i: System) {
     let cpl = s.cpu.cpl;
     if let Err(e) = transaction(s, i) {
         deliver(s, Event::Exception(e))
+    }
+    if i.kind != system::IRET {
+        cache::control().fast_sys.armed = 0;
     }
     // M2 task 4: a return to CPL 3 (IRET, SYSRET, SYSEXIT) is what an integer kept by a restore of the x87 registers is for.
     if cpl != 3 && s.cpu.cpl == 3 {
@@ -7954,7 +8157,11 @@ fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool, fp_trap_fl
     // are the bank's (a FLDCW changing them is the resident's, and a CPL-3 store into the page must not change the identity).
     // SAFETY: as `byte`.
     let fcw = unsafe { (FRAME_VA as *const u16).byte_add(frame::X87_FCW as usize).read_volatile() };
+    let old_fcw = cpu.fcw;
     cpu.fcw = cpu.fcw & FCW_MASKS | u64::from(fcw) & !FCW_MASKS;
+    if cpu.fcw != old_fcw {
+        cache::control().fast_sys.armed = 0;
+    }
     sse::bank(cpu, f, fp_trap_flags);
 }
 const RFLAGS_DF: u64 = 1 << 10;
@@ -8825,7 +9032,6 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                     object::kind::LDMXCSR => brk(15),
                     object::kind::CR8 => brk(16),
                     object::kind::MASKMOV => brk(17),
-                    object::kind::STRING_OP => brk(18),
                     // S4: a watchpoint (EC 0x34, from EL0) at an access site: FAR names a watched byte, not necessarily the access's.
                     _ if esr >> 26 == 0x34 => !matches!(site.kind, object::kind::OTHER),
                     _ => {
@@ -8968,8 +9174,6 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
             object::kind::GUARD => guest_fault(s, f, b, &site, noncanonical(&site)),
             // #DE: no error code.
             object::kind::DIVIDE => guest_fault(s, f, b, &site, [0, 0, 0]),
-            // Inline EL1 Tier-0 string helper (`brk #18`).
-            object::kind::STRING_OP => strings::tier0_string_op(s, f, b, &site, elr, spsr),
             // A legacy SSE operand that is not 16-byte aligned (I5a): #GP(0) before any walk.
             object::kind::ALIGN => guest_fault(s, f, b, &site, [13, 0, 0]),
             object::kind::SIMD | object::kind::X87 | object::kind::PENDING => {
@@ -8997,12 +9201,18 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                 let again = if esr >> 26 == 0x3c && thunk.is_none() { elr } else { cache::block_code_va(b) + u64::from(site.native_offset) };
                 split(s, f, b, all, &site, again, spsr)
             }
-            // An 8-byte push found its stack pointer misaligned (fexc --push-run): the push runs alone, in a step block
-            // whose split check completes or faults it exactly; the block after it starts at the next instruction.
-            // (Each firing counts: from [`natemu_abi::execution::STACK_TRAP_LIMIT`] on this vCPU's code context asks for code without the run check.)
+            // An 8-byte push found its stack pointer misaligned (`imm == 0`, fexc --push-run), or a coalesced
+            // same-page range check on a general base register straddled a 4 KiB page (`2 <= imm <= 2048`): the
+            // instruction runs alone in a step block whose split check completes or faults it exactly; the block after
+            // it starts at the next instruction. Only RSP alignment traps (`imm == 0`) count toward `STACK_TRAP_LIMIT`.
             object::kind::STACK if b.flags & cache::STEP == 0 => {
-                s.cpu.stack_traps += 1;
-                cache::control().stack_checks += 1;
+                if site.imm == 0 {
+                    s.cpu.stack_traps += 1;
+                    cache::control().stack_checks += 1;
+                    if s.cpu.stack_traps == natemu_abi::execution::STACK_TRAP_LIMIT {
+                        cache::control().fast_sys.armed = 0;
+                    }
+                }
                 step_from(s, f, b, &site)
             }
             // Inline (V)LDMXCSR control/mask-change or reserved-bit fallback (`brk #15`):
@@ -9037,6 +9247,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                 s.cpu.mxcsr = old_mxcsr;
                 bank_at(&mut s, f, b, &site);
                 s.cpu.mxcsr = val;
+                cache::control().fast_sys.armed = 0;
                 s.cpu.rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(site.width)));
                 completed(&mut s);
                 dispatch(&mut s)

@@ -1671,12 +1671,13 @@ fn stub_matches(s: &Site, access: Option<&Site>) -> bool {
             let align_ok = s.kind == ALIGN
                 && ((matches!(a.kind, LOAD | STORE) && a.data_class == object::CLASS_FPR)
                     || matches!(a.kind, LOAD_PAIR | STORE_PAIR));
-            // Stack check runs (fexc --push-run): a stack alignment stub covers a store or push of 2, 4 or 8 bytes; its address is
-            // the checked register (the resident steps the instruction, it completes nothing from the record).
+            // Stack/range check runs (fexc --push-run): `imm == 0` is an RSP alignment stub covering a 2/4/8-byte
+            // store or push; `2 <= imm <= 128` is a straight-line same-page range stub (with EL0 cold alignment filter)
+            // covering a naturally-aligned 2/4/8-byte store on a non-RSP base register.
             let stack_ok = s.kind == STACK
                 && matches!(a.kind, PUSH | STORE)
                 && matches!(a.width, 2 | 4 | 8)
-                && s.imm == 0;
+                && (s.imm == 0 || (a.kind == STORE && s.base_reg != 8 && (2..=128).contains(&s.imm)));
             address_only && same && (split_ok || align_ok || stack_ok)
         }
     }

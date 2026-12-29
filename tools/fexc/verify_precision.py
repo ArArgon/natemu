@@ -272,10 +272,21 @@ def guards(d, dis, order):
     code = bytes.fromhex(d['code']['hex'])
     sites = d['sites']
     stubs = {s['native_offset']: s for s in sites if s['kind'] in STUBS}
+    range_prefix = {at - 8: at for at, s in stubs.items() if s['kind'] == 'stack' and s['imm'] > 0}
+    stub_targets = {range_prefix.get(t, t) for t in set(stubs) | set(range_prefix)}
     refs = {}
     for o in order:
-        if (m := BRANCH.match(dis[o])) and int(m[4], 16) in stubs:
-            refs.setdefault(int(m[4], 16), []).append(o)
+        if (m := BRANCH.match(dis[o])):
+            tgt = int(m[4], 16)
+            if tgt in range_prefix:
+                refs.setdefault(range_prefix[tgt], []).append(o)
+            elif tgt in stubs:
+                if stubs[tgt]['kind'] == 'stack' and stubs[tgt]['imm'] > 0:
+                    out.append(f'stub +{tgt} (stack range): branch targets brk directly instead of cold filter +{tgt - 8}')
+                else:
+                    refs.setdefault(tgt, []).append(o)
+            elif tgt + 4 in stubs and stubs[tgt + 4]['kind'] == 'stack' and stubs[tgt + 4]['imm'] > 0:
+                out.append(f'stub +{tgt + 4} (stack range): branch targets cbz directly instead of cold filter +{tgt - 4}')
     probes = {}
     for at, s in stubs.items():
         if (words := probing(s, dis, d, refs[at][0] if len(refs.get(at, [])) == 1 else None)) is not None:
@@ -334,13 +345,14 @@ def guards(d, dis, order):
                 else:
                     ok.add(t)
     cost['stub'] = len(stubs)
-    stub_words = set(stubs) | {o for words in probes.values() for o in words}
+    range_words = {o for at in range_prefix.values() for o in (at - 8, at - 4)}
+    stub_words = set(stubs) | {o for words in probes.values() for o in words} | range_words
     if {o for o in order if dis[o].startswith('brk')} != (set(stubs) - set(probes)) | {o for words in probes.values() for o in words if dis[o].startswith('brk')}:
         out.append('brk words and stub sites differ')
     if {o for o in order if dis[o].startswith('staddb')} != {o for words in probes.values() for o in words if dis[o].startswith('staddb')}:
         out.append('a page probe outside a split stub')
     if stubs:
-        first = min(stubs)
+        first = min(stub_words)
         prev = max((o for o in order if o < first), default=None)
         if prev is None or not (dis[prev].split()[0] in ('b', 'udf') or dis[prev] == 'svc #0x1'):   # an exit: dispatch or link
             out.append(f'the body falls into the first stub +{first}')
@@ -373,16 +385,77 @@ def guards(d, dis, order):
             return t - 4
         return None
 
+    # M2 task 4, 32-bit code: the slot is 4 bytes, the check `and x0, xB, #0x3`, and the 32-bit add/sub/mov forms carry it too.
+    SLOT, XW = (4, '[xw]') if d['input']['bitness'] == 32 else (8, 'x')
+
     def stack_check(x):
         t = check_at.get(x['native_offset'])
         B = x['base_reg']
         return t if t is not None and x['imm'] == 0 and dis.get(t) == f'cbnz x0, {x["native_offset"]:#x}' and \
             dis.get(t - 4) == f'and x0, x{B}, #{SLOT - 1:#x}' else None
+
+    def range_check(x):
+        at = x['native_offset']
+        t = check_at.get(at)
+        B, span = x['base_reg'], x['imm']
+        if t is None or not (2 <= B < 31) or B == 8 or not (2 <= span <= 128) or at < 8:
+            return None
+        entry = at - 8
+        c = cond(t, 12, entry)
+        return (c, t, at - 4, B, span) if c is not None and dis.get(c - 8) == f'add x0, x{B}, #{span - 1:#x}' and \
+            dis.get(c - 4) == f'eor x0, x0, x{B}' and \
+            dis.get(entry) == f'and x0, x{B}, #{SLOT - 1:#x}' and \
+            dis.get(at - 4) == f'cbz x0, {t + 4:#x}' else None
+
+    def compute_ranges():
+        rchecks = [rc for x in stubs.values() if x['kind'] == 'stack' for rc in [range_check(x)] if rc is not None]
+        if not rchecks:
+            return {}
+        far_skips = {
+            (ct - 4, ct + 4)
+            for stub, ct in check_at.items()
+            if dis.get(ct) == f'b {stub:#x}' or (
+                stubs[stub]['kind'] == 'stack' and stubs[stub]['imm'] > 0 and dis.get(ct) == f'b {stub - 8:#x}'
+            )
+        }
+        incoming = set()
+        for o in order:
+            if (br := BRANCH.match(dis[o])):
+                T = int(br[4], 16)
+                if (o, T) not in far_skips and not any(
+                    (o == c and c + 4 == t and T == t + 4) or (o == cbz_o and T == t + 4)
+                    for c, t, cbz_o, _, _ in rchecks
+                ):
+                    incoming.add(T)
+        out_at, cur, dead = {}, {}, False
+        for o in order:
+            if dead or o in incoming:
+                cur = {}
+            if o not in incoming:
+                for c, t, _, B, span in rchecks:
+                    if c + 4 == t and t + 4 == o:
+                        cur[B] = max(cur.get(B, 0), span)
+            dead = False
+            out_at[o] = dict(cur)
+            tx = dis[o]
+            if tx.startswith('svc'):
+                cur = {}
+            else:
+                for k, r in writes(tx):
+                    if k == 'x':
+                        cur.pop(r, None)
+            for c, t, _, B, span in rchecks:
+                if c == t and t == o:
+                    cur[B] = max(cur.get(B, 0), span)
+            if (br := BRANCH.match(tx)):
+                dead = br[1] == 'b'
+            if tx.startswith('udf') or tx.startswith('brk') or tx == 'svc #0x1' or re.fullmatch(r'b 0x[0-9a-f]+', tx):
+                dead = True
+        return out_at
+    range_at = compute_ranges()
     # --push-run: the registers known 8-byte aligned before each word (admission's Verifier::aligned): the entry has none; a
     # stack check's fall-through adds its base; writebacks of 8n keep a base; add/sub #8n and mov copy it; other writes clear;
     # branch targets meet their sources; svc clears all; a back edge clears what its loop writes.
-    # M2 task 4, 32-bit code: the slot is 4 bytes, the check `and x0, xB, #0x3`, and the 32-bit add/sub/mov forms carry it too.
-    SLOT, XW = (4, '[xw]') if d['input']['bitness'] == 32 else (8, 'x')
     def compute_aligned(align, include_stack):
         out_at = {}
         est = {tx: x['base_reg'] for x in stubs.values() if include_stack and x['kind'] == 'stack' for tx in [stack_check(x)] if tx is not None}
@@ -496,11 +569,27 @@ def guards(d, dis, order):
         # dominates and every word since writes S only by a writeback of a multiple of 8.
         st = [x for x in mine if x['kind'] == 'stack']
         S = s['base_reg']
+        range_eligible = pure and not sp and ix is None and s['width'] in (2, 4, 8) and s['width'] <= SLOT and \
+            s['imm'] >= 0 and s['imm'] % s['width'] == 0 and 2 <= b < 31 and b != 8 and \
+            s['kind'] == 'store' and not re.match(r'st[np]', dis.get(at, ''))
+        range_ok = False
+        if range_eligible and len(st) == 1 and st[0]['imm'] > 0:
+            rc = range_check(st[0])
+            if rc is None or rc[0] - 8 < lo or rc[1] >= at or rc[3] != b or s['imm'] + s['width'] > rc[4] or \
+                    any(writes(dis[o]) - {('x', 0), ('x', 1)} or native_code.native_access(dis[o]) for o in order if rc[1] < o < at):
+                out.append(f'{tag}: range stub +{st[0]["native_offset"]} is not `add/eor/tbnz #12` + cold `and/cbz` then only x0/x1 written')
+            else:
+                ok.add(rc[1])
+            range_ok = True
+        elif range_eligible and not st and range_at.get(at, {}).get(b, 0) >= s['imm'] + s['width']:
+            range_ok = True
         # (--push-run: a store of 2/4/8 bytes at an aligned base + k*width, no index, may have the stack alignment check
         # `and x0, xB, #0x7; cbnz x0, stub` (then only x0/x1 written) or none while B is known aligned there (aligned_at).)
-        natural = pure and not sp and ix is None and s['width'] in (2, 4, 8) and s['width'] <= SLOT and s['imm'] % s['width'] == 0 and \
+        natural = not range_ok and pure and not sp and ix is None and s['width'] in (2, 4, 8) and s['width'] <= SLOT and s['imm'] % s['width'] == 0 and \
             s['kind'] in ('store', 'push') and not re.match(r'st[np]', dis.get(at, ''))
-        if natural:
+        if range_ok:
+            pass
+        elif natural:
             if len(st) > 1:
                 out.append(f'{tag}: {len(st)} stack alignment stubs')
             elif st:
@@ -814,6 +903,12 @@ def entry_and_branches(d, dis, order):
             back = mn == 'b' and t == off and any(s['kind'] == 'split' and off == s['native_offset'] + 4 and probing(s, dis, d) for s in d['sites'])
             # (and the return from the run's end of the block's top x87 run test: run_test() checks its words)
             back = back or (mn == 'b' and (e := run_test_end(d, dis)) is not None and off == e + 36 and t == d['code']['layout']['code_region_begin'] + 8)
+            # (and a range-check STACK stub's cold alignment filter `cbz x0, resume` at native_offset - 4)
+            back = back or (mn == 'cbz' and any(
+                s['kind'] == 'stack' and s['imm'] > 0 and off == s['native_offset'] - 4
+                and dis[off] == f'cbz x0, {t:#x}' and t in dis and s['access_native_offset'] is not None
+                and t <= s['access_native_offset']
+                for s in d['sites']))
             if (t <= off or t not in dis) and not dispatch and not back:
                 out.append(f'+{off} "{dis[off]}" is not a forward branch to an instruction of the block')
     return out

@@ -65,6 +65,11 @@ fn grouped_debug_tables_set_the_settings() {
     assert_eq!(c.debug.translation.promotion_hot_threshold, 4);
     assert_eq!(c.debug.translation.promotion_fallback_samples, 1);
     assert_eq!(c.debug.translation.promotion_region_threshold, 15);
+    assert!(c.debug.translation.flag_lookahead);
+    let (_, c) = file("[debug.translation]\nflag_lookahead = false\n");
+    let c = c.unwrap();
+    validate_settings(&c).unwrap();
+    assert!(!c.debug.translation.flag_lookahead);
     // Unknown groups, keys and words name their path.
     for (toml, path) in [
         ("[debug.pcids]\n", "debug.pcids: unknown field `pcids`"),

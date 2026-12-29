@@ -73,6 +73,17 @@ pub fn pack_placed(r: &Reloc, size: u32) -> Option<Option<u32>> {
 /// stubs' first words being where it stops; `word` reads its code as admitted, `stub` says whether a word is a check stub's
 /// first) and the bytes it takes in the hot zone past its first word (which is the block before's last): the trampolines of
 /// the exits after its body, its words from its entry to that end, and an exit's trampoline right after it. (0, 0): not split.
+/// First native code offset belonging to stub site `s`: for a fexc range-check `STACK` stub
+/// (`imm > 0`), the 2-word EL0 alignment filter (`and x0, xR, #7|#3; cbz x0, resume`) immediately
+/// precedes `brk #10` at `s.native_offset`.
+#[inline]
+fn stub_entry(s: &Site) -> u64 {
+    if s.kind == natemu_abi::code_object::kind::STACK && s.imm > 0 {
+        u64::from(s.native_offset.saturating_sub(8))
+    } else {
+        u64::from(s.native_offset)
+    }
+}
 fn split_point(
     word: impl Fn(u64) -> u32,
     links: &[LinkPoint; MAX_LINK_POINTS],
@@ -188,16 +199,41 @@ pub fn hot_at(b: &Block, o: u64) -> Option<u64> {
 fn probe_returns(b: &Block, sites: impl Iterator<Item = Site>) {
     use natemu_abi::execution::probe;
     let (code, size) = (u64::from(b.code), u64::from(b.code_size));
-    for s in sites.filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT) {
-        let at = code + u64::from(s.native_offset);
-        let Some(r) = probe::adr_x0_target(word(at), at).filter(|&r| r >= code && r < code + size) else {
-            continue;
-        };
-        if !probe_branch(at + 4) {
-            continue;
-        }
-        if let Some(w) = hot_at(b, r - code).and_then(|t| probe::adr_x0(at, t)) {
-            rewrite(at, w);
+    let h = u64::from(b.hot_size);
+    let entry = u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    for s in sites {
+        if s.kind == natemu_abi::code_object::kind::SPLIT {
+            let at = code + u64::from(s.native_offset);
+            let Some(r) = probe::adr_x0_target(word(at), at).filter(|&r| r >= code && r < code + size) else {
+                continue;
+            };
+            if !probe_branch(at + 4) {
+                continue;
+            }
+            if let Some(w) = hot_at(b, r - code).and_then(|t| probe::adr_x0(at, t)) {
+                rewrite(at, w);
+            }
+        } else if s.kind == natemu_abi::code_object::kind::STACK && s.imm > 0 {
+            // Range-check cold alignment filter (`and x0, xR, #7|#3; cbz x0, resume; brk #10`):
+            // re-point `cbz x0, resume` at `native_offset - 4` into the hot copy so aligned
+            // straddlers return to hot code and never leak into unlinked cold exits.
+            let stub_off = u64::from(s.native_offset);
+            if stub_off < h + 8 {
+                continue;
+            }
+            let at = code + stub_off - 4;
+            let w = word(at);
+            let Some(t) = tier0_return_target(w, at) else {
+                continue;
+            };
+            if t < code + entry || t > code + h {
+                continue;
+            }
+            if let Some(hot_t) = hot_at(b, t - code)
+                && let Some(new_w) = natemu_abi::execution::moved_word(w, at, at, |_| hot_t)
+            {
+                rewrite(at, new_w);
+            }
         }
     }
 }
@@ -220,23 +256,32 @@ pub fn admitted_adr(b: &Block, o: u64) -> Option<u32> {
     sites(b).iter().any(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == o).then(|| ())?;
     probe::adr_x0(at, admitted)
 }
-/// Target code-area offset of a Tier-0 cold-to-hot return branch (`b` from `ColdStub::Split` /
-/// `ColdStub::PushRun`, or `cbnz` from the last store of `ColdStub::StoreRun`) at `at`.
+/// Target code-area offset of a cold-to-hot return branch (`b` from `ColdStub::Split` /
+/// `ColdStub::PushRun`, `cbnz` from the last store of `ColdStub::StoreRun`,
+/// or `cbz x0` from a fexc range-check cold alignment filter) at `at`.
 fn tier0_return_target(w: u32, at: u64) -> Option<u64> {
     if w & 0xfc00_0000 == 0x1400_0000 {
         let imm = ((w << 6) as i32 >> 6) as i64;
         Some(at.wrapping_add((imm * 4) as u64))
-    } else if w & 0x7f00_0000 == 0x3500_0000 {
+    } else if w & 0x7e00_0000 == 0x3400_0000 {
         let imm = (((w >> 5) & 0x7_ffff) << 13) as i32 >> 13;
         Some(at.wrapping_add((i64::from(imm) * 4) as u64))
     } else {
         None
     }
 }
+/// Whether a cold site may be preceded by a cold-to-hot return branch (`ColdStub::Split`,
+/// `ColdStub::PushRun`, last `ColdStub::StoreRun`, or a fexc
+/// range-check cold alignment filter `STACK` stub with `imm > 0`).
+#[inline]
+fn tier0_cold_return_site(s: &Site) -> bool {
+    s.kind == natemu_abi::code_object::kind::SPLIT
+        || (s.kind == natemu_abi::code_object::kind::STACK && s.imm > 0)
+}
 /// Hot/cold splitting for Tier-0 blocks: re-points cold-to-hot return branches immediately before
-/// cold `kind::SPLIT` sites (`ColdStub::Split`, `ColdStub::PushRun`, last `ColdStub::StoreRun`)
-/// from cold body offsets to their moved hot-copy addresses (`hot_at`), so cold stubs return
-/// into the hot copy and never leak into cold exits.
+/// cold `kind::SPLIT` sites (`ColdStub::Split`, `ColdStub::PushRun`, last
+/// `ColdStub::StoreRun`) from cold body offsets to their moved hot-copy
+/// addresses (`hot_at`), so cold stubs return into the hot copy and never leak into cold exits.
 fn tier0_cold_returns(b: &Block, sites: impl Iterator<Item = Site>) {
     if b.flags & TIER0 == 0 || b.hot_size == 0 {
         return;
@@ -264,10 +309,11 @@ fn tier0_cold_returns(b: &Block, sites: impl Iterator<Item = Site>) {
         }
     }
 }
-/// Admitted form of a Tier-0 cold-to-hot return branch at code offset `o` rewritten by
-/// [`tier0_cold_returns`], mapping its hot-zone target back to its original cold-body offset.
+/// Admitted form of a cold-to-hot return branch at code offset `o` rewritten by [`tier0_cold_returns`]
+/// or [`probe_returns`] (fexc range-check cold alignment filter), mapping its hot-zone target back
+/// to its original cold-body offset.
 pub fn admitted_tier0_return(b: &Block, o: u64) -> Option<u32> {
-    if b.flags & TIER0 == 0 || b.hot_size == 0 || o < u64::from(b.hot_size) {
+    if b.hot_size == 0 || o < u64::from(b.hot_size) {
         return None;
     }
     let code = u64::from(b.code);
@@ -278,9 +324,17 @@ pub fn admitted_tier0_return(b: &Block, o: u64) -> Option<u32> {
     if admitted == t {
         return None;
     }
+    let is_tier0 = b.flags & TIER0 != 0;
     sites(b)
         .iter()
-        .any(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == o + 4)
+        .any(|s| {
+            u64::from(s.native_offset) == o + 4
+                && if is_tier0 {
+                    s.kind == natemu_abi::code_object::kind::SPLIT
+                } else {
+                    s.kind == natemu_abi::code_object::kind::STACK && s.imm > 0
+                }
+        })
         .then(|| ())?;
     natemu_abi::execution::moved_word(w, at, at, |_| admitted)
 }
@@ -550,6 +604,10 @@ pub fn publish_limits(stop_at: u64) -> bool {
 /// U3: whether any vCPU has tried a direct link since the store was last emptied (read after publishing limits).
 pub fn direct_links_made() -> bool {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.load(SeqCst) != 0
+}
+/// Whether any compiled block has been placed in the store since the last flush.
+pub fn has_blocks() -> bool {
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).code_fill) }.load(SeqCst) != 0
 }
 /// U3 / Stage 2 (B4): whether inclusive linear byte span `[first, last]` overlaps any vCPU's published limit.
 pub fn limited_span(first: u64, last: u64) -> bool {
@@ -1032,6 +1090,12 @@ pub fn reset() {
         c.l1_arena_used = 0;
         c.oracle_ids_used = 0;
         c.hot_page_queue = area::HotPageQueue::default();
+        c.fast_sys.armed = 0;
+        c.fast_sys.lstar_entry = 0;
+        c.fast_sys.lstar_global = 0;
+        c.fast_sys.sysret_global_mask = 0;
+        c.fast_sys.syscall_sites = [[0; 2]; area::FAST_SYSCALL_SLOTS];
+        c.fast_sys.sysret_sites = [[0; 2]; area::FAST_SYSRET_SLOTS];
         let clear_pc_hints = c.pc_hints[0] != 0 || had_store_work;
         c.pc_hints[0] = 0;
         (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
@@ -1210,6 +1274,7 @@ fn empty_l1(t: usize, i: usize) {
 }
 /// Empties every entry of L1 table `t` and its list, visiting the groups its private dirty-group bitmap names.
 fn clear_l1(t: usize) {
+    control().fast_sys.armed = 0;
     let miss_va = exec_code_va() + area::DISPATCH_MISS as u64;
     let bit = 1u64 << t;
     control().l1_listed[t] = 0;
@@ -1381,6 +1446,7 @@ fn vm_slot(context: u64) -> usize {
 /// Perf chunk 12: table `t` now holds `context`'s entries: its slot (bound before, else a free one; none free: 0, its
 /// blocks exit to the miss) names `t`.
 fn bind_slot(t: usize, context: u64) {
+    control().fast_sys.armed = 0;
     // D10: the slot's number is the VM's ([`crate::cache_s1::bind_slot_in`]); which table it names here is this vCPU's.
     let (writes, count) = {
         let c = control();
@@ -1951,6 +2017,101 @@ pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generat
     c.sys_current[set] = [rip, context, u64::from(id_of(b)), u64::from(global), epoch, 0, c.drain_serial, generation];
     c.sys_regions |= area::sys_region_bit(rip);
 }
+/// Whether `sys_current` currently holds a live global entry for `(rip, context, generation)`.
+pub fn sys_current_is_global(rip: u64, context: u64, generation: u64) -> bool {
+    let c = control();
+    let set = area::sys_current_slot(rip);
+    for e in [&c.sys_current[set], &c.sys_current[set + 1]] {
+        if e[2] != 0 && e[0] == rip && e[1] == context && e[7] == generation {
+            let epoch = if e[3] != 0 { c.global_epoch } else { c.epoch };
+            if e[4] == epoch && e[6] == c.drain_serial {
+                return e[3] != 0;
+            }
+        }
+    }
+    false
+}
+/// Invalidates all cached `fast_sys` code entries and disarms the fast SYSCALL/SYSRET gate.
+#[inline]
+pub fn fast_sys_invalidate_all() {
+    let fs = &mut control().fast_sys;
+    fs.armed = 0;
+    fs.lstar_entry = 0;
+    fs.lstar_global = 0;
+    fs.sysret_global_mask = 0;
+    fs.syscall_sites = [[0; 2]; area::FAST_SYSCALL_SLOTS];
+    fs.sysret_sites = [[0; 2]; area::FAST_SYSRET_SLOTS];
+}
+/// Invalidates non-global `fast_sys` entries on a CR3 load (`tlb(false)`), keeping global kernel
+/// `lstar_entry` and global `sysret_sites` slots intact while disarming until `arm_fast_sys` updates `TTBR0`.
+#[inline]
+pub fn fast_sys_invalidate_non_global() {
+    let fs = &mut control().fast_sys;
+    fs.armed = 0;
+    fs.syscall_sites = [[0; 2]; area::FAST_SYSCALL_SLOTS];
+    if fs.lstar_global == 0 {
+        fs.lstar_entry = 0;
+    }
+    for slot in 0..area::FAST_SYSRET_SLOTS {
+        if fs.sysret_global_mask & (1u64 << slot) == 0 {
+            fs.sysret_sites[slot] = [0, 0];
+        }
+    }
+}
+/// Region-scoped invalidation on `INVLPG` or `#PF` of `address`: drops only entries whose 2 MiB
+/// region (or adjacent page for the calling block or a boundary-straddling instruction) overlaps
+/// `address >> 21`, matching `sys_current_invlpg`. Only disarms if an entry was affected.
+#[inline]
+pub fn fast_sys_invalidate_region(address: u64) {
+    let r = address >> 21;
+    let fs = &mut control().fast_sys;
+    let mut hit = false;
+    if fs.lstar_entry != 0 && ((fs.lstar >> 21) == r || (fs.lstar.wrapping_add(4096) >> 21) == r) {
+        fs.lstar_entry = 0;
+        fs.lstar_global = 0;
+        hit = true;
+    }
+    for e in &mut fs.syscall_sites {
+        if e[0] != 0
+            && ((e[1] >> 21) == r
+                || (e[1].wrapping_sub(4096) >> 21) == r
+                || (e[1].wrapping_add(4096) >> 21) == r)
+        {
+            *e = [0, 0];
+            hit = true;
+        }
+    }
+    for (slot, e) in fs.sysret_sites.iter_mut().enumerate() {
+        if e[0] != 0
+            && ((e[1] >> 21) == r
+                || (e[1].wrapping_sub(4096) >> 21) == r
+                || (e[1].wrapping_add(4096) >> 21) == r)
+        {
+            *e = [0, 0];
+            fs.sysret_global_mask &= !(1u64 << slot);
+            hit = true;
+        }
+    }
+    if hit {
+        fs.armed = 0;
+    }
+}
+/// Returns the bound L1 table index for `context` (whose dispatcher slot is live), if any.
+pub fn l1_table_for(context: u64) -> Option<usize> {
+    let c = control();
+    (0..area::L1_TABLES).find(|&t| c.l1_contexts[t] == context && c.l1_slots[t] != 0)
+}
+/// EL1 VA of 2-way DL1 table `t` (1 MiB-aligned).
+#[inline]
+pub fn dl1_va_of(t: usize) -> u64 {
+    area::LOOKUP_VA + (area::DL1 + t * area::L1_ENTRIES * 16) as u64
+}
+/// Direct EL1 addresses of this vCPU's `pending` invalidation word and the VM-wide `Barrier::request`.
+pub fn fast_sys_ptrs(vcpus: usize) -> (u64, u64) {
+    let pending_ptr = record_word(vcpu(), None) as *const AtomicU64 as u64;
+    let barrier_req_ptr = store_barrier(vcpus).request as *const AtomicU64 as u64;
+    (pending_ptr, barrier_req_ptr)
+}
 /// U7: INVLPG or #PF of `address`: the decodes [`sys_current`] holds in its 2 MiB region go. That is the page's own
 /// and those fetched through a large leaf over the page, the rule the L1's linear chains follow (`lin_covers`); every
 /// other entry's translation is one the event leaves in a TLB (SDM Vol.3 4.10.4.1: INVLPG and a #PF invalidate the
@@ -2160,6 +2321,7 @@ pub fn tlb(global: bool) {
     };
     ctlb_clear();
     if global {
+        fast_sys_invalidate_all();
         // (U6: the global-page code TLB lives as this vCPU's global L1 entries do: a CR3 load leaves both.)
         gtlb_clear();
         for t in 0..area::L1_TABLES {
@@ -2171,6 +2333,7 @@ pub fn tlb(global: bool) {
         }
         crate::study::clear_all_evicts();
     } else {
+        fast_sys_invalidate_non_global();
         {
             let c = control();
             c.cr3_loads += 1;
@@ -2822,7 +2985,7 @@ pub fn place(
         (0, 0)
     } else {
         let (ha, w) = split_point(staged, &links, dispatch_exit as u32, size, |o| {
-            staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
+            staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(s) == o)
         });
         (ha, if direct_pic && ha != 0 { w + 8 } else { w })
     };
@@ -3280,7 +3443,7 @@ pub fn share(
             }
             for o in sites(t)
                 .iter()
-                .filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT)
+                .filter(|s| tier0_cold_return_site(s))
                 .map(|s| u64::from(s.native_offset))
                 .filter(|&o| o + 4 <= size as u64)
             {
@@ -4447,7 +4610,7 @@ pub fn copy(
         }
     } else {
         split_point(|o| word(u64::from(b.code) + o), &b.links, b.dispatch_exit, b.code_size, |o| {
-            sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
+            sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(s) == o)
         })
     };
     let (lead, guard_flags) = guard_lead(rip, b.guest_bytes, is_region, b.context, source_gpa, walked);
@@ -4489,7 +4652,7 @@ pub fn copy(
         }
         for o in sites(b)
             .iter()
-            .filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT)
+            .filter(|s| tier0_cold_return_site(s))
             .map(|s| u64::from(s.native_offset))
         {
             if let Some(w) = admitted_adr(b, o) {
@@ -4588,7 +4751,7 @@ pub fn copy_pooled(
         &e.links,
         e.dispatch_exit,
         len as u32,
-        |o| (0..e.sites_count()).any(|i| natemu_abi::code_object::kind::is_stub_kind(e.site(i).kind) && u64::from(e.site(i).native_offset) == o),
+        |o| (0..e.sites_count()).any(|i| { let s = e.site(i); natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(&s) == o }),
     );
     let (lead, guard_flags) = guard_lead(rip, e.guest_bytes, false, context, source_gpa, walked);
     let tables = e.tables();
@@ -5093,7 +5256,9 @@ pub(crate) fn barrier_return_host(s: &mut natemu_abi::execution::State, prev: u6
     }
     if prev & area::AWAY_HOST == 0 {
         let v = vcpu();
-        control().away &= !area::AWAY_HOST;
+        let c = control();
+        c.away &= !area::AWAY_HOST;
+        c.fast_sys.armed = 0;
         host_away(v).store(0, SeqCst);
         crate::execution::serve_pending_shadows(s);
     }
@@ -6424,6 +6589,7 @@ pub fn kick(v: usize) {
 fn drain_l1_for_page(page: usize) {
     // (U2: `admit` checks that no drain ran between its last look at its marks and its fill.)
     control().drain_serial += 1;
+    fast_sys_invalidate_all();
     let mut h = unsafe { head(page).read() };
     if h == 0 {
         #[cfg(feature = "link-check")]
@@ -6497,6 +6663,7 @@ pub fn invalidate_stop_test(gpa: u64) {
 /// dies with its page's generation or at the flush. (Before U2 this set `BLOCK_DEAD`, which took a block that was
 /// right for its placer away from it.)
 pub fn drop_own_entries(id: u32) {
+    fast_sys_invalidate_all();
     let b = block_by_id(id);
     crate::study::clear_cr3_evict_id(id, b.rip, b.context);
     if b.flags & GUARDED_GLOBAL != 0 {
@@ -6543,6 +6710,7 @@ fn region(r: u64) -> (usize, u64) {
 /// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before walking the page's and its region's linear
 /// chains (piece L), matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions); entries into guard stubs have no items.
 pub fn invlpg(address: u64, fault: bool) {
+    fast_sys_invalidate_region(address);
     control().invalidate_system_page(address);
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);

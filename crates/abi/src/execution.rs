@@ -82,7 +82,10 @@ use crate::{
 /// 76: `cache::MAX_LIVE` 4096 (was 1024).
 /// 77: Expanded `writers` (`512 Ki` entries, window `64`) and shared `PtPage`-pooled `root_cache` (`2048` PT pages).
 /// 78: `MAX_LINK_POINTS` 8 (was 4), `REGION_MAX_WORDS_TO_STOP` 512 (was 256).
-pub const MODE: u64 = 78;
+/// 79: 4-way `DL1` experiment (reverted to 2-way `DL1`: `L1_SET_BITS = 15`, `L1_WAYS = 2`, `SEGMENT_SLOTS = [3, 5]`).
+/// 80: `Control::flag_lookahead_off` (`debug.translation.flag_lookahead`).
+/// 81: pure-integer EL1 fast `SYSCALL`/`SYSRET` gate (`Control::fast_sys`).
+pub const MODE: u64 = 81;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2796,6 +2799,56 @@ pub mod cache {
         /// Each entry holds [linear page | read (1) | write (2), physical page]. Every CR3
         /// load (including NOFLUSH) discards all entries, so no PCID or global tags are needed.
         system_tlb: [[u64; 2]; 8],
+        /// Same-page cross-block flag lookahead kill switch (`debug.translation.flag_lookahead`: 0 on, 1 off).
+        pub flag_lookahead_off: u64,
+        /// Per-vCPU state and counters for the pure-integer EL1 fast `SYSCALL`/`SYSRET` gate (`gates.S`).
+        pub fast_sys: FastSyscall,
+    }
+    /// Direct-mapped slot counts for `FastSyscall::syscall_sites` and `FastSyscall::sysret_sites`.
+    pub const FAST_SYSCALL_SLOTS: usize = 16;
+    pub const FAST_SYSRET_SLOTS: usize = 4;
+    /// Per-vCPU state read/updated by `fast_sync_gate` in `gates.S` for zero-FP-save `SYSCALL`/`SYSRET`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FastSyscall {
+        pub armed: u64,
+        pub lstar_entry: u64,
+        pub lstar: u64,
+        pub fmask: u64,
+        pub cs_cpl0_lo: u64,
+        pub ss_cpl0_lo: u64,
+        pub cs_cpl3_lo: u64,
+        pub ss_cpl3_lo: u64,
+        pub verw_gdt_base: u64,
+        pub verw_gdt_limit: u64,
+        pub ttbr0_cpl0: u64,
+        pub ttbr1_cpl0: u64,
+        pub ttbr0_cpl3: u64,
+        pub ttbr1_cpl3: u64,
+        pub tcr_epd1_off: u64,
+        pub tcr_epd1_on: u64,
+        pub l1_table_cpl0: u64,
+        pub l1_table_cpl3: u64,
+        pub dl1_cpl3: u64,
+        pub dispatch_miss_va: u64,
+        pub cr0_am: u64,
+        pub stop_at: u64,
+        pub deadline: u64,
+        pub pending_ptr: u64,
+        pub barrier_req_ptr: u64,
+        pub events_ptr: u64,
+        pub io_req_ptr: u64,
+        pub io_ack_ptr: u64,
+        pub lstar_context: u64,
+        pub sysret_context: u64,
+        pub syscall_context: u64,
+        pub lstar_global: u64,
+        /// Per-slot bitmask (bit `slot`) indicating whether `sysret_sites[slot]` came from a global kernel page.
+        pub sysret_global_mask: u64,
+        pub syscall_hits: u64,
+        pub sysret_hits: u64,
+        pub syscall_sites: [[u64; 2]; FAST_SYSCALL_SLOTS],
+        pub sysret_sites: [[u64; 2]; FAST_SYSRET_SLOTS],
     }
     /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
     #[repr(C)]
@@ -10063,7 +10116,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 78);
+        assert_eq!(MODE, 81);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);

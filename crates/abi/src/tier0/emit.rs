@@ -11,12 +11,11 @@ use super::{
 };
 use crate::code_object::{
     CLASS_FPR, CLASS_GPR, EFFECTS_NONE, EXT_NONE, INTENT_READ, INTENT_WRITE, NONE32, NO_REG,
-    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_FS, SEG_GS, SEG_SS, STRING_REP,
-    STRING_REPNE, STRING_REP_NONE, Site, StringCompletion, StringOp, WB_NONE, WB_POST, WB_PRE,
-    kind,
+    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_FS, SEG_GS, SEG_SS, Site, WB_NONE,
+    WB_POST, WB_PRE, kind,
 };
 use crate::execution::{
-    LinkPoint, RELOC_MOVE, SRA, SREG_CS, SREG_DS, SREG_ES, SREG_FS, SREG_GS, SREG_SS, XMM_VREG,
+    LinkPoint, RELOC_MOVE, SRA, XMM_VREG,
     cache::{MAX_RELOCS, SEGMENT_SLOTS},
     frame, logical_immediate, svc,
 };
@@ -1061,12 +1060,6 @@ impl<'a> Emitter<'a> {
                 if i.op < 0xa2 {
                     self.clear_aligned(0);
                 }
-            }
-            0xa4..=0xa7 | 0xaa..=0xaf => {
-                self.clear_aligned(0);
-                self.clear_aligned(1);
-                self.clear_aligned(6);
-                self.clear_aligned(7);
             }
             0xb0..=0xb7 => self.clear_x86_reg(i.opreg(), 1, i.rex),
             0xb8..=0xbf => self.clear_aligned(i.opreg()),
@@ -3600,11 +3593,6 @@ impl<'a> Emitter<'a> {
                         comp,
                     )?;
                 }
-            }
-
-            // String ops: MOVS (A4/A5), CMPS (A6/A7), STOS (AA/AB), LODS (AC/AD), SCAS (AE/AF)
-            0xa4..=0xa7 | 0xaa..=0xaf => {
-                self.emit_string_op(i, bsize, guest_off, insn_nat_off)?;
             }
 
             // MOV r8, imm8 (B0..B7) / MOV r, imm (B8..BF)
@@ -6581,88 +6569,6 @@ impl<'a> Emitter<'a> {
             )?;
             self.code.mov_reg(pw, gpr(4), SCR_ADDR)?;
         }
-        Ok(())
-    }
-
-    // ---- REP / String Helper (A4..A7, AA..AF -> inline brk #18) ----
-
-    fn emit_string_op(
-        &mut self,
-        i: &Insn,
-        size: u8,
-        guest_off: u32,
-        insn_nat_off: u32,
-    ) -> Result<(), ()> {
-        let op = match i.op {
-            0xa4 | 0xa5 => StringOp::Movs,
-            0xa6 | 0xa7 => StringOp::Cmps,
-            0xaa | 0xab => StringOp::Stos,
-            0xac | 0xad => StringOp::Lods,
-            _ => StringOp::Scas,
-        };
-        let repeat = match i.rep {
-            0 => STRING_REP_NONE,
-            0xf3 => STRING_REP,
-            0xf2 if matches!(op, StringOp::Cmps | StringOp::Scas) => STRING_REPNE,
-            _ => STRING_REP,
-        };
-        let src_seg = if matches!(op, StringOp::Stos | StringOp::Scas) {
-            SREG_DS as u8
-        } else {
-            match i.seg {
-                Seg::Es => SREG_ES as u8,
-                Seg::Cs => SREG_CS as u8,
-                Seg::Ss => SREG_SS as u8,
-                Seg::Fs => SREG_FS as u8,
-                Seg::Gs => SREG_GS as u8,
-                Seg::None | Seg::Ds => SREG_DS as u8,
-            }
-        };
-        let sc = StringCompletion {
-            length: i.len,
-            op,
-            width: size,
-            repeat,
-            addr32: false,
-            src_seg,
-        };
-        // Canonicalize cf_inv = true before `cbz`/`brk #18` so both the zero-count skip path
-        // and the resident `tier0_string_op` resume path agree on cf_inv = true.
-        self.ensure_cf_inverted(true)?;
-        if repeat != STRING_REP_NONE {
-            self.code.cbz(self.ptr_wide(), gpr(1), 2)?;
-        }
-        let nat_off = self.code.brk(18)?;
-        self.push_site(Site {
-            native_offset: nat_off,
-            guest_offset: guest_off,
-            guest_offset2: sc.encode(),
-            insn_native_offset: insn_nat_off,
-            imm: 0,
-            kind: kind::STRING_OP,
-            width: size,
-            intent: if matches!(op, StringOp::Movs | StringOp::Stos) {
-                INTENT_WRITE
-            } else {
-                INTENT_READ
-            },
-            rmw: RMW_NONE,
-            segment: SEG_DS,
-            base_reg: NO_REG,
-            index_reg: NO_REG,
-            extend: EXT_NONE,
-            shift: 0,
-            writeback: WB_NONE,
-            writeback_delta: 0,
-            data_reg: [0, 0],
-            data_class: CLASS_GPR,
-            nzcv: 0,
-            cf_inverted: 1,
-            flags_written_before: 0,
-            ordering: ORD_PLAIN,
-            completed_effects: EFFECTS_NONE,
-            located: 1,
-        })?;
         Ok(())
     }
 

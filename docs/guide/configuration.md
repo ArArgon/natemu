@@ -500,6 +500,7 @@ These keys live under `[debug.translation]`, `[debug.run]`, and `[debug.profile]
 | `debug.translation.promotion_hot_threshold` | `unsigned` | `12` | `TIER0` samples on a 4 KiB page before queuing deferred page turnover (`0` = `Warm`-only) |
 | `debug.translation.promotion_fallback_samples` | `unsigned` | `2` | Extra samples past the turnover threshold before forcing a bounded fallback stop |
 | `debug.translation.promotion_region_threshold` | `unsigned` | `20` | `fexc` samples on a 4 KiB page before queuing Variant C region turnover (`0` disables `fexc -> region` turnover) |
+| `debug.translation.flag_lookahead` | `bool` | `true` | Enable same-page cross-block flag liveness lookahead in Tier-0 and `fexc` (`false` restores full arithmetic flag materialization at every block boundary) |
 | `debug.run.counters` | `bool` | `false` | Print per-vCPU `natemu-fp-traps`, `natemu-system-counts`, `natemu-unified` JSON, and `natemu-promotion` JSON on stderr at exit |
 | `debug.profile.name` | `path` (optional) | unset | Write `NAME.samples` and `NAME.objects` (`profile`-feature resident builds) |
 | `debug.profile.interval_us` | `unsigned` (optional) | unset (`250`) | Sampler bell interval in microseconds |

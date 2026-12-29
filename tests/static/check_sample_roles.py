@@ -59,7 +59,7 @@ U64, K64 = 0x40_1000, 0xffff_ffff_8100_1000
 CORPUS = {
     'push rbx; ret': (64, [], U64, '53c3', {'stack_check', 'guard_check', 'exit_computed'},
                       None, {}),
-    'mov [rdi+8],rax; mov [rdi],ecx; jmp': (64, [], U64, '48894708890feb00', {'split_check', 'split_stub', 'exit_literal'},
+    'mov [rdi+8],rax; mov [rdi],ecx; jmp': (64, [], U64, '48894708890feb00', {'stack_check', 'fex_mem', 'exit_literal', 'stub'},
                                             None, {}),
     'mov rax,[rdi+8]; ret': (64, [], U64, '488b4708c3', {'fex_mem', 'guard_check'},
                              None, {}),
@@ -118,7 +118,7 @@ WANT = {'no_afp': {
     'push rbx; ret':
         'entry stack_check*2 fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub*2',
     'mov [rdi+8],rax; mov [rdi],ecx; jmp':
-        'entry split_check*4 fex_mem split_check*3 fex_mem exit_literal*3 split_stub*4 literal',
+        'entry stack_check*3 fex_mem*2 exit_literal*3 stub*3',
     'mov rax,[rdi+8]; ret':
         'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub literal',
     'call rel32':
@@ -210,11 +210,11 @@ HAND = {
                       (0xca14_4280, 'guard_check', 'eor x0, x20, x20, lsl #16: the target is canonical'),
                       (0x9100_2108, 'fex_alu', 'add x8, x8, #8: RSP after the pop'),
                       (0xaa14_03e0, 'exit_computed', 'mov x0, x20: the computed exit')],
-    'mov [rdi+8],rax; mov [rdi],ecx; jmp': [(0x9100_2161, 'split_check', 'add x1, x11, #8: the store address the check needs'),
-                                            (0x9100_1c20, 'split_check', 'add x0, x1, #7: its last byte'),
-                                            (0xca01_0000, 'split_check', 'eor x0, x0, x1: same page?'),
+    'mov [rdi+8],rax; mov [rdi],ecx; jmp': [(0x9100_3d60, 'stack_check', 'add x0, x11, #15: end of the two-store range'),
+                                            (0xca0b_0000, 'stack_check', 'eor x0, x0, x11: same page?'),
                                             (0xf900_0564, 'fex_mem', 'str x4, [x11, #8]: the store'),
-                                            (0xb900_0167, 'fex_mem', 'str w7, [x11]: the second store, ECX')],
+                                            (0xb900_0167, 'fex_mem', 'str w7, [x11]: the second store, ECX'),
+                                            (0x9240_0960, 'stub', 'and x0, x11, #7: cold alignment filter')],
     'mov rax,[rdi+8]; ret': [(0xf940_0564, 'fex_mem', 'ldr x4, [x11, #8]: direct load into RAX')],
     'add dword [rdi+8],1; dec rcx; jnz': [(0xb940_0974, 'fex_mem', 'ldr w20, [x11, #8]: the load half'),
                                           (0x1100_0695, 'fex_alu', 'add w21, w20, #1: flag-free add before store'),

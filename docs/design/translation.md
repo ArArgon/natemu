@@ -104,7 +104,8 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 ## Dispatch and links
 
 - **L1.** Each code context has a dispatcher slot (VM-wide numbering, `vm_slot`) that hashes the RIP (bits 14:0 folded
-  with 29:15 and 44:30) into a two-way data table (`cache::DL1`; `dispatch_template` in `crates/runtime/src/gates.S`)
+  with 29:15 and 44:30) into a 2-way set-associative data table (`cache::DL1`, 32K sets × 2 ways = 1 MiB/table,
+  `L1_SET_BITS = 15`, `L1_WAYS = 2`, `SEGMENT_SLOTS = [3, 5]`; `dispatch_template` in `crates/runtime/src/gates.S`)
   and branches to the entry found, or to `svc #MISS`. Filling or emptying an entry is two stores. `cache::bind_slot`
   delegates to `cache_s1::bind_slot_in`: while `slots_full == 0` it claims a VM slot via `claim_slot`; once
   `slots_full != 0` it falls back to read-only `cache_s1::find_slot` (`SeqCst` scan without `compare_exchange`) so
@@ -141,6 +142,19 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   32-bit/compat mode, uncached/faulting cases, or other MSRs). Live `ECX` is re-checked on each visit, and the ordinary
   resident transaction still performs full architectural validation (e.g. APIC mode, lazy EOI sync, `#GP`). The
   `x3-cases` test changes ECX and then disables the APIC at a single RDMSR site.
+- **Pure-integer EL1 fast `SYSCALL`/`SYSRET` gate (`fast_sync_gate` in `crates/runtime/src/gates.S`, `Control::fast_sys`).**
+  In non-`perf`/`profile`/`io-test-hooks` builds, lower-EL synchronous exceptions (`vector 8`) enter `fast_sync_gate`
+  before `save_native`, spilling only 8 non-SRA scratch GPRs (64 B; zero `q0..q31` save/restore and zero `FPCR`/`FPSR`
+  writes). When `ESR_EL1` is `svc #LINK`, `fast_sys.armed != 0`, and no `stop_at`, GIC IRQ (`ISR_EL1.I`), local
+  invalidation, VM store barrier, I/O window request, LAPIC/Hyper-V timer deadline, or pending `Events` are due, it
+  serves cached 64-bit `SYSCALL` (16-entry direct-mapped `syscall_sites` → pre-resolved `lstar_entry`) and 64-bit
+  `SYSRET` (4-entry `sysret_sites` with per-slot `sysret_global_mask` → inline 2-way CPL-3 `DL1` probe) directly to
+  `eret`, banking/zeroing CPL-0 frame mirrors, updating `RFLAGS`/`CS`/`SS`/`CPL`/`synced`, and switching
+  `TTBR1`/`TTBR0`/`TCR_EL1.EPD1` with precomputed roots. Any miss, fault, `TF`/`AC`, non-canonical `RCX`, or active
+  `x87` state restores the 8 scratch GPRs and falls straight through to `save_native` → `finish` → `sys_fast`, which
+  lazily populates and re-arms `fast_sys` (disarmed on any root/MSR/mode/slot change, 2 MiB region-scoped `INVLPG`/`#PF`
+  including forward/backward straddles, or code-page kill). `fast_sys.{syscall,sysret}_hits` fold into `system_counts`
+  (`0x23`/`0x24`) on reporting.
 - **In-frame operations.** `sys_fast` also runs far JMP/CALL/RET, while non-linking in-frame helpers
   (`RDTSC`/`RDTSCP`/`RDPID`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `SYSCALL`/`SYSRET`, 64-bit
   `XSAVE`/`XSAVEOPT`/`XSAVEC`/`XRSTOR` over single-page Normal-WB guest RAM shadows, CPL-0 Hyper-V `ud2` hypercalls at
@@ -308,26 +322,17 @@ blocks.
     changes. Orthogonal to `debug.translation.promotion` (all four `(tier0, promotion)` combinations are valid; with
     `tier0 = false, promotion = true`, hot `fexc` pages still promote to Variant C multiblock regions).
 - **Subset & ABI contract:** covers core 32- and 64-bit integer instructions — including `DIV`/`IDIV` (8/16/32-bit
-  inline without modifying `NZCV` + cold `kind::DIVIDE` `brk #3`; 64-bit via in-frame `svc::DIV_U`/`svc::DIV_S`),
+  inline without modifying `NZCV` + cold `kind::DIVIDE` `brk #3`; 64-bit via resident `svc::DIV_U`/`svc::DIV_S` + cold
+  `kind::DIVIDE` `brk #3`),
   `SHLD`/`SHRD` (32/64-bit and 16-bit imm8 `<= 16`), `POPCNT`, `SAHF`/`LAHF`, `PUSHF`/`PUSHFD`/`PUSHFQ`, `XLAT`,
   `LOOPNE`/`LOOPE`/`LOOP`/`JECXZ`/`JRCXZ`, `LFENCE`/`MFENCE`/`SFENCE`, `MOVNTI`, `RCL`/`RCR` (except memory `CL` and
   zero-count imm8), `CMPXCHG8B`/`CMPXCHG16B` (`caspal`), and 32-bit 1-byte `INC`/`DEC` — plus `LOCK` atomics / memory `XCHG`,
-  `REP`/string operations (`MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS`) via inline `kind::STRING_OP` (`brk #18`), and leaf
-  SSE moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`). Leaves FP/SIMD beyond leaf moves, `0x67` addressing,
-  system instructions, and a first instruction that crosses the page to `fexc`. Emits directly to FEX's exact `slice1`
-  register map (`SRA`, where `SRA32 == SRA[0..8]`), boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27`
-  AF), and commit-after-memory `Site` contracts so faults, split stores, split locks, and doorbell `cache::tail` stops
-  work identically to `fexc` blocks.
-- **Inline string helper (`kind::STRING_OP`, `brk #18`):** `MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS` (with or without `REP*`,
-  carrying a `StringCompletion` record) emit inline `brk #18` (preceded by a `cbz` zero-count skip for `REP*` so
-  zero-count loops stay in EL0) without cutting the block. On trap, `execution/strings.rs::tier0_string_op` runs up to
-  16 chunks via an intra-page Normal-WB RAM bulk fast path (`try_bulk_ram`, honoring `IA32_MISC_ENABLE` fast strings,
-  `UC`/`WT`/`WP` memory types, watchpoints, AC, code-page marks with `cache::rechecked`, forward `MOVS` overlap, and
-  32-bit 4 GiB offset limits) while polling pending GIC IRQs (`ISR_EL1.I`) and `events::held` between chunks, falling
-  back to `execute` for page crossings, uncached/device/MMIO pages, or code writes; when finished cleanly with the code
-  store intact and no pending interrupts, invalidations, barriers, or stops, it updates `RAX`/`RCX`/`RSI`/`RDI` (plus
-  `NZCV`/`PF`/`AF` for `CMPS`/`SCAS`) in the captured frame and resumes directly at `elr + 4` (`try_tier0_step` keeps
-  `string_helper_ok = false` so uncached/single-step blocks retain `fexc`'s EL0 single-element path).
+  and leaf SSE moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`). Leaves `REP`/string operations (`MOVS`, `STOS`,
+  `LODS`, `CMPS`, `SCAS` — which `fexc` compiles into zero-trap native EL0 loops), FP/SIMD beyond leaf moves, `0x67`
+  addressing, system instructions, and a first instruction that crosses the page to `fexc`. Emits directly to FEX's
+  exact `slice1` register map (`SRA`, where `SRA32 == SRA[0..8]`), boundary flag convention (`NZCV` with `C = !CF`,
+  `x26` PF, `x27` AF), and commit-after-memory `Site` contracts so faults, split stores, split locks, and doorbell
+  `cache::tail` stops work identically to `fexc` blocks.
 - **32-bit compatibility mode & segments (`EmitConfig::{bits32, seg_null, seg_limited}`):** reuses the 64-bit decoder,
   liveness pass, and emitter with 32-bit pointer/stack width (`and x0, x8, #3` stack checks, 32-bit EA wrap, 3-word
   `load_rip_u32` relocations for lazy `cache::share` PIC, and a `base == index` `DirectIndex` guard so `access_aborted`
@@ -350,7 +355,13 @@ blocks.
   `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites
   the copied register. Both instructions must be free of fault sites and exits. The emitter substitutes both reads
   when the second instruction reads its destination twice. These choices add no block pass or allocation.
-- **Flags on conditional exits.** An adjacent `TEST` or 32/64-bit `CMP` can move flag setup into the taken
+- **Flags on conditional exits and cross-block lookahead (`debug.translation.flag_lookahead`, default `true`).** Both
+  Tier-0 (`crates/abi/src/tier0/liveness.rs`) and `fexc` (`LookaheadExitFlags` in `tools/fexc/fexc.cpp`, gated by
+  `--no-flag-lookahead`) look up to 16 instructions ahead on the same 4 KiB page across non-step, unfenced block exits
+  (stopping conservatively with all 6 arithmetic flags live before any faulting site, unsupported/system op, or page
+  boundary) to elide provably dead exit flag updates. Setting `debug.translation.flag_lookahead = false` disables this
+  lookahead in both compilers (`Control::flag_lookahead_off` for Tier-0, `--no-flag-lookahead` for `fexc`, part of the
+  compile cache key). Within a block, an adjacent `TEST` or 32/64-bit `CMP` can move flag setup into the taken
   exit stub when the branch target is canonical, the condition does not read parity, and neither PF nor AF is
   live on fallthrough. A wide self-`TEST` followed by `JZ` or `JNZ` can use `CBZ` or `CBNZ` if all fallthrough
   flags are dead. Other compares keep the difference in the parity register and defer only the auxiliary-carry
@@ -359,7 +370,11 @@ blocks.
 - **MOV & stack store checks.** Forward per-block 8-byte GPR alignment tracking (`aligned_mask`, gated by
   `EmitConfig::push_run_ok` bound to `stack_traps < STACK_TRAP_LIMIT`) lets the first naturally aligned 2/4/8-byte `RSP`
   store emit `fexc`'s 2-word `kind::STACK` check (`and x0, x8, #7; cbnz x0, brk #10`) and propagate alignment across
-  stack/frame instructions. Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
+  stack/frame instructions. In `fexc`, straight-line runs of >=2 naturally aligned 4- or 8-byte stores to a non-`RSP`
+  general register covering a bounded span (`span <= 128`, `Imm % W == 0`) emit a single same-page range check
+  (`add x0, xR, #(span-1); eor x0, x0, xR; tbnz w0, #12, cold`) with a 2-instruction EL0 cold alignment filter
+  (`and x0, xR, #7|#3; cbz x0, resume; brk #10`, `site.imm = span` without incrementing `stack_traps`) so aligned
+  runs crossing a 4 KiB page boundary stay in EL0 without trapping to `step_from`. Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
   the same width, a plain common base, and displacements divisible by the width. The aligned path issues the stores
   in guest order. The unaligned path checks each access in turn, so a completed split resumes before any later
   check. This costs one extra `Site` per store except the last, whose original store instruction is reused.
@@ -461,11 +476,13 @@ bookkeeping.
   fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routes any `>8`
   colder external literal exits through `FexcSharedDispatchLabel` (`InsertGuestRIPMove(TMP1, NewRIP)` +
   `FexcDispatchExit()`, carrying `RELOC_GUEST_RIP_MOVE` verified by admission `computed_exits()`, 0 link slots;
-  `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, `CALL [mem]`/`PUSH [mem]`/
+  `fexc_region_limit_links`). Admits integer, `DIV`/`IDIV` (including 64-bit via `svc::DIV_U`/`svc::DIV_S`), plain
+  non-`LOCK` memory RMWs, straight-line LSE atomics (`LOCK` arithmetic/logic, memory `XCHG`, `CMPXCHG`, `XADD`,
+  `CMPXCHG8B`/`16B`; only `LOCK NEG` cuts), `CALL [mem]`/`PUSH [mem]`/
   `POP [mem]`, and standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA/`VMASKMOV*` scalar/vector ops plus `--bulk` inline AVX2
   gathers (setting `admitted.bulk`, keyed by `RegionKey.inline_flags`, cutting `x87`, `MMX`, `mmreg`, non-bulk or
-  `--no-inline-gather` gathers, `XSAVE`/`XRSTOR`, `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper
-  `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external
+  `--no-inline-gather` gathers, `XSAVE`/`XRSTOR`, `LOCK NEG`, `REP`/strings,
+  `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external
   exits while declining root `EVEX`, and any host breakpoint/limit/fence on the page). For 256-bit AVX2 loops (without
   `vzeroupper`/`vzeroall` or trapping FP modes on FP regions), `PlanRegionPinnedAVXHigh` pins up to `K <= 10` hottest
   `avx_high` halves across internal branches and backedges in `v{16-K}..v15` (`FPRFixed` 16..25, shrinking RA's FPR

@@ -240,8 +240,21 @@ def eret_problems(funcs, words, tops, profile=False):
     problems = []
     erets = [(n, a) for n, insns in funcs.items() for a, i in insns if i == 'eret']
     body = funcs.get('resume_exception', [])
-    if len(erets) != 1 or not body or erets[0] != ('resume_exception', body[-1][0]):
-        problems.append(f'ERET sites {[(short(n), hex(a)) for n, a in erets]}: want only resume_exception\'s last')
+    fast_body = funcs.get('fast_sync_gate', [])
+    fast_erets = [(n, a) for n, a in erets if n == 'fast_sync_gate']
+    other_erets = [(n, a) for n, a in erets if n != 'fast_sync_gate']
+    if len(other_erets) != 1 or not body or other_erets[0] != ('resume_exception', body[-1][0]):
+        problems.append(f'ERET sites {[(short(n), hex(a)) for n, a in erets]}: want resume_exception\'s last (plus fast_sync_gate)')
+    if len(fast_erets) != 1 or not fast_body:
+        problems.append(f'fast_sync_gate ERET sites {[(short(n), hex(a)) for n, a in fast_erets]}: want exactly one')
+    else:
+        fi = [i for _, i in fast_body]
+        eret_idx = next(k for k, (a, _) in enumerate(fast_body) if a == fast_erets[0][1])
+        if fi[0] != 'sub sp, sp, #0x40' or eret_idx < 1 or fi[eret_idx - 1] != 'add sp, sp, #0x40':
+            problems.append('fast_sync_gate does not allocate/release its 64-byte scratch frame around ERET')
+        bail_idx = [k for k, i in enumerate(fi) if re.fullmatch(r'b 0x[0-9a-f]+ <exception_capture>', i)]
+        if len(bail_idx) != 1 or bail_idx[0] < 1 or fi[bail_idx[0] - 1] != 'add sp, sp, #0x40':
+            problems.append('fast_sync_gate bailout does not release its 64-byte scratch frame before exception_capture')
     o = lambda n: f'#{n:#x}'
     # X2: first, x3 != 0 sets SCTLR_EL1.A (x86 alignment checking for the code entered).
     want = (['cbz x3, SKIP', 'mrs x9, sctlr_el1', 'orr x9, x9, #0x2', 'msr sctlr_el1, x9', 'isb',
@@ -305,10 +318,10 @@ def eret_problems(funcs, words, tops, profile=False):
             problems += skip_targets(gate, funcs[gate], {'tbz w9, #0x1, SKIP': 'mrs x9, sp_el0'})
     vec = funcs.get('vectors', [])
     branches = [(a - vec[0][0], i) for a, i in vec if i != 'nop'] if vec else []
-    target = lambda k: 'irq_gate' if k == 9 else 'exception_capture'
+    target = lambda k: 'irq_gate' if k == 9 else 'fast_sync_gate' if k == 8 else 'exception_capture'
     if [a for a, _ in branches] != [128 * k for k in range(16)] or \
             any(not re.fullmatch(rf'b 0x[0-9a-f]+ <{target(k)}>', i) for k, (_, i) in enumerate(branches)):
-        problems.append('vectors are not 16 branches at 128-byte spacing, the tenth (lower EL IRQ) to irq_gate, the others to exception_capture')
+        problems.append('vectors are not 16 branches at 128-byte spacing, vector 8 to fast_sync_gate, vector 9 to irq_gate, others to exception_capture')
     return problems
 
 

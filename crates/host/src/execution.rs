@@ -675,9 +675,10 @@ impl Backing {
                 "natemu-fp-traps vcpu {v} traps {} steps {} hist {:?}",
                 c.fp_traps, c.fp_steps, c.fp_hist
             );
+            let sc = effective_system_counts(&c);
             let kinds: Vec<String> = (0..128)
-                .filter(|&k| c.system_counts[k] != 0)
-                .map(|k| format!("{k:x}:{}", c.system_counts[k]))
+                .filter(|&k| sc[k] != 0)
+                .map(|k| format!("{k:x}:{}", sc[k]))
                 .collect();
             eprintln!(
                 "natemu-system-counts vcpu {v} stack {} kinds {} cold_exits {}",
@@ -687,8 +688,19 @@ impl Backing {
             );
             eprintln!("natemu-unified vcpu {v} {}", unified_json(&c.unified));
             eprintln!("natemu-promotion vcpu {v} {}", promotion_json(&c.promotion_stats));
+            eprintln!(
+                "natemu-fast-sys vcpu {v} syscall_hits {} sysret_hits {}",
+                c.fast_sys.syscall_hits, c.fast_sys.sysret_hits
+            );
         }
     }
+}
+/// Folds pure-integer `fast_sync_gate` SYSCALL/SYSRET hits into `Control::system_counts` for telemetry parity.
+fn effective_system_counts(c: &cache::Control) -> [u64; 128] {
+    let mut sc = c.system_counts;
+    sc[natemu_abi::execution::system::SYSCALL as usize] += c.fast_sys.syscall_hits;
+    sc[natemu_abi::execution::system::SYSRET as usize] += c.fast_sys.sysret_hits;
+    sc
 }
 /// Every vCPU's block of the backing, held by its mapping ([`Backing::blocks`]): what the sampler and the performance log's
 /// snapshots read while the vCPUs run.
@@ -2502,15 +2514,18 @@ impl K1 {
             l1_counts: c.l1_counts,
             dispatch_misses: 0,
             systems: K1Systems {
-                kinds: (0..128)
-                    .filter(|&k| c.system_counts[k] != 0)
-                    .map(|k| {
-                        (
-                            format!("{k:#x}"),
-                            [c.system_counts[k], us(c.system_ticks[k])],
-                        )
-                    })
-                    .collect(),
+                kinds: {
+                    let sc = effective_system_counts(&c);
+                    (0..128)
+                        .filter(|&k| sc[k] != 0)
+                        .map(|k| {
+                            (
+                                format!("{k:#x}"),
+                                [sc[k], us(c.system_ticks[k])],
+                            )
+                        })
+                        .collect()
+                },
                 from: (0..32)
                     .filter(|&b| c.system_from[b] != 0)
                     .map(|b| (natemu_abi::execution::perf::from_name(b), c.system_from[b]))
@@ -5362,6 +5377,7 @@ pub struct Compiler {
     /// Stage 2 Variant C single-page region compile outcomes (attempts, declines, cache hits, negative hits, unexpected admission failures).
     pub region_compiles: u64,
     pub region_declined: u64,
+    pub region_decline_reasons: std::collections::BTreeMap<String, u64>,
     pub region_cache_hits: u64,
     pub region_neg_hits: u64,
     pub region_admission_failures: u64,
@@ -5406,6 +5422,9 @@ pub struct Compiler {
     /// `svc #STRING` (the oracle the i6b cases compare the inline code with). Tests only: `debug.translation.inline_string`.
     /// Part of the request, so of the persistent cache's key.
     pub inline_string: bool,
+    /// Same-page cross-block flag liveness lookahead (the default); false sends fexc `--no-flag-lookahead`
+    /// (`debug.translation.flag_lookahead`, taken at [`Compiler::new`]). Part of the request, so of the persistent cache's key.
+    pub flag_lookahead: bool,
     /// PIC study stage 2: the resident's [`cache::Control::pic`] ([`cache::PIC_USER`] by default; the program driver's
     /// [`cache::PIC_ALL`]); `debug.translation.pic` (off, user, user64, all) overrides it (`user64`: 32-bit code not shared, copied).
     pub pic: u64,
@@ -5657,6 +5676,7 @@ impl Compiler {
         let mut compiler = Self::with_features(fexc, supported, max_instructions);
         compiler.inline_gather = debug.translation.inline_gather;
         compiler.inline_string = debug.translation.inline_string;
+        compiler.flag_lookahead = debug.translation.flag_lookahead;
         compiler.check_reuse = debug.translation.check_reuse;
         compiler.page_currency = debug.translation.page_currency.word();
         compiler.use_in_process = !debug.translation.fexc_subprocess;
@@ -5693,6 +5713,7 @@ impl Compiler {
             compiles: 0,
             region_compiles: 0,
             region_declined: 0,
+            region_decline_reasons: std::collections::BTreeMap::new(),
             region_cache_hits: 0,
             region_neg_hits: 0,
             region_admission_failures: 0,
@@ -5713,6 +5734,7 @@ impl Compiler {
             inline_gather: true,
             fp_trap_flags: true,
             inline_string: true,
+            flag_lookahead: true,
             pic: cache::PIC_USER,
             deadline: COMPILE_DEADLINE,
             slowest: Duration::ZERO,
@@ -6673,6 +6695,7 @@ impl Compiler {
             (!self.inline_gather, b"--no-inline-gather"),
             (self.bits32 && self.fp_trap_flags, b"--fp-trap-flags"),
             (!self.inline_string, b"--string-svc"),
+            (!self.flag_lookahead, b"--no-flag-lookahead"),
         ] {
             if on {
                 arg(body, a);
@@ -6707,6 +6730,7 @@ impl Compiler {
     ) -> Result<Option<admission::Admitted>> {
         if !region_precheck(page, rip, cuts) {
             self.region_declined += 1;
+            *self.region_decline_reasons.entry("precheck".to_string()).or_default() += 1;
             return Ok(None);
         }
         #[cfg(feature = "testing")]
@@ -6721,7 +6745,9 @@ impl Compiler {
         let gating = if can_cache { self.gating() } else { [0; GATING] };
         let cache_key = can_cache.then(|| RegionKey {
             half: (rip >> 63) as u8,
-            inline_flags: u8::from(self.inline_string) | (u8::from(self.inline_gather) << 1),
+            inline_flags: u8::from(self.inline_string)
+                | (u8::from(self.inline_gather) << 1)
+                | (u8::from(self.flag_lookahead) << 2),
             page_off: (rip & 0xfff) as u16,
             page_sha256: crate::compile_cache::sha256(&[page]),
         });
@@ -6875,6 +6901,8 @@ impl Compiler {
         }
         if reply.code != 0 || reply.object.is_empty() {
             self.region_declined += 1;
+            let reason = parse_region_decline_reason(&reply.json);
+            *self.region_decline_reasons.entry(reason).or_default() += 1;
             if let Some(key) = cache_key {
                 self.answers.insert_region_declined(key, reply.read, gating);
             }
@@ -7411,6 +7439,7 @@ pub(crate) struct ControlWords {
     pub promotion_hot_threshold: u64,
     pub promotion_fallback_samples: u64,
     pub promotion_region_threshold: u64,
+    pub flag_lookahead_off: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -7446,6 +7475,7 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         promotion_hot_threshold: t.promotion_hot_threshold,
         promotion_fallback_samples: t.promotion_fallback_samples,
         promotion_region_threshold: t.promotion_region_threshold,
+        flag_lookahead_off: u64::from(!t.flag_lookahead),
     }
 }
 
@@ -7489,6 +7519,7 @@ mod control_words_tests {
                 promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
                 promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
                 promotion_region_threshold: cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
+                flag_lookahead_off: 0,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -7518,6 +7549,7 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.promotion_hot_threshold = 8).promotion_hot_threshold, 8);
         assert_eq!(w(&|d| d.translation.promotion_fallback_samples = 5).promotion_fallback_samples, 5);
         assert_eq!(w(&|d| d.translation.promotion_region_threshold = 15).promotion_region_threshold, 15);
+        assert_eq!(w(&|d| d.translation.flag_lookahead = false).flag_lookahead_off, 1);
         assert_eq!(w(&|d| d.memory.writable_on_read = false).writable_on_read_off, 1);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Check).ram_ipa_mode, cache::RAM_IPA_CHECK);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Off).ram_ipa_mode, cache::RAM_IPA_OFF);
@@ -7670,6 +7702,7 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, promotion_hot_threshold)), w.promotion_hot_threshold);
     area.write_record(at(offset_of!(cache::Control, promotion_fallback_samples)), w.promotion_fallback_samples);
     area.write_record(at(offset_of!(cache::Control, promotion_region_threshold)), w.promotion_region_threshold);
+    area.write_record(at(offset_of!(cache::Control, flag_lookahead_off)), w.flag_lookahead_off);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
@@ -8156,6 +8189,31 @@ fn mapping_frames(rip: u64, guest_bytes: u32, fetch: [u64; 2]) -> [u64; 2] {
     let crosses = (rip & 4095) as usize + guest_bytes as usize > 4096;
     [fetch[0], if crosses { fetch[1] } else { u64::MAX }]
 }
+/// Parse the `"reason"` field from a declined `fexc --region` JSON reply, defaulting to `"unknown"`.
+pub(crate) fn parse_region_decline_reason(json: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("reason")?.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+/// Format a per-reason Variant C decline tally for `debug.run.counters` output (empty when no declines occurred),
+/// ordered by descending count then ascending reason name.
+pub fn format_region_decline_reasons(reasons: &std::collections::BTreeMap<String, u64>) -> String {
+    if reasons.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, u64)> = reasons.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut out = String::from(" reasons");
+    for (k, v) in pairs {
+        out.push(' ');
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&v.to_string());
+    }
+    out
+}
 /// Fast host-side `iced-x86` pre-screen for Variant C single-page region requests.
 /// Returns `false` only when the entire same-page reachable instruction graph from `rip & 4095`
 /// (within the 128-instruction / 32-entry worklist budget) is provably a cut-free directed tree with
@@ -8223,7 +8281,7 @@ fn region_precheck(page: &[u8], rip: u64, cuts: &[u16]) -> bool {
             }
             seen[cur >> 6] |= 1u64 << (cur & 63);
             insns += 1;
-            if insn.has_lock_prefix() {
+            if insn.has_lock_prefix() && insn.mnemonic() == iced_x86::Mnemonic::Neg {
                 break;
             }
             let next = cur + len;
@@ -8760,12 +8818,13 @@ mod tests {
             .map(|t| format!("\"{}\":{}", NAMES[t], c.memory_types[t]))
             .collect();
         // Perf chunk 12: system instructions by kind ([count, transaction us]) and by the resident bucket that reached them.
+        let sc = effective_system_counts(&c);
         let kinds: Vec<String> = (0..128)
-            .filter(|&k| c.system_counts[k] != 0)
+            .filter(|&k| sc[k] != 0)
             .map(|k| {
                 format!(
                     "\"{k:#x}\":[{},{}]",
-                    c.system_counts[k],
+                    sc[k],
                     ticks_ns(c.system_ticks[k]) / 1000
                 )
             })
@@ -9825,7 +9884,10 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 78);
+        assert_eq!(exec::MODE, 81);
+        assert!(!exec::mode_accepted(80));
+        assert!(!exec::mode_accepted(79));
+        assert!(!exec::mode_accepted(78));
         assert!(!exec::mode_accepted(77));
         assert!(!exec::mode_accepted(76));
         assert!(!exec::mode_accepted(75));
@@ -12292,7 +12354,7 @@ mod tests {
                 }
             }
             args.extend(c.x87.iter().cloned());
-            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (c.bits32 && c.fp_trap_flags, "--fp-trap-flags"), (!c.inline_string, "--string-svc")] {
+            for (on, a) in [(c.cpl0, "--cpl0"), (c.tsc, "--tsc"), (c.bulk, "--bulk"), (!c.inline_gather, "--no-inline-gather"), (c.bits32 && c.fp_trap_flags, "--fp-trap-flags"), (!c.inline_string, "--string-svc"), (!c.flag_lookahead, "--no-flag-lookahead")] {
                 if on {
                     args.push(a.into());
                 }
@@ -12327,6 +12389,13 @@ mod tests {
             let args = String::from_utf8_lossy(&body[4..body.len() - 1]);
             assert_eq!(args.contains("--fp-trap-flags"), fp_trap_flags);
         }
+        let mut c_la = Compiler::with_features(Path::new("/nonexistent"), 0, None);
+        c_la.flag_lookahead = false;
+        let body = c_la.body_with(&[0x90], "0x1234".into(), None);
+        let disk = c_la.disk_body(&[0x90], 0x1234, None);
+        assert!(body.windows(b"--no-flag-lookahead\0".len()).any(|w| w == b"--no-flag-lookahead\0"));
+        assert!(disk.windows(b"--no-flag-lookahead\0".len()).any(|w| w == b"--no-flag-lookahead\0"));
+        assert_ne!(disk, Compiler::with_features(Path::new("/nonexistent"), 0, None).disk_body(&[0x90], 0x1234, None));
     }
     /// M2, with `FEXC` set: a request for 32-bit code asks fexc for `--bitness 32` (with `--push-run`, task 4), is admitted under
     /// the 32-bit rules, and its answer is kept and moved to other EIPs as 64-bit code's is (M2 reuse), apart from a 64-bit
@@ -15092,9 +15161,30 @@ mod tests {
         ]);
         assert!(region_precheck(&page, 0x40_1060, &[]));
 
-        // 6. Lock-cut before a loop (`lock inc qword [rdi]; jne -5`) -> false (root cut on LOCK).
+        // 6. LSE LOCK atomic loop (`lock inc qword [rdi]; jne -5`) -> true; LOCK NEG (`lock neg qword [rdi]; jne -6`) -> false.
         page[0x80..0x86].copy_from_slice(&[0xf0, 0x48, 0xff, 0x07, 0x75, 0xfa]);
-        assert!(!region_precheck(&page, 0x40_1080, &[]));
+        assert!(region_precheck(&page, 0x40_1080, &[]));
+        page[0x90..0x96].copy_from_slice(&[0xf0, 0x48, 0xf7, 0x1f, 0x75, 0xfa]);
+        assert!(!region_precheck(&page, 0x40_1090, &[]));
+
+        // Decline-reason parsing and formatting helpers + precheck tally on Compiler.
+        assert_eq!(parse_region_decline_reason(br#"{"status":"declined","reason":"root_cut:lock_neg"}"#), "root_cut:lock_neg");
+        assert_eq!(parse_region_decline_reason(br#"{"status":"declined","reason":"no_multiblock_gain"}"#), "no_multiblock_gain");
+        assert_eq!(parse_region_decline_reason(br#"{"status":"declined"}"#), "unknown");
+        assert_eq!(parse_region_decline_reason(b"not-json"), "unknown");
+        let mut c = Compiler::with_features(Path::new("/nonexistent/fexc"), u64::MAX, None);
+        assert!(c.compile_region(&page, 0x40_1000, &[], &mut ()).unwrap().is_none());
+        assert_eq!(c.region_declined, 1);
+        assert_eq!(c.region_decline_reasons.get("precheck").copied(), Some(1));
+        assert_eq!(c.region_decline_reasons.values().sum::<u64>(), c.region_declined);
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("no_multiblock_gain".to_string(), 3);
+        m.insert("precheck".to_string(), 10);
+        m.insert("root_cut:x87".to_string(), 3);
+        assert_eq!(
+            format_region_decline_reasons(&m),
+            " reasons precheck=10 no_multiblock_gain=3 root_cut:x87=3"
+        );
     }
 
     #[test]
@@ -17533,11 +17623,15 @@ mod tests {
         let _ = c.compile_region(&mod_page, rip1, &[], &mut ()).unwrap().expect("modified page");
         assert_eq!((c.region_compiles, c.region_cache_hits), (2, 2));
 
-        // 5. inline_string mismatch must miss cache.
+        // 5. inline_string and flag_lookahead mismatches must miss cache.
         c.inline_string = false;
         let _ = c.compile_region(&loop_page, rip1, &[], &mut ()).unwrap().expect("inline_string=false");
         assert_eq!((c.region_compiles, c.region_cache_hits), (3, 2));
         c.inline_string = true;
+        c.flag_lookahead = false;
+        let _ = c.compile_region(&loop_page, rip1, &[], &mut ()).unwrap().expect("flag_lookahead=false");
+        assert_eq!((c.region_compiles, c.region_cache_hits), (4, 2));
+        c.flag_lookahead = true;
 
         // 6. Straight-line page is rejected cheaply by `region_precheck` (0 extra fexc compiles).
         let mut plain_page = vec![0x90u8; 4096];
@@ -17548,24 +17642,31 @@ mod tests {
         assert!(d0.is_none());
         assert_eq!(c.region_compiles, compiles_before_plain, "straight-line page must be pre-filtered without fexc");
         assert_eq!((c.region_declined, c.region_neg_hits), (1, 0));
+        assert_eq!(c.region_decline_reasons.get("precheck").copied(), Some(1));
 
         // 7. Page that passes `region_precheck` (has a loop in iced-x86) but `fexc --region` declines
-        //    (e.g. loop containing 64-bit `div rcx` cut by Variant C) populates standalone RegionAnswers negative cache.
+        //    (x87 `fld1` loop cut as `root_cut:x87`) populates standalone RegionAnswers negative cache
+        //    and tallies `root_cut:x87` under `region_decline_reasons`.
         let mut cut_loop_page = vec![0x90u8; 4096];
-        // 0x00: div rcx (48 f7 f1); sub rbx, 1 (48 83 eb 01); jne 0x00 (75 f7); ret (c3)
-        let cut_loop: &[u8] = &[0x48, 0xf7, 0xf1, 0x48, 0x83, 0xeb, 0x01, 0x75, 0xf7, 0xc3];
+        // 0x00: fld1 (d9 e8); sub rbx, 1 (48 83 eb 01); jne 0x00 (75 f8); ret (c3)
+        let cut_loop: &[u8] = &[0xd9, 0xe8, 0x48, 0x83, 0xeb, 0x01, 0x75, 0xf8, 0xc3];
         cut_loop_page[..cut_loop.len()].copy_from_slice(cut_loop);
         let d1 = c.compile_region(&cut_loop_page, 0x7f12_3456_8000, &[], &mut ()).unwrap();
         assert!(d1.is_none());
         assert_eq!((c.region_declined, c.region_neg_hits), (2, 0));
+        assert_eq!(c.region_decline_reasons.get("root_cut:x87").copied(), Some(1));
+        assert_eq!(c.region_decline_reasons.values().sum::<u64>(), c.region_declined);
         let d2 = c.compile_region(&cut_loop_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
         assert!(d2.is_none());
         assert_eq!((c.region_declined, c.region_neg_hits), (2, 1));
+        assert_eq!(c.region_decline_reasons.values().sum::<u64>(), c.region_declined);
         // Full-page byte change on declined page misses negative cache.
         cut_loop_page[0xe00] ^= 0x55;
         let d3 = c.compile_region(&cut_loop_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
         assert!(d3.is_none());
         assert_eq!((c.region_declined, c.region_neg_hits), (3, 1));
+        assert_eq!(c.region_decline_reasons.get("root_cut:x87").copied(), Some(2));
+        assert_eq!(c.region_decline_reasons.values().sum::<u64>(), c.region_declined);
     }
 
     #[test]

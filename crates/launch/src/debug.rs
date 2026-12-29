@@ -185,6 +185,9 @@ keys! {
     translation.promotion_region_threshold: Kind::Unsigned, "20",
         "fexc samples on a 4 KiB page before queuing Variant C region turnover",
         |s, t| s.translation.promotion_region_threshold = unsigned(t)?;
+    translation.flag_lookahead: Kind::Bool, "true",
+        "enable same-page cross-block flag liveness lookahead in Tier-0 and fexc",
+        |s, t| s.translation.flag_lookahead = boolean(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -339,7 +342,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 60);
+        assert_eq!(KEYS.len(), 61);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

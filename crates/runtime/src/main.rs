@@ -34,12 +34,92 @@ global_asm!(include_str!("gates.S"),
     identity_table=const PRIVATE+0x11000,
     upper_root_pages=const (shadow::UPPER_ROOT-shadow::LOWER_ROOT)/4096,
     svc_miss=const natemu_abi::execution::svc::MISS,
+    svc_link=const natemu_abi::execution::svc::LINK as u64,
+    block_spsr=const 0x340u64,
     profile=const cfg!(feature = "profile") as u64,
     resume_time=const natemu_abi::execution::cache::LOOKUP_VA
         + (natemu_abi::execution::cache::PCID_STUDY + natemu_abi::sample::HEAD_RESUME_TIME) as u64,
     synced_ptr=const natemu_abi::execution::cache::LOOKUP_VA
         + (natemu_abi::execution::cache::CONTROL
             + offset_of!(natemu_abi::execution::cache::Control, synced_ptr)) as u64,
+    fast_sys_addr=const natemu_abi::execution::cache::LOOKUP_VA
+        + (natemu_abi::execution::cache::CONTROL
+            + offset_of!(natemu_abi::execution::cache::Control, fast_sys)) as u64,
+    barrier_epoch_addr=const natemu_abi::execution::cache::LOOKUP_VA
+        + (natemu_abi::execution::cache::CONTROL
+            + offset_of!(natemu_abi::execution::cache::Control, barrier_epoch)) as u64,
+    control_l1_table_addr=const natemu_abi::execution::cache::LOOKUP_VA
+        + (natemu_abi::execution::cache::CONTROL
+            + offset_of!(natemu_abi::execution::cache::Control, l1_table)) as u64,
+    state_va=const natemu_abi::execution::STATE_VA,
+    frame_va=const natemu_abi::execution::FRAME_VA,
+    msrs_va=const natemu_abi::execution::MSRS_VA,
+    lapic_va=const natemu_abi::execution::LAPIC_VA,
+    fs_armed=const offset_of!(natemu_abi::execution::cache::FastSyscall, armed),
+    fs_lstar_entry=const offset_of!(natemu_abi::execution::cache::FastSyscall, lstar_entry),
+    fs_lstar=const offset_of!(natemu_abi::execution::cache::FastSyscall, lstar),
+    fs_fmask=const offset_of!(natemu_abi::execution::cache::FastSyscall, fmask),
+    fs_cs_cpl0_lo=const offset_of!(natemu_abi::execution::cache::FastSyscall, cs_cpl0_lo),
+    fs_ss_cpl0_lo=const offset_of!(natemu_abi::execution::cache::FastSyscall, ss_cpl0_lo),
+    fs_cs_cpl3_lo=const offset_of!(natemu_abi::execution::cache::FastSyscall, cs_cpl3_lo),
+    fs_ss_cpl3_lo=const offset_of!(natemu_abi::execution::cache::FastSyscall, ss_cpl3_lo),
+    fs_verw_gdt_base=const offset_of!(natemu_abi::execution::cache::FastSyscall, verw_gdt_base),
+    fs_ttbr0_cpl0=const offset_of!(natemu_abi::execution::cache::FastSyscall, ttbr0_cpl0),
+    fs_ttbr0_cpl3=const offset_of!(natemu_abi::execution::cache::FastSyscall, ttbr0_cpl3),
+    fs_tcr_epd1_off=const offset_of!(natemu_abi::execution::cache::FastSyscall, tcr_epd1_off),
+    fs_l1_table_cpl0=const offset_of!(natemu_abi::execution::cache::FastSyscall, l1_table_cpl0),
+    fs_l1_table_cpl3=const offset_of!(natemu_abi::execution::cache::FastSyscall, l1_table_cpl3),
+    fs_dl1_cpl3=const offset_of!(natemu_abi::execution::cache::FastSyscall, dl1_cpl3),
+    fs_dispatch_miss_va=const offset_of!(natemu_abi::execution::cache::FastSyscall, dispatch_miss_va),
+    fs_cr0_am=const offset_of!(natemu_abi::execution::cache::FastSyscall, cr0_am),
+    fs_stop_at=const offset_of!(natemu_abi::execution::cache::FastSyscall, stop_at),
+    fs_deadline=const offset_of!(natemu_abi::execution::cache::FastSyscall, deadline),
+    fs_pending_ptr=const offset_of!(natemu_abi::execution::cache::FastSyscall, pending_ptr),
+    fs_barrier_req_ptr=const offset_of!(natemu_abi::execution::cache::FastSyscall, barrier_req_ptr),
+    fs_events_ptr=const offset_of!(natemu_abi::execution::cache::FastSyscall, events_ptr),
+    fs_io_req_ptr=const offset_of!(natemu_abi::execution::cache::FastSyscall, io_req_ptr),
+    fs_io_ack_ptr=const offset_of!(natemu_abi::execution::cache::FastSyscall, io_ack_ptr),
+    fs_syscall_hits=const offset_of!(natemu_abi::execution::cache::FastSyscall, syscall_hits),
+    fs_sysret_hits=const offset_of!(natemu_abi::execution::cache::FastSyscall, sysret_hits),
+    fs_syscall_sites=const offset_of!(natemu_abi::execution::cache::FastSyscall, syscall_sites),
+    fs_sysret_sites=const offset_of!(natemu_abi::execution::cache::FastSyscall, sysret_sites),
+    lapic_backlog=const offset_of!(natemu_abi::lapic::Lapic, backlog),
+    events_vectors=const offset_of!(natemu_abi::execution::cache::Events, vectors),
+    events_pending=const offset_of!(natemu_abi::execution::cache::Events, pending),
+    events_lint0=const offset_of!(natemu_abi::execution::cache::Events, lint0),
+    cpu_rflags=const offset_of!(natemu_abi::execution::State, cpu) + offset_of!(natemu_abi::execution::Cpu, rflags),
+    cpu_cpl=const offset_of!(natemu_abi::execution::State, cpu) + offset_of!(natemu_abi::execution::Cpu, cpl),
+    cpu_cr2=const offset_of!(natemu_abi::execution::State, cpu) + offset_of!(natemu_abi::execution::Cpu, cr2),
+    cpu_cr8=const offset_of!(natemu_abi::execution::State, cpu) + offset_of!(natemu_abi::execution::Cpu, cr8),
+    cpu_seg_cs=const offset_of!(natemu_abi::execution::State, cpu)
+        + offset_of!(natemu_abi::execution::Cpu, seg)
+        + natemu_abi::execution::SREG_CS * size_of::<natemu_abi::execution::Segment>(),
+    cpu_seg_ss=const offset_of!(natemu_abi::execution::State, cpu)
+        + offset_of!(natemu_abi::execution::Cpu, seg)
+        + natemu_abi::execution::SREG_SS * size_of::<natemu_abi::execution::Segment>(),
+    cpu_fs_base=const offset_of!(natemu_abi::execution::State, cpu)
+        + offset_of!(natemu_abi::execution::Cpu, seg)
+        + natemu_abi::execution::SREG_FS * size_of::<natemu_abi::execution::Segment>()
+        + offset_of!(natemu_abi::execution::Segment, base),
+    cpu_gs_base=const offset_of!(natemu_abi::execution::State, cpu)
+        + offset_of!(natemu_abi::execution::Cpu, seg)
+        + natemu_abi::execution::SREG_GS * size_of::<natemu_abi::execution::Segment>()
+        + offset_of!(natemu_abi::execution::Segment, base),
+    state_systems=const offset_of!(natemu_abi::execution::State, systems),
+    state_blocks=const offset_of!(natemu_abi::execution::State, blocks),
+    msr_kernel_gs_base_off=const (natemu_abi::cpu::msr(natemu_abi::cpu::MSR_KERNEL_GS_BASE).unwrap() * 8),
+    frame_flags=const natemu_abi::execution::frame::FLAGS,
+    frame_df=const natemu_abi::execution::frame::DF,
+    frame_fs_base=const natemu_abi::execution::frame::FS_BASE,
+    frame_gs_base=const natemu_abi::execution::frame::GS_BASE,
+    frame_kernel_gs_base=const natemu_abi::execution::frame::KERNEL_GS_BASE,
+    frame_cr2=const natemu_abi::execution::frame::CR2,
+    frame_cr8=const natemu_abi::execution::frame::CR8,
+    frame_verw_gdt_base=const natemu_abi::execution::frame::VERW_GDT_BASE,
+    frame_verw_gdt_limit=const natemu_abi::execution::frame::VERW_GDT_LIMIT,
+    frame_irr_any=const natemu_abi::execution::frame::IRR_ANY,
+    frame_watch_armed=const natemu_abi::execution::frame::WATCH_ARMED,
+    frame_x87_int_kept_rip=const natemu_abi::execution::frame::X87_INT_KEPT_RIP,
 );
 
 fn shared() -> *mut Shared {
