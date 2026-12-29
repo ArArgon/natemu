@@ -43,6 +43,8 @@ Quoted as written, with the date and the page that recorded them (many of those 
   correctly, Windows later." (owner, November 19, 2026; `docs/restructure/m2-32bit-design.md`)
 - Design principle: "the common cases are fast; rare cases [...] take the simplest correct slow path [...] rather than
   new bookkeeping" (owner, November 10, 2026; `docs/restructure/pic-plan.md`)
+- natemu is licensed under Apache-2.0; adapted files and submodule forks keep their own licenses ("Okay, let's do Apache
+  2.0", owner, December 29, 2026; in chat).
 
 ### 3D graphics in Windows guests
 

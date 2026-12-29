@@ -113,10 +113,16 @@ without returning to the macOS host process for each event.
 - **Emulation.** [CAPTIVE](https://tom-spink.com/publications/2016-hwaccel-xarch-virt/) explored hardware-assisted cross-architecture emulation.
   [FEX](https://github.com/FEX-Emu/FEX) powers the optimizing compiler. [iced-x86](https://github.com/icedland/iced) decodes x86 instructions.
 - **Devices.** natemu adapts code from [Cloud Hypervisor](third_party/cloud-hypervisor/PROVENANCE),
-  [OpenVMM](third_party/openvmm/PROVENANCE) and [FreeBSD bhyve](third_party/freebsd-bhyve/PROVENANCE).
-  [QEMU](https://www.qemu.org/) shaped the PC device models. libslirp provides networking.
+  [OpenVMM](third_party/openvmm/PROVENANCE), [FreeBSD bhyve](third_party/freebsd-bhyve/PROVENANCE) and
+  [QEMU](third_party/qemu/PROVENANCE). libslirp provides networking.
 - **Graphics.** The 3D stack builds on [Mesa](https://www.mesa3d.org/), [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer),
   [MoltenVK](https://github.com/KhronosGroup/MoltenVK), [UTM](https://github.com/utmapp), [Venera](docs/design/windows-3d-driver.md#venera),
   [DXMT](https://github.com/3Shain/dxmt) and Apple's D3DMetal.
 - **Boot and setup.** [UefiSeven and EDK II](third_party/uefiseven/PROVENANCE) informed Windows 7 video support.
   [Textual](https://github.com/Textualize/textual) powers the setup wizard and VM editor.
+
+## License
+
+natemu is licensed under the [Apache License, Version 2.0](LICENSE); see [NOTICE](NOTICE) for attribution notices.
+Adapted source files keep their original copyright and license headers, and submodule forks and separately built
+3D components remain under their own licenses.

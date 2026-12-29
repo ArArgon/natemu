@@ -1,0 +1,12 @@
+Source files natemu adapts from QEMU (https://www.qemu.org/, tag v11.1.2), MIT
+(the notices and text beside this file: LICENSE). Each adapted file's header names
+its upstream paths and differences from upstream.
+
+upstream path              tag      natemu file
+hw/char/serial.c           v11.1.2  crates/host/src/uart.rs
+hw/intc/i8259.c            v11.1.2  crates/host/src/pic.rs
+hw/intc/i8259_common.c     v11.1.2  crates/host/src/pic.rs
+hw/timer/i8254.c           v11.1.2  crates/host/src/pit.rs
+hw/timer/i8254_common.c    v11.1.2  crates/host/src/pit.rs
+hw/audio/pcspk.c           v11.1.2  crates/host/src/pit.rs
+hw/rtc/mc146818rtc.c       v11.1.2  crates/host/src/rtc.rs

@@ -3,6 +3,7 @@ name = "natemu"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license = "Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause AND MIT"
 
 [dependencies]
 natemu-abi = { path = "../abi" }

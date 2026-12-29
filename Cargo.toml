@@ -6,6 +6,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.97"
+license = "Apache-2.0"
 
 # Host binaries use clap from crates.io, pinned in Cargo.lock; the host library and test driver write their JSON
 # reports with serde and serde_json (likewise pinned).

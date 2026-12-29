@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (c) 2003-2004 Fabrice Bellard
+// Adapted from QEMU v11.1.2 hw/rtc/mc146818rtc.c (MIT; full notice in third_party/qemu/LICENSE).
+//
 //! L4b: the MC146818 RTC and its CMOS at ports 70H-71H, ISA IRQ 8, as QEMU 11.1.2's model (`hw/rtc/mc146818rtc.c`,
 //! the `pc` machine's: base year 2000 so the century byte at 32H counts, lost-tick policy `discard`), timed from V.
 //!

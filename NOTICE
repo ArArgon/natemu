@@ -1,0 +1,59 @@
+natemu
+Copyright 2026 natemu contributors
+
+This product includes software developed by the natemu contributors
+(https://github.com/ArArgon/natemu).
+
+---
+Third-party source code adapted, vendored, or attributed in this repository:
+
+1. Cloud Hypervisor and Chromium OS crosvm (Apache-2.0 AND BSD-3-Clause; pci/msix.rs: Apache-2.0 OR BSD-3-Clause)
+   Used in crates/qcow/, crates/host/src/pci/configuration.rs,
+   crates/host/src/pci/msix.rs, and crates/host/src/boot/smbios.rs.
+   Copyright 2017-2019 The Chromium OS Authors. All rights reserved.
+   Copyright (c) 2019-2021 Intel Corporation.
+   Copyright 2025-2026 The Cloud Hypervisor Authors. All rights reserved.
+   Copyright (c) Meta Platforms, Inc. and affiliates.
+   License texts and provenance: third_party/cloud-hypervisor/, crates/qcow/README.md,
+   and crates/qcow/LICENSES/.
+
+2. OpenVMM (MIT)
+   Used in crates/host/src/ps2.rs and crates/host/src/ps2/keyboard.rs.
+   Copyright (c) Microsoft Corporation.
+   License text and provenance: third_party/openvmm/.
+
+3. FreeBSD bhyve (BSD-2-Clause)
+   Used in crates/host/src/ps2.rs and crates/host/src/ps2/mouse.rs.
+   Copyright (c) 2014-2015 Tycho Nightingale <tycho.nightingale@pluribusnetworks.com>
+   Copyright (c) 2015 Nahanni Systems Inc.
+   License text and provenance: third_party/freebsd-bhyve/.
+
+4. QEMU (MIT)
+   Used in crates/host/src/uart.rs, crates/host/src/pic.rs,
+   crates/host/src/pit.rs, and crates/host/src/rtc.rs.
+   Copyright (c) 2003-2004 Fabrice Bellard.
+   Copyright (c) 2006 Joachim Henke.
+   Copyright (c) 2008 Citrix Systems, Inc.
+   Copyright (c) 2011-2012 Jan Kiszka, Siemens AG.
+   License text and provenance: third_party/qemu/.
+
+5. UefiSeven and EDK II OvmfPkg VbeShim (BSD-2-Clause)
+   Rewritten after and attributed in crates/host/src/boot/legacy_video.c.
+   Copyright (c) 2020 Seungjoo Kim.
+   Copyright (c) 2016 Dawid Ciecierski.
+   Copyright (c) 2014 Red Hat, Inc.
+   Copyright (c) 2013-2014 Intel Corporation. All rights reserved.
+   License text and provenance: third_party/uefiseven/.
+
+---
+Submodule forks, linked libraries, and separately built components (each under its own license):
+
+- third_party/FEX: MIT (bundles MIT/BSD libraries: fmt, xxHash, SoftFloat-3e, Cephes, unordered_dense)
+- third_party/virglrenderer: MIT
+- third_party/mesa: MIT (with Apache-2.0, BSL-1.0, and BSD components)
+- libslirp: BSD-3-Clause (dynamically linked system/Homebrew library)
+- Optional 3D backends and guest drivers fetched at build time: libepoxy (MIT),
+  Vulkan-Headers (Apache-2.0 OR MIT), Vulkan-Loader (Apache-2.0), MoltenVK (Apache-2.0),
+  directx-native (Apache-2.0), d3dmetal-native (MIT), viogpu-wddm (BSD-3-Clause and MIT,
+  including Venera-derived Windows 7 driver code), and DXMT (LGPL-2.1-or-later, loaded
+  dynamically by virgl_render_server and not linked into natemu).

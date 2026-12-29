@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (c) 2003-2004 Fabrice Bellard
+// Copyright (c) 2011 Jan Kiszka, Siemens AG
+// Adapted from QEMU v11.1.2 hw/intc/i8259.c and hw/intc/i8259_common.c (MIT; full notice in third_party/qemu/LICENSE).
+//
 //! L4a: the 8259A pair of a PC (master at 20H/21H, slave at A0H/A1H cascaded on the master's IR2) and the PIIX edge/level
 //! control registers (ELCR, 4D0H/4D1H). Transcribed from QEMU 11.1.2's model (`hw/intc/i8259.c`, tag v11.1.2; line
 //! numbers of that file): priority `get_priority` (60-72), `pic_get_irq` (75-101), the input `pic_set_irq` (118-154, edge

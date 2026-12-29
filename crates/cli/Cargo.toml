@@ -3,6 +3,7 @@ name = "natemu-cli"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 # The `natemu` boot stub, a package apart from the library so the library takes no clap dependency (dependency policy:
 # docs/restructure/boot-handoff.md §1; the library's only registry dependencies are serde and serde_json).

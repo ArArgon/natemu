@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (c) 2003-2004 Fabrice Bellard
+// Copyright (c) 2012 Jan Kiszka, Siemens AG
+// Copyright (c) 2006 Joachim Henke
+// Adapted from QEMU v11.1.2 hw/timer/i8254.c, hw/timer/i8254_common.c, and hw/audio/pcspk.c (MIT; full notice in
+// third_party/qemu/LICENSE).
+//
 //! L4b: the 8254 PIT at ports 40H-43H and port 61H (channel 2's gate, the speaker data bit, OUT2 and the refresh toggle),
 //! as QEMU 11.1.2's models (`hw/timer/i8254.c`, `i8254_common.c`, `hw/audio/pcspk.c`), timed from V.
 //!

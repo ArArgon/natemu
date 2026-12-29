@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+//
+// Copyright (c) 2003-2004 Fabrice Bellard
+// Copyright (c) 2008 Citrix Systems, Inc.
+// Adapted from QEMU v11.1.2 hw/char/serial.c (MIT; full notice in third_party/qemu/LICENSE).
+//
 //! L3: a 16550A UART on the port bus (COM1 at 3F8H on the PC), the registers Linux's 8250 driver uses: RBR/THR, IER,
 //! IIR/FCR, LCR, MCR, LSR, MSR, SCR and the divisor latch (DLL/DLM). Transcribed from QEMU 11.1.2's model
 //! (`hw/char/serial.c`, tag v11.1.2; line numbers of that file): register writes `serial_ioport_write` (334-469),

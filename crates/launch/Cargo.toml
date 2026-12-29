@@ -3,6 +3,7 @@ name = "natemu-launch"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 # The launch file's format, shared by `natemu` and `natemu-host`: the TOML file, `--set KEY=VALUE`, the debug keys
 # (`natemu --help-debug`) and the removed variables' refusal. TOML parsing lives here, not in the library.
