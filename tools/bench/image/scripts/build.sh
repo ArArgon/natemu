@@ -70,6 +70,8 @@ fetch $MIRROR/pool/main/7/7zip/7zip_25.01+dfsg.orig.tar.xz 7zip_25.01+dfsg.orig.
       077c424cd50001e2be8847892522bc83e807e0b9448af1b69512c03d769c88ef
 fetch $MIRROR/pool/main/s/sqlite3/sqlite3_3.46.1.orig.tar.xz sqlite3_3.46.1.orig.tar.xz \
       d0cdd2ece271b29e7ce18095745d892517ee26d0f270065b3a25c2e9eb11639c
+fetch $MIRROR/pool/main/s/sysbench/sysbench_1.0.20+ds.orig.tar.gz sysbench_1.0.20+ds.orig.tar.gz \
+      9a2d8f1b7474d7956ec6ca69301ed0e4f916295d2d7d400f0622caf8c0c34da7
 fetch $MIRROR/pool/main/x/x264/x264_0.164.3108+git31e19f9.orig.tar.gz x264_0.164.3108+git31e19f9.orig.tar.gz \
       41606cb8e788a7f8c4514290646d4ba5c7bc68d9e1ccd1a73f446a90546913eb
 fetch https://media.xiph.org/video/derf/y4m/foreman_cif.y4m foreman_cif.y4m \
@@ -116,6 +118,67 @@ rm -rf luajit-src; mkdir luajit-src; tar xJf luajit_2.1.0+openresty20250117.orig
 make -s -C luajit-src amalg PREFIX=/usr CC="$CC" HOST_CC="$CC" TARGET_STRIP=true TARGET_XLDFLAGS="-static -no-pie" >/dev/null
 x86_64-linux-gnu-strip -o "$B/out/bin/luajit" luajit-src/src/luajit
 rm -rf "$B/out/lj"; mkdir -p "$B/out/lj"; tar xzf LuaJIT-test-cleanup-014708b.tar.gz -C "$B/out/lj" --strip-components=2 --wildcards '*/bench/*.lua'
+# sysbench 1.0.20 (Debian's +ds orig tarball, built statically against Debian's libck.a and the LuaJIT above; no DB drivers).
+rm -rf sysbench-src; mkdir sysbench-src; tar xzf sysbench_1.0.20+ds.orig.tar.gz -C sysbench-src --strip-components=1
+mkdir -p sysbench-src/config
+cat > sysbench-src/config/config.h <<'EOF'
+#define PACKAGE "sysbench"
+#define PACKAGE_NAME "sysbench"
+#define PACKAGE_VERSION "1.0.20"
+#define VERSION "1.0.20"
+#define SB_GIT_SHA ""
+#define SB_WITH_LUAJIT "bundled LuaJIT"
+#define DATADIR "/usr/share/sysbench"
+#define LIBDIR "/usr/lib/sysbench"
+#define TLS __thread
+#define SIZEOF_SIZE_T 8
+#define SIZEOF_BOOL 1
+#define STDC_HEADERS 1
+#define _GNU_SOURCE 1
+#define HAVE_INTTYPES_H 1
+#include <inttypes.h>
+#define HAVE_ALARM 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_ERRNO_H 1
+#define HAVE_FCNTL_H 1
+#define HAVE_FDATASYNC 1
+#define HAVE_FUNC_ATTRIBUTE_FORMAT 1
+#define HAVE_FUNC_ATTRIBUTE_UNUSED 1
+#define HAVE_ISATTY 1
+#define HAVE_LIBGEN_H 1
+#define HAVE_LIMITS_H 1
+#define HAVE_MATH_H 1
+#define HAVE_MMAP 1
+#define HAVE_POSIX_MEMALIGN 1
+#define HAVE_PTHREAD_H 1
+#define HAVE_SCHED_H 1
+#define HAVE_SETVBUF 1
+#define HAVE_SIGNAL_H 1
+#define HAVE_STRERROR_R 1
+#define HAVE_STRINGS_H 1
+#define HAVE_STRING_H 1
+#define HAVE_SYS_IPC_H 1
+#define HAVE_SYS_MMAN_H 1
+#define HAVE_SYS_SHM_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_TIME_H 1
+#define HAVE_UNISTD_H 1
+#define HAVE_VALLOC 1
+EOF
+for lf in sysbench-src/src/lua/internal/*.lua; do
+    var=$(basename "$lf" | sed 's/\./_/g')
+    ( echo "unsigned char ${var}[] =" && sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/  "/g' -e 's/$/\\n"/g' "$lf" && echo ";" && echo "size_t ${var}_len = sizeof(${var}) - 1;" ) > "${lf}.h"
+done
+$CC -O2 -DHAVE_CONFIG_H -Isysbench-src/config -Isysbench-src/src -Iluajit-src/src \
+    sysbench-src/src/sysbench.c sysbench-src/src/sb_timer.c sysbench-src/src/sb_options.c \
+    sysbench-src/src/sb_logger.c sysbench-src/src/db_driver.c sysbench-src/src/sb_histogram.c \
+    sysbench-src/src/sb_rand.c sysbench-src/src/sb_thread.c sysbench-src/src/sb_barrier.c \
+    sysbench-src/src/sb_lua.c sysbench-src/src/sb_util.c sysbench-src/src/sb_counter.c \
+    sysbench-src/src/tests/cpu/sb_cpu.c sysbench-src/src/tests/memory/sb_memory.c \
+    sysbench-src/src/tests/mutex/sb_mutex.c sysbench-src/src/tests/threads/sb_threads.c \
+    sysbench-src/src/tests/fileio/sb_fileio.c sysbench-src/src/tests/fileio/crc32.c \
+    luajit-src/src/libluajit.a -lck -lm -lpthread -ldl -static -no-pie -o sysbench-src/sysbench
+x86_64-linux-gnu-strip -o "$B/out/bin/sysbench" sysbench-src/sysbench
 # stress-ng 0.19.02 (Debian's orig tarball): static, default options (its own configure step probes the Debian headers).
 rm -rf stress-ng-src; mkdir stress-ng-src; tar xJf stress-ng_0.19.02.orig.tar.xz -C stress-ng-src --strip-components=1
 make -s -C stress-ng-src -j4 STATIC=1 CC="$CC" >/dev/null 2>&1
@@ -148,6 +211,7 @@ x86_64-linux-gnu-strip -o "$B/out/bin/7zz" 7z-src/CPP/7zip/Bundles/Alone2/_o/7zz
 # tree's own `make sqlite3.c`, which runs tclsh from the host: text generation only, the compiled code is Debian gcc's).
 rm -rf sqlite-src; mkdir sqlite-src; tar xJf sqlite3_3.46.1.orig.tar.xz -C sqlite-src --strip-components=1
 (cd sqlite-src && ./configure CC="$CC" BCC="$CC" --disable-tcl >/dev/null 2>&1 && make sqlite3.c >/dev/null 2>&1 && sha256sum sqlite3.c > "$B/out/sqlite3.c.sha256")
+mkdir -p "$B/out/sqlite" && cp sqlite-src/sqlite3.c sqlite-src/sqlite3.h "$B/out/sqlite/"
 $CC -O2 -static -DSQLITE_OMIT_LOAD_EXTENSION -Isqlite-src -o sqlite-src/speedtest1 sqlite-src/test/speedtest1.c sqlite-src/sqlite3.c -lm -lpthread 2>/dev/null
 x86_64-linux-gnu-strip -o "$B/out/bin/speedtest1" sqlite-src/speedtest1
 $CC32 -O2 -static -DSQLITE_OMIT_LOAD_EXTENSION -Isqlite-src -o sqlite-src/speedtest1-32 sqlite-src/test/speedtest1.c sqlite-src/sqlite3.c -lm -lpthread 2>/dev/null
@@ -168,6 +232,15 @@ rm -rf zstd-lib; mkdir zstd-lib; tar xzf zstd-1.5.7.tar.gz -C zstd-lib --strip-c
 make -s -C lib -j4 libzstd.a CC="$CC" AR=x86_64-linux-gnu-ar CFLAGS="-O0 -ffile-prefix-map=$PWD/=" \
      ZSTD_LEGACY_SUPPORT=0 ZSTD_LIB_DICTBUILDER=0 >/dev/null
 bmd5=$(md5sum lib/libzstd.a | cut -d' ' -f1); cd ..
+# SQLite amalgamation -O2 compile (path-independent by -ffile-prefix-map; two builds must agree byte-for-byte).
+$CC -O2 -DSQLITE_OMIT_LOAD_EXTENSION -ffile-prefix-map="$B/out/sqlite/"= -c "$B/out/sqlite/sqlite3.c" -o /tmp/sqlite3.o
+bsqmd5=$(md5sum /tmp/sqlite3.o | cut -d' ' -f1); rm -f /tmp/sqlite3.o
+$CC -O2 -DSQLITE_OMIT_LOAD_EXTENSION -ffile-prefix-map="$B/out/sqlite/"= -c "$B/out/sqlite/sqlite3.c" -o /tmp/sqlite3.o
+[ "$bsqmd5" = "$(md5sum /tmp/sqlite3.o | cut -d' ' -f1)" ]; rm -f /tmp/sqlite3.o
+# Quick native check of static sysbench modes (cpu, memory, threads).
+"$B/out/bin/sysbench" cpu --cpu-max-prime=20000 --threads=1 --time=0 --events=10 run | grep -q 'total number of events:[[:space:]]*10$'
+"$B/out/bin/sysbench" memory --memory-block-size=1K --memory-total-size=1M --memory-oper=write --memory-access-mode=seq --threads=1 --time=0 run | grep -q 'total number of events:[[:space:]]*1024$'
+"$B/out/bin/sysbench" threads --thread-yields=10 --thread-locks=4 --threads=2 --time=0 --events=10 run | grep -q 'total number of events:[[:space:]]*10$'
 scsum=$("$B/out/bin/sampler_check" --sums); [ "$scsum" = "$("$B/out/bin/sampler_check" --sums)" ]
 ctsum=$("$B/out/bin/coldtrip" --sums); [ "$ctsum" = "$("$B/out/bin/coldtrip" --sums)" ]
 rmsum=$("$B/out/bin/repmicro" --sums); [ "$rmsum" = "$("$B/out/bin/repmicro" --sums)" ]
@@ -203,8 +276,8 @@ sqh=$(speedtest1 --memdb --verify --size 160 :memory: | sed -n 's/^Verification 
 xm=""; for n in 1 2 3 4 5 6 7 8; do
     m=$(taskset -c 0-3 x264 --preset slower --crf 23 --threads $n --asm MMX2,SSE2Fast,SSSE3,SSE4.2,AVX,FMA3,BMI2,AVX2 -o /tmp/x264.out "$B/out/foreman_cif.y4m" 2>/dev/null; md5sum < /tmp/x264.out | cut -d' ' -f1)
     xm="$xm -e s/@X264_MD5_$n@/$m/"; done
-sed -e "s/@ZSTD_MD5@/$zmd5/" -e "s/@BUILD_MD5@/$bmd5/" -e "s/@INPUT_SHA@/$isha/g" -e "s/@CRAY_MD5@/$cmd5/" -e "s/@CRAYS_MD5@/$smd5/" \
+sed -e "s/@ZSTD_MD5@/$zmd5/" -e "s/@BUILD_MD5@/$bmd5/" -e "s/@BUILD_SQLITE_MD5@/$bsqmd5/" -e "s/@INPUT_SHA@/$isha/g" -e "s/@CRAY_MD5@/$cmd5/" -e "s/@CRAYS_MD5@/$smd5/" \
     -e "s/@IN7_SHA@/$i7sha/" -e "s/@Z7_MD5@/$z7md5/" -e "s/@SQL_HASH@/$sqh/" \
     -e "s/@SAMPLER_SUMS@/$scsum/" -e "s/@COLDTRIP_SUMS@/$ctsum/" -e "s/@REPMICRO_SUMS@/$rmsum/" $xm "$here/init" > "$B/init"
-echo "expected: zstd $zmd5 build $bmd5 input sha256 $isha c-ray $cmd5 in7 $i7sha 7z $z7md5 sqlite $sqh x264 $xm c-ray-strict $smd5 sampler-check $scsum coldtrip $ctsum repmicro $rmsum" | tee "$B/out/expected.txt"
+echo "expected: zstd $zmd5 build $bmd5 build-sqlite $bsqmd5 input sha256 $isha c-ray $cmd5 in7 $i7sha 7z $z7md5 sqlite $sqh x264 $xm c-ray-strict $smd5 sampler-check $scsum coldtrip $ctsum repmicro $rmsum" | tee "$B/out/expected.txt"
 INIT=$B/init "$here/mkroot.sh" "$B"

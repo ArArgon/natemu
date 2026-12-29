@@ -1,6 +1,6 @@
 #!/bin/sh
 # Benchmark initramfs /init (busybox sh). Kernel command line:
-# bench=build|zstd|hackbench|locks|luajit|luajit-interp|mem|cray|cray-strict|7zip|sqlite|avx|hackbench32|cray32|cray32-small|sqlite32|startup32|cray32-strict|cray32-strict-small|cray32-sse2|cray32-sse2-small|scimark|scimark32|scimark32-sse2|switch|sampler-check|coldtrip|repmicro|shell [jobs=N] [natemu.profile=1]
+# bench=build|build-sqlite|zstd|hackbench|locks|luajit|luajit-interp|mem|cray|cray-strict|7zip|sqlite|avx|sysbench-cpu|sysbench-memory|sysbench-threads|hackbench32|cray32|cray32-small|sqlite32|startup32|cray32-strict|cray32-strict-small|cray32-sse2|cray32-sse2-small|scimark|scimark32|scimark32-sse2|switch|sampler-check|coldtrip|repmicro|shell [jobs=N] [natemu.profile=1]
 # (jobs defaults to the online CPU count). The benchmark runs twice in the one boot: run 1 (cold) and run 2 (warm; same
 # command, outputs removed or overwritten). Each run prints NATEMU-BENCH-START (run 2: START2), the benchmark's own output and
 # timing (busybox time per phase; a NATEMU-BENCH-PHASE / PHASE2 line after each named phase), NATEMU-BENCH-END (END2) with the
@@ -50,6 +50,8 @@ zverify="a=\$(sha256sum < $B/input | cut -d' ' -f1); b=\$(sha256sum < /tmp/out.r
 case $bench in
 build)     cd $B/zstd-1.5.7
            run() { phase - "make -s -C lib -j$jobs libzstd.a CC=gcc AR=x86_64-linux-gnu-ar CFLAGS='-O0 -ffile-prefix-map=$PWD/=' ZSTD_LEGACY_SUPPORT=0 ZSTD_LIB_DICTBUILDER=0 >/tmp/build.log 2>&1"; } ;;
+# build-sqlite: single-file optimizing compilation of the SQLite 3.46.1 amalgamation (~250K lines, gcc -O2).
+build-sqlite) run() { phase - "gcc -O2 -DSQLITE_OMIT_LOAD_EXTENSION -ffile-prefix-map=$B/sqlite/= -c $B/sqlite/sqlite3.c -o /tmp/sqlite3.o >/tmp/build-sqlite.log 2>&1"; } ;;
 zstd)      run() { phase compress "zstd -q -f -12 -B4194304 -T$jobs $B/input -o /tmp/out.zst"
                    phase decompress "zstd -q -f -d /tmp/out.zst -o /tmp/out.raw"
                    phase verify "$zverify"; } ;;
@@ -87,6 +89,13 @@ sqlite)    run() { phase - "speedtest1 --memdb --verify --size 160 :memory: > /t
 # crf 23, --threads jobs; the bitstream's md5 is checked after END (it depends on the thread count, not on the CPU model
 # unless AVX-512 or no SIMD is present).
 avx)       run() { phase - "x264 --preset slower --crf 23 --threads $jobs -o /tmp/x.264 $B/foreman_cif.y4m 2> /tmp/x264.log"; } ;;
+# sysbench 1.0.20 (fixed work at any jobs; lower wall seconds is better):
+# - sysbench-cpu: 20,000 prime-sieve events (64-bit integer DIV/MOD + sqrt loop)
+# - sysbench-memory: 20 GiB of sequential 64-bit writes in 1 KiB blocks (divided across threads)
+# - sysbench-threads: 2,500 events x 1,000 sched_yield + pthread mutex cycles across 4*jobs threads
+sysbench-cpu) run() { phase - "sysbench cpu --cpu-max-prime=20000 --threads=$jobs --time=0 --events=20000 run > /tmp/sb.out"; } ;;
+sysbench-memory) run() { phase - "sysbench memory --memory-block-size=1K --memory-total-size=20G --memory-oper=write --memory-access-mode=seq --threads=$jobs --time=0 run > /tmp/sb.out"; } ;;
+sysbench-threads) run() { phase - "sysbench threads --thread-yields=1000 --thread-locks=8 --threads=$((jobs * 4)) --time=0 --events=2500 run > /tmp/sb.out"; } ;;
 # M2, 32-bit builds (i686, x87 floating point) of hackbench, c-ray and speedtest1, the same commands as the 64-bit ones. Their
 # outputs are printed, not checked against a pinned hash (the image's builder may be unable to run 32-bit code, and x87 results
 # under natemu are doubles): compare them between runs.
@@ -125,6 +134,8 @@ esac
 prep() {
     case $bench in
     build) [ $1 = 1 ] || make -s -C lib clean >/dev/null 2>&1 ;;
+    build-sqlite) rm -f /tmp/sqlite3.o /tmp/build-sqlite.log ;;
+    sysbench-*) rm -f /tmp/sb.out ;;
     zstd)  rm -f /tmp/out.zst /tmp/out.raw ;;
     7zip)  rm -f /tmp/in7.7z; [ -f /tmp/in7 ] || head -c 12582912 $B/input > /tmp/in7 ;;
     esac
@@ -134,6 +145,11 @@ verify() {
     case $bench in
     build) got=$rc:$(md5sum lib/libzstd.a | cut -d' ' -f1); want=0:@BUILD_MD5@
            [ $rc = 0 ] || tail -20 /tmp/build.log ;;
+    build-sqlite) got=$rc:$(md5sum /tmp/sqlite3.o 2>/dev/null | cut -d' ' -f1); want=0:@BUILD_SQLITE_MD5@
+           [ $rc = 0 ] || tail -20 /tmp/build-sqlite.log ;;
+    sysbench-cpu) got=$rc:$(sed -n 's/^[[:space:]]*total number of events:[[:space:]]*//p' /tmp/sb.out); want=0:20000 ;;
+    sysbench-memory) got=$rc:$(sed -n 's/^[[:space:]]*total number of events:[[:space:]]*//p' /tmp/sb.out); want=0:20971520 ;;
+    sysbench-threads) got=$rc:$(sed -n 's/^[[:space:]]*total number of events:[[:space:]]*//p' /tmp/sb.out); want=0:2500 ;;
     zstd)  got=$rc:$(md5sum /tmp/out.zst | cut -d' ' -f1); want=0:@ZSTD_MD5@ ;;
     luajit) cd /tmp/lj; got=$rc:$(md5sum -c $B/lj/expect.md5 2>&1 | grep -c -v ': OK$'); want=0:0
            [ "$got" = "$want" ] || md5sum -c $B/lj/expect.md5 2>&1 | grep -v ': OK$' ;;

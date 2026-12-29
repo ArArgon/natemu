@@ -19,6 +19,14 @@ params = { bench = "build" }
 [suite.cases.guest-build.launch]
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
+# Optimizing single-file compilation of SQLite 3.46.1 amalgamation (~250K lines, gcc -O2): stresses sustained cc1
+# optimization passes, branch density, and working-set size that -O0 libzstd misses.
+[suite.cases.guest-build-sqlite]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "build-sqlite" }
+[suite.cases.guest-build-sqlite.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
 [suite.cases.guest-zstd]
 uses = ["natemu", "fexc", "bench-image"]
 params = { bench = "zstd" }
@@ -109,6 +117,26 @@ engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" 
 uses = ["natemu", "fexc", "bench-image"]
 params = { bench = "avx" }
 [suite.cases.guest-avx.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
+# sysbench 1.0.20 (fixed work at any vCPU count): 64-bit integer DIV/MOD (cpu), tight sequential 64-bit writes (memory),
+# and sched_yield + pthread mutex contention (threads).
+[suite.cases.guest-sysbench-cpu]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "sysbench-cpu" }
+[suite.cases.guest-sysbench-cpu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
+[suite.cases.guest-sysbench-memory]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "sysbench-memory" }
+[suite.cases.guest-sysbench-memory.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
+[suite.cases.guest-sysbench-threads]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "sysbench-threads" }
+[suite.cases.guest-sysbench-threads.launch]
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # M2: 32-bit builds (i686, x87) of hackbench, c-ray and speedtest1 under the 64-bit kernel. `-int80`: the kernel's 32-bit vDSO
@@ -311,6 +339,22 @@ params = { bench = "cray-strict", emu = "qemu-multi", cap = 600 }
 [suite.cases.guest-scimark-qemu]
 uses = ["bench-image"]
 params = { bench = "scimark", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.guest-build-sqlite-qemu]
+uses = ["bench-image"]
+params = { bench = "build-sqlite", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-sysbench-cpu-qemu]
+uses = ["bench-image"]
+params = { bench = "sysbench-cpu", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-sysbench-memory-qemu]
+uses = ["bench-image"]
+params = { bench = "sysbench-memory", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-sysbench-threads-qemu]
+uses = ["bench-image"]
+params = { bench = "sysbench-threads", emu = "qemu-multi", cap = 600 }
 
 [suite.cases.boot-natemu]
 driver = "bench_drivers:DebianBoot"

@@ -15,6 +15,11 @@ cd "$W/zstd-1.5.7"
 run() {  # bench jobs
     case $1 in
     build)     make -s -C lib -j$2 libzstd.a CC="gcc --sysroot=$S" AR=x86_64-linux-gnu-ar CFLAGS="-O0 -ffile-prefix-map=$PWD/=" ZSTD_LEGACY_SUPPORT=0 ZSTD_LIB_DICTBUILDER=0 SHELL=$T/sh >/dev/null 2>&1 ;;
+    build-sqlite) gcc --sysroot="$S" -O2 -DSQLITE_OMIT_LOAD_EXTENSION -ffile-prefix-map="$R/bench/sqlite/"= -c "$R/bench/sqlite/sqlite3.c" -o /tmp/natemu-sqlite3.o >/dev/null 2>&1
+               [ "$(md5sum /tmp/natemu-sqlite3.o | cut -d' ' -f1)" = "$(sed -n 's/^.*build-sqlite \([0-9a-f]*\) input.*$/\1/p' "$B/out/expected.txt")" ] || { echo "FAIL VERIFY build-sqlite" >&2; exit 1; } ;;
+    sysbench-cpu) "$R/bench/bin/sysbench" cpu --cpu-max-prime=20000 --threads=$2 --time=0 --events=20000 run >/dev/null ;;
+    sysbench-memory) "$R/bench/bin/sysbench" memory --memory-block-size=1K --memory-total-size=20G --memory-oper=write --memory-access-mode=seq --threads=$2 --time=0 run >/dev/null ;;
+    sysbench-threads) "$R/bench/bin/sysbench" threads --thread-yields=1000 --thread-locks=8 --threads=$(($2 * 4)) --time=0 --events=2500 run >/dev/null ;;
     zstd-compress)   "$R/bench/bin/zstd" -q -f -12 -B4194304 -T$2 "$R/bench/input" -o /tmp/natemu-bench-out.zst ;;
     zstd-decompress) "$R/bench/bin/zstd" -q -f -d /tmp/natemu-bench-out.zst -o /tmp/natemu-bench-out.raw ;;
     zstd-verify)     a=$(sha256sum < "$R/bench/input" | cut -d' ' -f1); b=$(sha256sum < /tmp/natemu-bench-out.raw | cut -d' ' -f1)

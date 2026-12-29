@@ -27,6 +27,12 @@
 [bench-run/guest-build-sample-4]
   guest-build-sample-4
 
+[bench-run/guest-build-sqlite]
+  guest-build-sqlite
+
+[bench-run/guest-build-sqlite-qemu]
+  guest-build-sqlite-qemu
+
 [bench-run/guest-coldtrip-profile]
   guest-coldtrip-profile
 
@@ -242,6 +248,24 @@
 
 [bench-run/guest-switch-reference]
   guest-switch-reference
+
+[bench-run/guest-sysbench-cpu]
+  guest-sysbench-cpu
+
+[bench-run/guest-sysbench-cpu-qemu]
+  guest-sysbench-cpu-qemu
+
+[bench-run/guest-sysbench-memory]
+  guest-sysbench-memory
+
+[bench-run/guest-sysbench-memory-qemu]
+  guest-sysbench-memory-qemu
+
+[bench-run/guest-sysbench-threads]
+  guest-sysbench-threads
+
+[bench-run/guest-sysbench-threads-qemu]
+  guest-sysbench-threads-qemu
 
 [bench-run/guest-zstd]
   guest-zstd
