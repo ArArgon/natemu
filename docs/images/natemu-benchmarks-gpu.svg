@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="344" viewBox="0 0 1160 344" role="img" aria-labelledby="title desc" font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+<title id="title">GPU performance on Apple M2 Max (30-core GPU)</title>
+<desc id="desc">User-facing GPU scores on Apple M2 Max (30-core GPU, 8 vCPUs): Linux Vulkan Geekbench 6 GPU (62,229, 51% of Native Metal) and Geekbench 7 GPU (51,854, 44% of Native Metal), plus Windows 10 3DMark Steel Nomad Light DX12 (5,392, 40 FPS) and Fire Strike Extreme DX11 (4,384; 4,487 Graphics, 9,451 Physics).</desc>
+<rect x="1" y="1" width="1158" height="342" rx="18" fill="#0c1421" stroke="#34455c"/>
+<text x="34" y="45" text-anchor="start" font-size="27" font-weight="700" fill="#f2f6fc">GPU performance</text>
+<text x="1126" y="44" text-anchor="end" font-size="16" font-weight="400" fill="#c1ccda">Apple M2 Max (30-core GPU)  ·  8 vCPUs</text>
+<path d="M34 65H1126" stroke="#2c3e55" stroke-width="1"/>
+<rect x="34" y="84" width="530" height="232" rx="14" fill="#111c2c" stroke="#263850"/>
+<text x="58" y="118" text-anchor="start" font-size="19" font-weight="700" fill="#f2f6fc">Linux · Vulkan</text>
+<text x="540" y="117" text-anchor="end" font-size="13.5" font-weight="400" fill="#8fa3be">vs Native Metal</text>
+<text x="58" y="158" text-anchor="start" font-size="16" font-weight="600" fill="#f2f6fc">Geekbench 6 GPU</text>
+<text x="540" y="158" text-anchor="end" font-size="17.5" font-weight="700" fill="#63e6c0">51%</text>
+<rect x="58" y="168" width="482" height="16" rx="6" fill="#1b293d"/>
+<rect x="58" y="168" width="246" height="16" rx="6" fill="#63e6c0"/>
+<text x="58" y="202" text-anchor="start" font-size="13.5" font-weight="600" fill="#c9f7e8">62,229</text>
+<text x="540" y="202" text-anchor="end" font-size="13.5" font-weight="400" fill="#9bb0cc">122,065 Metal</text>
+<text x="58" y="242" text-anchor="start" font-size="16" font-weight="600" fill="#f2f6fc">Geekbench 7 GPU</text>
+<text x="540" y="242" text-anchor="end" font-size="17.5" font-weight="700" fill="#63e6c0">44%</text>
+<rect x="58" y="252" width="482" height="16" rx="6" fill="#1b293d"/>
+<rect x="58" y="252" width="214" height="16" rx="6" fill="#63e6c0"/>
+<text x="58" y="286" text-anchor="start" font-size="13.5" font-weight="600" fill="#c9f7e8">51,854</text>
+<text x="540" y="286" text-anchor="end" font-size="13.5" font-weight="400" fill="#9bb0cc">116,852 Metal</text>
+<rect x="596" y="84" width="530" height="232" rx="14" fill="#111c2c" stroke="#263850"/>
+<text x="620" y="118" text-anchor="start" font-size="19" font-weight="700" fill="#f2f6fc">Windows 10 · 3DMark</text>
+<text x="1102" y="117" text-anchor="end" font-size="13.5" font-weight="400" fill="#8fa3be">1440p · Valid</text>
+<rect x="620" y="136" width="234" height="162" rx="12" fill="#152336" stroke="#273d59"/>
+<rect x="638" y="150" width="48" height="21" rx="5" fill="#102d30" stroke="#2c7566"/>
+<text x="662" y="165" text-anchor="middle" font-size="12" font-weight="700" fill="#63e6c0">DX12</text>
+<text x="638" y="193" text-anchor="start" font-size="16" font-weight="700" fill="#f2f6fc">Steel Nomad Light</text>
+<text x="638" y="240" text-anchor="start" font-size="38" font-weight="700" fill="#63e6c0">5,392</text>
+<text x="638" y="265" text-anchor="start" font-size="14.5" font-weight="600" fill="#e8fff7">40.0 FPS</text>
+<text x="638" y="285" text-anchor="start" font-size="13.5" font-weight="400" fill="#b7c7df">Hot run  ·  5,116 cold</text>
+<rect x="868" y="136" width="234" height="162" rx="12" fill="#152336" stroke="#273d59"/>
+<rect x="886" y="150" width="48" height="21" rx="5" fill="#1a2c47" stroke="#3c5b8a"/>
+<text x="910" y="165" text-anchor="middle" font-size="12" font-weight="700" fill="#9ebcff">DX11</text>
+<text x="886" y="193" text-anchor="start" font-size="16" font-weight="700" fill="#f2f6fc">Fire Strike Extreme</text>
+<text x="886" y="240" text-anchor="start" font-size="38" font-weight="700" fill="#9ebcff">4,384</text>
+<text x="886" y="265" text-anchor="start" font-size="13.5" font-weight="400" fill="#9bb0cc">Graphics</text>
+<text x="1084" y="265" text-anchor="end" font-size="14.5" font-weight="700" fill="#f2f6fc">4,487</text>
+<text x="886" y="285" text-anchor="start" font-size="13.5" font-weight="400" fill="#9bb0cc">Physics</text>
+<text x="1084" y="285" text-anchor="end" font-size="14.5" font-weight="700" fill="#f2f6fc">9,451</text>
+</svg>

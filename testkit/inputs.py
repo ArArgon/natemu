@@ -452,21 +452,24 @@ def paper_inputs() -> pathlib.Path:
     return resources.derived('paper-inputs', _paper_recipe, [str(resources.fetch(n)) for n in names]) / 'inputs'
 
 
+def _file_sha256(p: pathlib.Path) -> str:
+    with open(p, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
 def _geekbench_recipe(out: pathlib.Path, inputs: list) -> None:
     tarball, e2fs = pathlib.Path(inputs[0]), pathlib.Path(inputs[1])
     d = out / 'inputs'; d.mkdir(parents=True)
     pkg = out / 'pkg'; pkg.mkdir()
     members = ('Geekbench-7.1.2-Linux/geekbench7', 'Geekbench-7.1.2-Linux/geekbench.plxr',
-               'Geekbench-7.1.2-Linux/geekbench-workload.plxr', 'Geekbench-7.1.2-Linux/geekbench_avx2')
+               'Geekbench-7.1.2-Linux/geekbench-workload.plxr', 'Geekbench-7.1.2-Linux/geekbench_avx2',
+               'Geekbench-7.1.2-Linux/geekbench_x86_64')
     artifacts._run(['tar', '-xzf', str(tarball), '-C', str(pkg), '--strip-components=1', *members])
     img = d / 'gb7.ext4'
-    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'gb7', str(img), '768M'])
+    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'gb7', str(img), '1280M'])
     shutil.rmtree(pkg)
-    def sha(p):
-        with open(p, 'rb') as f:
-            return hashlib.file_digest(f, 'sha256').hexdigest()
     (d / 'inputs.json').write_text(json.dumps({
-        'tarball_sha256': sha(tarball), 'gb7.ext4': sha(img), 'version': '7.1.2',
+        'tarball_sha256': _file_sha256(tarball), 'gb7.ext4': _file_sha256(img), 'version': '7.1.2',
     }, indent=1) + '\n')
 
 
@@ -476,6 +479,91 @@ def geekbench_inputs() -> pathlib.Path:
     prefix, version = e2fsprogs()
     return resources.derived('geekbench-inputs', _geekbench_recipe,
                              [str(resources.fetch('geekbench-tarball')), str(prefix), version]) / 'inputs'
+
+
+def _geekbench6_recipe(out: pathlib.Path, inputs: list) -> None:
+    tarball, e2fs = pathlib.Path(inputs[0]), pathlib.Path(inputs[1])
+    d = out / 'inputs'; d.mkdir(parents=True)
+    pkg = out / 'pkg'; pkg.mkdir()
+    members = ('Geekbench-6.7.3-Linux/geekbench6', 'Geekbench-6.7.3-Linux/geekbench.plar',
+               'Geekbench-6.7.3-Linux/geekbench-workload.plar', 'Geekbench-6.7.3-Linux/geekbench_avx2',
+               'Geekbench-6.7.3-Linux/geekbench_x86_64')
+    artifacts._run(['tar', '-xzf', str(tarball), '-C', str(pkg), '--strip-components=1', *members])
+    img = d / 'gb6.ext4'
+    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'gb6', str(img), '1024M'])
+    shutil.rmtree(pkg)
+    (d / 'inputs.json').write_text(json.dumps({
+        'tarball_sha256': _file_sha256(tarball), 'gb6.ext4': _file_sha256(img), 'version': '6.7.3',
+    }, indent=1) + '\n')
+
+
+def geekbench6_inputs() -> pathlib.Path:
+    """tests/bench/run_geekbench.py's Geekbench 6.7.3 inputs: unpacked binaries and workload archives in gb6.ext4."""
+    prefix, version = e2fsprogs()
+    return resources.derived('geekbench6-inputs', _geekbench6_recipe,
+                             [str(resources.fetch('geekbench6-tarball')), str(prefix), version]) / 'inputs'
+
+
+def _sevenzip_recipe(out: pathlib.Path, inputs: list) -> None:
+    tarball, e2fs = pathlib.Path(inputs[0]), pathlib.Path(inputs[1])
+    d = out / 'inputs'; d.mkdir(parents=True)
+    pkg = out / 'pkg'; pkg.mkdir()
+    artifacts._run(['tar', '-xJf', str(tarball), '-C', str(pkg), '7zz'])
+    (pkg / '7zz').chmod(0o755)
+    img = d / '7zip.ext4'
+    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'sevenzip', str(img), '64M'])
+    shutil.rmtree(pkg)
+    (d / 'inputs.json').write_text(json.dumps({
+        'tarball_sha256': _file_sha256(tarball), '7zip.ext4': _file_sha256(img), 'version': '26.06',
+    }, indent=1) + '\n')
+
+
+def sevenzip_inputs() -> pathlib.Path:
+    """tests/bench/run_industry.py's 7-Zip 26.06 input: standalone x86-64 `7zz` binary in a read-only ext4 disk."""
+    prefix, version = e2fsprogs()
+    return resources.derived('sevenzip-inputs', _sevenzip_recipe,
+                             [str(resources.fetch('sevenzip-tarball')), str(prefix), version]) / 'inputs'
+
+
+def _linux_kbuild_recipe(out: pathlib.Path, inputs: list) -> None:
+    tarball, e2fs = pathlib.Path(inputs[0]), pathlib.Path(inputs[1])
+    d = out / 'inputs'; d.mkdir(parents=True)
+    pkg = out / 'pkg'; pkg.mkdir()
+    cache.clone(tarball, pkg / 'linux-6.12.123.tar.xz')
+    img = d / 'kbuild.ext4'
+    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'kbuild', str(img), '4096M'])
+    shutil.rmtree(pkg)
+    (d / 'inputs.json').write_text(json.dumps({
+        'tarball_sha256': _file_sha256(tarball), 'kbuild.ext4': _file_sha256(img), 'version': '6.12.123',
+    }, indent=1) + '\n')
+
+
+def linux_kbuild_inputs() -> pathlib.Path:
+    """tests/bench/run_industry.py's Linux 6.12.123 kernel compile input: pinned source tarball in a 4 GiB sparse ext4."""
+    prefix, version = e2fsprogs()
+    return resources.derived('linux-kbuild-inputs', _linux_kbuild_recipe,
+                             [str(resources.fetch('linux-kbuild-tarball')), str(prefix), version]) / 'inputs'
+
+
+def _blender_recipe(out: pathlib.Path, inputs: list) -> None:
+    tarball, e2fs = pathlib.Path(inputs[0]), pathlib.Path(inputs[1])
+    d = out / 'inputs'; d.mkdir(parents=True)
+    pkg = out / 'pkg'; pkg.mkdir()
+    artifacts._run(['tar', '-xzf', str(tarball), '-C', str(pkg), 'benchmark-launcher-cli'])
+    (pkg / 'benchmark-launcher-cli').chmod(0o755)
+    img = d / 'blender.ext4'
+    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'blender', str(img), '3072M'])
+    shutil.rmtree(pkg)
+    (d / 'inputs.json').write_text(json.dumps({
+        'tarball_sha256': _file_sha256(tarball), 'blender.ext4': _file_sha256(img), 'cli_version': '3.3.0',
+    }, indent=1) + '\n')
+
+
+def blender_inputs() -> pathlib.Path:
+    """tests/bench/run_industry.py's Blender OpenData CLI input: pinned CLI 3.3.0 binary in a 3 GiB sparse ext4."""
+    prefix, version = e2fsprogs()
+    return resources.derived('blender-inputs', _blender_recipe,
+                             [str(resources.fetch('blender-cli-tarball')), str(prefix), version]) / 'inputs'
 
 
 def _glmark2_recipe(out: pathlib.Path, inputs: list) -> None:
@@ -809,7 +897,9 @@ def root() -> pathlib.Path:
 RESOLVERS = {'corpus-slice1': lambda: corpus('gen_slice1.py').parent, 'corpus-i7': lambda: corpus('gen_i7.py').parent,
              'corpus-i2-flow': lambda: corpus('gen_i2.py', '--flow').parent,
              'input-root': lambda: root(), 'io5-inputs': lambda: io5_inputs(), 'paper-inputs': lambda: paper_inputs(),
-             'geekbench-inputs': lambda: geekbench_inputs(), 'display-inputs': lambda: display_inputs(),
+             'geekbench-inputs': lambda: geekbench_inputs(), 'geekbench6-inputs': lambda: geekbench6_inputs(),
+             'sevenzip-inputs': lambda: sevenzip_inputs(), 'linux-kbuild-inputs': lambda: linux_kbuild_inputs(),
+             'blender-inputs': lambda: blender_inputs(), 'display-inputs': lambda: display_inputs(),
              'control-inputs': lambda: control_inputs(),
              'kernel-symbols': lambda: kernel_symbols(), 'glmark2-inputs': lambda: glmark2_inputs(),
              'web-tooling-inputs': lambda: web_tooling_inputs(), 'speedometer-inputs': lambda: speedometer_inputs(),

@@ -1,48 +1,189 @@
 # natemu benchmarks
 
-natemu compared with QEMU TCG, both running the same x86 Linux guest on the same Mac, an Apple M4.
+Industry-standard CPU and GPU benchmarks comparing natemu against native Apple Silicon, user-space x86-64 translators
+(Rosetta 2, FEX-Emu, Box64), and QEMU TCG, followed by our internal 64-bit, 32-bit, browser, and desktop suites.
 
-| Workload | natemu vs QEMU |
+Every comparison stays on a single Mac: Apple M4 numbers are compared only with Apple M4 controls, and Apple M2 Max
+(30-core GPU) numbers only with the same M2 Max. Real x86 numbers come from a separate Ryzen 7 8845HS reference
+machine and are never used for cross-machine ratios. Diagnostic and synthetic microbenchmarks live in
+[microbenchmarks.md](microbenchmarks.md).
+
+## Industry-standard Linux CPU benchmarks (Apple M4)
+
+![CPU performance on Apple M4 comparing natemu against Rosetta 2, FEX-Emu and Box64 as a percentage of a Native VM.](../images/natemu-benchmarks-m4.svg)
+
+### Setup
+
+- **Host:** Mac mini M4 (`Mac16,10`, 4 performance + 6 efficiency cores, 16 GiB RAM, `FEAT_AFP`, macOS 26.6.2). Every
+  timed run ran alone on the machine.
+- **natemu:** `da217084` (December 29–30, 2026), stock Debian 13 cloud image (kernel 6.12.107, `mitigations=off`,
+  `engine.compile_cache = "off"`), 4 vCPUs, 8 GiB RAM (10 GiB for Blender).
+- **ARM64 VM & user-space translator controls:** Apple `container 1.7.1` (Virtualization.framework, 4 KiB pages,
+  `--cpus 4 --kernel-arg nr_cpus=4` so `nproc=4` fits on the M4's 4 P-cores without CFS throttling), 8 GiB RAM
+  (10 GiB for FEX/Box64 Blender), measured December 29–30, 2026 on the same M4:
+  - **Native ARM64 VM:** Virtualization.framework Linux guest (`geekbench_aarch64`, no SME exposed to the VM).
+  - **Rosetta 2:** Apple Rosetta for Linux (`--arch amd64 --rosetta`), macOS 26.6.2.
+  - **FEX-Emu 2612.1:** `fex-emu-armv8.4` tested both with stock software TSO (**LRCPC2**) and with Apple Silicon
+    **Hardware TSO** via a custom Linux 6.12.123 guest kernel enabling per-task `ACTLR_EL1.EnTSO` through
+    `prctl(PR_SET_MEM_MODEL)`.
+  - **Box64 v0.4.5:** `box64-generic-arm` (`4a7c358`, default `strongmem=0` except Blender `junkshop`, which required
+    `BOX64_DYNAREC_STRONGMEM=1`).
+- **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, pinned Haswell CPU model, same M4 (dated per table).
+
+### Geekbench 6.7.3 and 7.1.2
+
+4 vCPUs, 8 GiB RAM, cold translation cache (`natemu` bench cases `geekbench6-natemu`, `geekbench6-x86_64-natemu`,
+`geekbench-natemu`, `geekbench-x86_64-natemu`; `geekbench-qemu` from December 20, 2026). Percentages are against the
+same-machine **Native 4-vCPU ARM64 Linux VM** (which exposes no SME). Native macOS M4 (10 cores, SME2) is shown for
+reference only. Higher is better:
+
+| Runtime | Binary | GB6 SC | GB6 MC (4T) | GB7 SC | GB7 MC (4T) | Links |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Native macOS M4 (10c, SME2 ref) | arm64 | 3,714 | 15,371 | 3,201 | 15,614 | [GB6](https://browser.geekbench.com/v6/cpu/19654515) · [GB7](https://browser.geekbench.com/v7/cpu/1206481) |
+| **Native ARM64 VM (4c, 100%)** | `aarch64` | **3,374** | **9,964** | **3,030** | **9,814** | [GB6](https://browser.geekbench.com/v6/cpu/19654286) · [GB7](https://browser.geekbench.com/v7/cpu/1205964) |
+| **natemu (full x86-64 OS)** | `avx2` | **1,706** (50.6%) | **5,078** (51.0%) | **1,631** (53.8%) | **4,452** (45.4%) | [GB6](https://browser.geekbench.com/v6/cpu/19654354) · [GB7](https://browser.geekbench.com/v7/cpu/1205865) |
+| **natemu (full x86-64 OS)** | `x86_64` | 1,666 (49.4%) | 4,947 (49.6%) | 1,464 (48.3%) | 4,394 (44.8%) | [GB6](https://browser.geekbench.com/v6/cpu/19654391) · [GB7](https://browser.geekbench.com/v7/cpu/1206697) |
+| Rosetta 2 | `x86_64` | 1,703 (50.5%) | 5,210 (52.3%) | 1,759 (58.1%) | 5,235 (53.3%) | [GB6](https://browser.geekbench.com/v6/cpu/19654327) · [GB7](https://browser.geekbench.com/v7/cpu/1206031) |
+| Rosetta 2 | `avx2` | 1,646 (48.8%) | 4,989 (50.1%) | 1,725 (56.9%) | 4,785 (48.8%) | [GB6](https://browser.geekbench.com/v6/cpu/19654364) · [GB7](https://browser.geekbench.com/v7/cpu/1206107) |
+| FEX-Emu 2612.1 (HW TSO) | `avx2` | 2,058 (61.0%) | 6,184 (62.1%) | 1,926 (63.6%) | 5,922 (60.3%) | [GB6](https://browser.geekbench.com/v6/cpu/19654683) · [GB7](https://browser.geekbench.com/v7/cpu/1206788) |
+| FEX-Emu 2612.1 (LRCPC2) | `avx2` | 1,777 (52.7%) | 5,414 (54.3%) | 1,756 (58.0%) | 5,448 (55.5%) | [GB6](https://browser.geekbench.com/v6/cpu/19654415) · [GB7](https://browser.geekbench.com/v7/cpu/1206229) |
+| Box64 v0.4.5 | `avx2` | 1,700 (50.4%) | 5,306 (53.3%) | 1,722 (56.8%) | 5,182 (52.8%) | [GB6](https://browser.geekbench.com/v6/cpu/19654449) · [GB7](https://browser.geekbench.com/v7/cpu/1206306) |
+| QEMU 11.1.2 TCG (Dec 20) | `avx2` | — | — | 126 (4.2%) | 383 (3.9%) | wall 4,087 s vs 414 s |
+
+On Geekbench 7 (`avx2`), natemu is **12.9×** faster than QEMU 11.1.2 TCG on single-core and **11.6×** on multi-core
+(wall time 413.6 s vs 4,086.6 s).
+
+### 7-Zip 26.06 and Linux 6.12.123 kernel compile
+
+Integer-heavy, mostly non-SIMD workloads on the same M4 (4 vCPUs, 8 GiB, Debian 13 `gcc 14.2.0-19`, cold cache;
+`natemu` bench cases `7zip-bench-natemu` and `linux-kbuild-natemu`):
+
+- **7-Zip 26.06 (`7zz b`):** Total MIPS (higher is better), percentage of Native 4-vCPU ARM64 VM.
+- **Linux 6.12.123 (`make defconfig && make -j4 bzImage`):** Wall time in seconds (lower is better), percentage of
+  Native ARM64 VM cross-compiling the identical `x86_64` `bzImage` (`181.3 s`; native `arm64` `Image` reference is
+  `233.5 s`).
+
+| Runtime | 7-Zip 1T (MIPS) | 7-Zip 4T (MIPS) | Linux 6.12 `make -j4` | % of native cross |
+| --- | ---: | ---: | ---: | ---: |
+| Native macOS M4 (ref) | 11,164 | 47,210 | — | — |
+| **Native ARM64 VM (4c, 100%)** | **10,509** | **45,195** | **181.3 s** | **100%** |
+| **natemu (full x86-64 OS)** | **7,405** (70.5%) | **32,444** (71.8%) | **558.1 s** | **32.5%** |
+| Rosetta 2 | 8,963 (85.3%) | 40,331 (89.2%) | 738.0 s | 24.6% |
+| FEX-Emu 2612.1 (HW TSO) | 8,903 (84.7%) | 39,788 (88.0%) | 1,027.1 s | 17.7% |
+| FEX-Emu 2612.1 (LRCPC2) | 7,797 (74.2%) | 32,021 (70.9%) | 1,053.0 s | 17.2% |
+| Box64 v0.4.5 | 8,618 (82.0%) | 37,872 (83.8%) | failed\* | — |
+
+On the Linux kernel build, natemu is **1.32× faster than Rosetta 2** and **1.84× faster than FEX-Emu (HW TSO)**:
+natemu shares translated code across all guest processes in one VM-wide code cache, whereas user-space translators
+re-translate or reload per short-lived `cc1`/`as` process. Enabling Hardware TSO sped up FEX by 14–24% on 7-Zip but
+only 2.5% on the kernel build.
+\*Box64 v0.4.5 hit `SIGILL` under GNU Make 4.4.1 on Debian 13 (`glibc 2.41`), even with `BOX64_DYNAREC=0`: Box64's
+`my_glob64` wrapper passes `pglob` raw to native ARM64 `glibc` without handling `GLOB_ALTDIRFUNC` (`0x200`), causing
+host `glob()` to branch natively into the x86-64 `box64/lstat` bridge stub.
+
+### Blender 5.3.0 OpenData CPU
+
+Official Blender 5.3.0 Cycles CPU benchmark (`monster`, `junkshop`, `classroom`; samples/min, higher is better; 4
+vCPUs, 10 GiB RAM for `natemu`/FEX/Box64 because `junkshop` peaked at ~7.9 GiB RSS and OOM'd an 8 GiB no-swap VM;
+`natemu` bench case `blender-natemu`). Because Blender 5.3.0 ships no official `linux-arm64` build, the 4-thread
+native baseline is signed macOS Blender 5.3.0 (`-t 4`) running the identical OpenData 3.1.2 `main.py` script on the
+same M4:
+
+| Runtime | `monster` | `junkshop` | `classroom` | Total (samples/min) | % of native 4T |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native macOS M4 (10c ref) | 100.96 | 76.34 | 48.43 | 225.73 | — |
+| **Native macOS M4 (4T, 100%)** | **61.30** | **44.49** | **30.70** | **136.49** | **100%** |
+| **natemu (full x86-64 OS)** | **25.87** | **12.11** | **12.20** | **50.18** | **36.8%** |
+| Rosetta 2 | 29.25 | 19.79 | 12.96 | 62.00 | 45.4% |
+| FEX-Emu 2612.1 (HW TSO)\* | 35.35 | 21.88 | 16.97 | 74.20 | 54.4% |
+| Box64 v0.4.5\*\* | 26.94 | 17.03 | 13.16 | 57.13 | 41.9% |
+
+\*FEX required `GODEBUG=asyncpreemptoff=1` to avoid a Go async-preemption crash in `benchmark-launcher-cli`.
+\*\*Box64 failed `benchmark-launcher-cli`'s `/proc/self/exe` check (ran the cached OpenData 3.1.2 `main.py` directly)
+and required `BOX64_DYNAREC_STRONGMEM=1` on `junkshop` to avoid a `realloc()` heap-corruption deadlock under default
+`STRONGMEM=0`.
+
+## GPU and Windows benchmarks (Apple M2 Max, 30-core GPU)
+
+![GPU performance on Apple M2 Max 30-core GPU showing Linux Vulkan Geekbench GPU and Windows 10 3DMark.](../images/natemu-benchmarks-gpu.svg)
+
+All measurements in this section ran on a single **MacBook Pro 14-inch (`Mac14,5`, Apple M2 Max binned SKU: 12-core
+CPU 8P+4E, 30-core GPU, 32 GiB RAM, lacks `FEAT_AFP`, macOS 27.3.1)** on AC power with zero sleeps, natemu `da217084`,
+8 vCPUs, 8 GiB RAM (December 29–30, 2026). Do not compare these scores against 38-core M2 Max GPUs or M4 results.
+
+### Linux Vulkan: Geekbench GPU and `vkmark`
+
+Debian 13 x86-64 guest with Mesa `26.3.3-1` Virtio-GPU Venus (`Vulkan 1.4.343`) over host `virglrenderer` +
+KosmicKrisp (`Mesa 7d04a3c8`). Native references ran macOS Metal on the exact same M2 Max (30-core GPU). Higher is
+better:
+
+| Benchmark | natemu Linux Vulkan | Native macOS Metal | % of Native Metal | Links |
+| --- | ---: | ---: | ---: | --- |
+| Geekbench 6.7.3 GPU | **62,229** | 122,065 | **51.0%** | [Vulkan](https://browser.geekbench.com/v6/compute/7032351) · [Metal](https://browser.geekbench.com/v6/compute/7032340) |
+| Geekbench 7.1.2 GPU | **51,854** | 116,852 | **44.4%** | [Vulkan](https://browser.geekbench.com/v7/gpu/559473) · [Metal](https://browser.geekbench.com/v7/gpu/559434) |
+| `vkmark 2025.01` (1920×1080 headless) | **3,335** | — | — | 800×600 headless: **3,258** |
+
+### Linux Vulkan: `vkpeak 20260527` (Venus + KosmicKrisp vs Native KosmicKrisp)
+
+Separating raw GPU compute and transfer bandwidth from application-level Geekbench scores isolates the Virtio-GPU Venus
+virtualization layer. The native control built arm64 `vkpeak 20260527` directly against the exact same host
+**KosmicKrisp (`Mesa 7d04a3c8`)** library used by natemu's renderer (Native MoltenVK 1.4.1 shown as secondary reference):
+
+| `vkpeak 20260527` test | natemu (Venus + KK) | Native KosmicKrisp | % of Native KK | Native MoltenVK (ref) |
+| --- | ---: | ---: | ---: | ---: |
+| `fp32-scalar` (GFLOPS) | 8,483 | 8,559 | **99.1%** | 8,513 |
+| `fp32-vec4` (GFLOPS) | 9,595 | 9,619 | **99.8%** | 9,532 |
+| `fp16-scalar` (GFLOPS) | 9,298 | 9,303 | **99.9%** | 9,080 |
+| `fp16-vec4` (GFLOPS) | 10,080 | 10,142 | **99.4%** | 10,123 |
+| `int32-vec4` (GIOPS) | 2,632 | 2,658 | **99.0%** | 2,640 |
+| `int64-vec4` (GIOPS) | 648.0 | 649.3 | **99.8%** | 517.3 |
+| `int8-dotprod` (GIOPS) | 35,750 | 35,515 | **100.7%** | 31,058 |
+| `copy-d2d` (GB/s) | 116.62 | 150.47 | **77.5%** | 147.65 |
+| `copy-h2d` (GB/s) | 5.29 | 21.57 | **24.5%** | 49.00 |
+| `copy-h2h` (GB/s) | 7.06 | 48.35 | **14.6%** | 47.71 |
+| `copy-d2h` (GB/s) | 6.40 | 48.59 | **13.2%** | 21.76 |
+
+All 11 shader ALU benchmarks run at **99.0%–100.7%** of native KosmicKrisp (zero meaningful virtualization penalty on
+GPU compute). The primary remaining GPU bottleneck is host/device copy bandwidth (`copy-h2d` 24.5%, `copy-h2h` 14.6%,
+`copy-d2h` 13.2%), driven by per-submit Venus round-trip overhead and 4 KiB slow-path shadow-paging faults on mapped
+GPU memory (`LIVE_VA` pages do not yet use `fault_around`).
+
+### Windows 10 IoT Enterprise LTSC (M2 Max, 30-core GPU)
+
+Experiment on a private Windows 10 IoT Enterprise LTSC (Build 19044) disk image (`snapshot = true`, Windows Defender
+real-time protection verified OFF, Neptune VirtIO-GPU 3D driver `100.7.11.1` over D3DMetal, 8 vCPUs, 8 GiB, warm
+2 GiB compile cache, `da217084`, December 29, 2026):
+
+| Benchmark | Result | Details |
+| --- | ---: | --- |
+| **3DMark Steel Nomad Light (DX12)** | **5,392** hot / **5,116** cold | 39.95 / 37.90 FPS · both Valid (`1920×1080`, vsync off) |
+| **3DMark Fire Strike Extreme (DX11)** | **4,384** overall | **4,487** Graphics · **9,451** Physics · **2,220** Combined · Valid |
+| **Cinebench 2026.1.6** (CPU Multi-Core, 8T) | **1,089** pts | 1-pass standard render (`1,101.9 s` render, `15.9 s` prep) |
+| **Geekbench 7.1.2** (Windows, 8 vCPUs) | **953** SC / **5,102** MC | [Result](https://browser.geekbench.com/v7/cpu/1205903) · 5.35× scaling (`516.7 s` wall) |
+| *Control: Geekbench 7.1.2 (Linux, same M2 Max, 8 vCPUs)* | *1,088 SC / 5,904 MC* | *[Result](https://browser.geekbench.com/v7/cpu/1206130) · Windows is -12.4% SC / -13.6% MC vs Linux* |
+
+---
+
+## natemu vs QEMU TCG suites (Apple M4)
+
+Summary of our automated M4 suites comparing natemu against QEMU 11.1.2 TCG on the same Debian 13 x86-64 guest:
+
+| Workload | natemu vs QEMU TCG |
 | --- | --- |
+| Geekbench 7.1.2 CPU, 4 vCPUs | **12.9×** Single-Core (**1,631** vs **126**); **11.6×** Multi-Core (**4,452** vs **383**) |
 | 64-bit programs, 16 items, 1 vCPU | **6.2×** (geometric mean, 1.2× to 42×) |
 | 64-bit programs, 15 items, 4 vCPUs | **5.6×** (1.4× to 43×) |
 | 64-bit, 1-vCPU items plus CPython configure and build (4 vCPUs), 18 items | **5.9×** |
 | 32-bit programs, 8 items, 1 vCPU (CPython build at 4 vCPUs) | **6.4×** (1.3× to 94×; **5.3×** without x87) |
-| Geekbench 7.1.2 CPU, 4 vCPUs | **12.6×** Single-Core (**1586** vs **126**); **11.7×** Multi-Core (**4467** vs **383**) |
 | OpenGL on the CPU (`glmark2` on llvmpipe), 4 vCPUs | **25×** (AVX2); **30×** (SSE4.1) |
 | Web browsing — Speedometer 3.1 (Firefox ESR), 4 vCPUs | **3.5×** (cold **5.04**, warm **5.07**; Chromium **5.90**) |
 | Web browsing — Web Tooling Benchmark v0.5.3 (Node.js), 4 vCPUs | **4.8×** (**8.99** vs **1.88** runs/s) |
 
 A program measured in several builds or kernels (c-ray builds, SciMark's five kernels) counts as one item, using the
-geometric mean of its ratios. At 4 vCPUs c-ray is `cray` alone and 1-vCPU SciMark is excluded. Every emulator number
-below comes from the same Apple M4; real x86 numbers come from a separate Ryzen 7 8845HS reference machine and are never
-used for cross-machine ratios. Diagnostic and synthetic microbenchmarks live in [microbenchmarks.md](microbenchmarks.md).
-
-## Setup
-
-- **Host:** Apple M4 (4 performance + 6 efficiency cores, 16 GiB), macOS 26. Each case ran alone on the machine.
-- **natemu:** `6f9d451ca` (December 28, 2026; EL1 Tier-0, pure-integer EL1 64-bit `SYSCALL`/`SYSRET` fast
-  gate, hot-page Variant C multiblock promotion with same-page range-check coalescing, `DIV`/`IDIV` + straight-line LSE
-  admission and cross-block flag lookahead on by default, `engine.compile_cache = "off"` unless noted). Unchanged
-  sections (`guest-scimark`, 32-bit programs, Paper, Speedometer, Web Tooling, desktop) stay at `f43a2012` / `bdcba347`
-  (December 20, 2026).
-- **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, pinned Haswell CPU model, on the same M4 (dated per
-  table).
-- **Real x86:** Ryzen 7 8845HS (4 cores), native binaries or KVM with the same guest image.
-- **Guest:** Debian 13 kernel 6.12.107 with `mitigations=off nokaslr` on both emulators unless the case states
-  otherwise.
-
-## Geekbench 7.1.2
-
-Geekbench 7.1.2 CPU (`geekbench_avx2 --cpu`) in the stock Debian 13 cloud image (4 vCPUs, 8 GiB, `mitigations=off`,
-cold translation cache). Bench cases `geekbench-natemu` (natemu `6f9d451ca`, December 28, 2026) and `geekbench-qemu`
-(QEMU 11.1.2, same M4, December 20, 2026); higher scores and lower wall times are better:
-
-| Emulator | Single-Core | Multi-Core | Wall time |
-| --- | ---: | ---: | ---: |
-| natemu | **1586** | **4467** | 415.3 s |
-| QEMU 11.1.2 TCG | **126** | **383** | 4086.6 s |
-| speed-up | **12.6×** | **11.7×** | **9.8×** |
+geometric mean of its ratios. At 4 vCPUs c-ray is `cray` alone and 1-vCPU SciMark is excluded. Unchanged sections below
+were measured on the same Apple M4 at `6f9d451ca` (December 28, 2026) or `f43a2012` / `bdcba347` (December 20, 2026),
+with `engine.compile_cache = "off"` and `mitigations=off nokaslr` unless noted. Real x86 reference numbers come from a
+Ryzen 7 8845HS (4 cores).
 
 ## 64-bit programs
 
@@ -218,14 +359,16 @@ cold translation cache). Bench cases `desktop-kde` and `desktop-kde-browser`; Ap
 ## Reproducing
 
 Run a case alone on the machine by its node ID, `tests/bench/family.toml::<suite>/<case>` (pass `--set machine.vcpus=4`
-for 4-vCPU `guest-*` cases); the real-x86 cases need [seeding](testing.md#benchmarks). For example, a guest benchmark
-and the KDE desktop cases:
+for 4-vCPU `guest-*` cases); the real-x86 cases need [seeding](testing.md#benchmarks). For example, the industry-standard
+Linux benchmarks:
 
 ```sh
-tools/natemu-test run tests/bench/family.toml::bench-run/guest-build
-tools/natemu-test run tests/bench/family.toml::desktop/desktop-kde
-tools/natemu-test run tests/bench/family.toml::desktop/desktop-kde-browser
+tools/natemu-test run tests/bench/family.toml::geekbench/geekbench6-natemu
+tools/natemu-test run tests/bench/family.toml::geekbench/geekbench-natemu
+tools/natemu-test run tests/bench/family.toml::industry/7zip-bench-natemu
+tools/natemu-test run tests/bench/family.toml::industry/linux-kbuild-natemu
+tools/natemu-test run tests/bench/family.toml::industry/blender-natemu
 ```
 
 The framework builds or downloads every pinned input (`tests/resources.toml`) into its own cache, so a fresh clone on
-any Mac reproduces every case. Compare numbers only within one machine.
+any Mac reproduces every automated Linux case. Compare numbers only within one machine.

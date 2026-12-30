@@ -1266,20 +1266,21 @@ engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" 
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
 disk = [{ id = "root", path = "set-by-the-test" }]
 
-# Geekbench 7.1.2 CPU (single-core and multi-core; docs/dev/benchmarks.md, tests/bench/run_geekbench.py): stock Debian 13
-# cloud image (io5-inputs, mitigations=off on both emulators), 4 vCPUs, 8 GiB, second read-only virtio-blk disk carrying
-# the unpacked Geekbench 7.1.2 archive (geekbench-inputs), outbound user-mode network for result upload.
+# Geekbench 7.1.2 and 6.7.3 CPU (single-core and multi-core; docs/dev/benchmarks.md, tests/bench/run_geekbench.py):
+# stock Debian 13 cloud image (io5-inputs, mitigations=off on both emulators), 4 vCPUs, 8 GiB, second read-only
+# virtio-blk disk carrying the unpacked Geekbench archive (geekbench-inputs / geekbench6-inputs), outbound user-mode
+# network for result upload.
 [[suite]]
 name = "geekbench"
 kind = "bench"
 driver = "run_geekbench:Geekbench"
 tier = "bench"
 timeout = 9000
-uses = ["io5-inputs", "geekbench-inputs"]
+uses = ["io5-inputs"]
 
 [suite.cases.geekbench-natemu]
-uses = ["natemu", "fexc"]
-params = { emu = "natemu" }
+uses = ["natemu", "fexc", "geekbench-inputs"]
+params = { emu = "natemu", version = "7.1.2", binary = "geekbench_avx2" }
 [suite.cases.geekbench-natemu.launch]
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
@@ -1288,6 +1289,86 @@ disk = [{ id = "root", path = "disk.raw" }, { id = "gb7", path = "gb7.ext4", rea
 nic = [{ id = "net0" }]
 rng = [{ id = "rng0" }]
 
+[suite.cases.geekbench-x86_64-natemu]
+uses = ["natemu", "fexc", "geekbench-inputs"]
+params = { emu = "natemu", version = "7.1.2", binary = "geekbench_x86_64" }
+[suite.cases.geekbench-x86_64-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "disk.raw" }, { id = "gb7", path = "gb7.ext4", readonly = true }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]
+
+[suite.cases.geekbench6-natemu]
+uses = ["natemu", "fexc", "geekbench6-inputs"]
+params = { emu = "natemu", version = "6.7.3", binary = "geekbench_avx2" }
+[suite.cases.geekbench6-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "disk.raw" }, { id = "gb6", path = "gb6.ext4", readonly = true }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]
+
+[suite.cases.geekbench6-x86_64-natemu]
+uses = ["natemu", "fexc", "geekbench6-inputs"]
+params = { emu = "natemu", version = "6.7.3", binary = "geekbench_x86_64" }
+[suite.cases.geekbench6-x86_64-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "disk.raw" }, { id = "gb6", path = "gb6.ext4", readonly = true }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]
+
 [suite.cases.geekbench-qemu]
-uses = ["qemu-system"]
+uses = ["qemu-system", "geekbench-inputs"]
 params = { emu = "qemu", cap = 7200 }
+
+# Industry-standard Linux CPU benchmarks (docs/dev/benchmarks.md, tests/bench/run_industry.py): 7-Zip 26.06 (`7zz b`),
+# timed Linux 6.12.123 kernel build (`defconfig` + `make -j4 bzImage`), and Blender 5.3.0 OpenData CPU (3 scenes,
+# 10 GiB RAM). Each boots the stock Debian 13 cloud image (io5-inputs, mitigations=off, compile_cache=off).
+[[suite]]
+name = "industry"
+kind = "bench"
+driver = "run_industry:SevenZip"
+tier = "bench"
+timeout = 7200
+uses = ["io5-inputs", "natemu", "fexc"]
+
+[suite.cases.7zip-bench-natemu]
+driver = "run_industry:SevenZip"
+uses = ["sevenzip-inputs"]
+params = {}
+[suite.cases.7zip-bench-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "disk.raw" }, { id = "work", path = "7zip.ext4", readonly = true }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]
+
+[suite.cases.linux-kbuild-natemu]
+driver = "run_industry:LinuxKbuild"
+uses = ["linux-kbuild-inputs"]
+params = {}
+[suite.cases.linux-kbuild-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "disk.raw" }, { id = "work", path = "kbuild.ext4" }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]
+
+[suite.cases.blender-natemu]
+driver = "run_industry:Blender"
+uses = ["blender-inputs"]
+params = { ram = 10 }
+[suite.cases.blender-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "disk.raw" }, { id = "blender", path = "blender.ext4" }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]

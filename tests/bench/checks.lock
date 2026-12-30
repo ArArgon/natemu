@@ -520,6 +520,15 @@
 [geekbench/geekbench-qemu]
   geekbench-qemu
 
+[geekbench/geekbench-x86_64-natemu]
+  geekbench-x86_64-natemu
+
+[geekbench/geekbench6-natemu]
+  geekbench6-natemu
+
+[geekbench/geekbench6-x86_64-natemu]
+  geekbench6-x86_64-natemu
+
 [glmark2/glmark2-kvm]
   glmark2-kvm
 
@@ -537,6 +546,15 @@
 
 [glmark2/glmark2-qemu-sse41]
   glmark2-qemu-sse41
+
+[industry/7zip-bench-natemu]
+  7zip-bench-natemu
+
+[industry/blender-natemu]
+  blender-natemu
+
+[industry/linux-kbuild-natemu]
+  linux-kbuild-natemu
 
 [io5/io5-solo]
   use

@@ -1,7 +1,7 @@
-"""Regenerate the three README diagrams with python3 docs/images/generate.py.
+"""Regenerate the README and benchmark diagrams with python3 docs/images/generate.py.
 
-Edit scope(), comparison() or architecture(), then commit this file and the
-updated SVGs together. Pass --check to compare without writing any files.
+Edit scope(), comparison(), architecture(), benchmarks_m4() or benchmarks_gpu(), then commit
+this file and the updated SVGs together. Pass --check to compare without writing any files.
 """
 import argparse
 from pathlib import Path
@@ -22,68 +22,95 @@ def header(width, height, title, description):
 
 
 def scope():
-    """Where natemu fits. The curve illustrates a trend, with no numeric scale."""
-    svg = header(1160, 590, "CPU performance and the choice of guest OS",
-                 "QEMU TCG emulates many CPU architectures. natemu runs x86 Windows and Linux on Apple Silicon. "
-                 "App translators keep the existing kernel. Arm virtualization is a reference for Arm guests only.")
+    """Why not full-system emulation? Geometric mean % of Native VM on Apple M4 (4 vCPUs) vs guest OS scope."""
+    svg = header(1160, 548, "Why not full-system emulation? — geometric mean % of Native VM on Apple M4",
+                 "Geometric mean % of a 4-core Native VM on Apple M4 across Geekbench 6, Geekbench 7, 7-Zip, "
+                 "Blender 5.3 and Linux kernel compilation. QEMU TCG is at 4%, natemu is at 46% with full x86 "
+                 "support (Windows, Linux and more), and Arm Linux app translators cluster at 49% (Rosetta 2), "
+                 "50% (FEX-Emu HW TSO) and 56%* (Box64, 4 of 5 suites).")
     add = svg.append
-    dim, mint, blue, white = "#b7c7df", "#65e7c0", "#a7c7ff", "#f0f5ff"
 
-    def text(x, y, label, size, color=dim, weight=400, anchor="start"):
+    def text(x, y, label, size, color=DIM, weight=400, anchor="start"):
         add(f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-size="{size}" '
             f'font-weight="{weight}" fill="{color}">{escape(label)}</text>')
 
-    def line(d, color="#3b4f67", width=1, dash=""):
+    def line(d, color="#2e3f57", width=1, dash=""):
         pattern = f' stroke-dasharray="{dash}"' if dash else ""
         add(f'<path d="{d}" stroke="{color}" stroke-width="{width}" fill="none" '
             f'stroke-linejoin="round" stroke-linecap="round"{pattern}/>')
 
-    def point(x, y, color):
-        add(f'<circle cx="{x}" cy="{y}" r="9" fill="{color}" stroke="#0b1420" stroke-width="3"/>')
+    add('<defs><linearGradient id="natemu-col" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#63e6c0" stop-opacity="0.11"/>'
+        '<stop offset="1" stop-color="#63e6c0" stop-opacity="0.02"/>'
+        '</linearGradient></defs>')
+    add('<rect x="1" y="1" width="1158" height="546" rx="18" fill="#0c1421" stroke="#34455c"/>')
 
-    add(f'<defs><linearGradient id="curve"><stop stop-color="#92b9fd"/><stop offset=".4" stop-color="{mint}"/>'
-        f'<stop offset="1" stop-color="{blue}"/></linearGradient></defs>')
-    add('<rect x="1" y="1" width="1158" height="588" rx="18" fill="#0c1421" stroke="#34455c"/>')
-    text(30, 44, "CPU performance", 27, white, 700)
-    text(1128, 43, "Illustrative trend  ·  Performance varies by workload", 20, anchor="end")
-    line("M30 66H1130")
-    for x in (411, 759):
-        line(f"M{x} 160V558", "#38475e", 1.2, "4 6")
-    line("M104 459V103 M97 113L104 103L111 113", "#7d91ac", 2)
-    text(88, 109, "Faster", 19, anchor="end")
-    text(88, 465, "Slower", 19, anchor="end")
+    text(34, 45, "Why not full-system emulation?", 27, WHITE, 700)
+    text(1126, 44, "Geometric mean % of Native VM  ·  Apple M4 (4 vCPUs)", 16, DIM, 400, "end")
+    line("M34 66H1126", "#2c3e55")
 
-    line("M125 119H535 M1070 119H1132", "#9d8ec3", 1.7, "5 7")
-    add('<path d="M563 109L573 119L563 129L553 119Z" fill="#d2bfff"/>')
-    text(587, 127, "Native Arm VM", 22, "#d2bfff", 700)
-    text(1055, 127, "Arm guest, no x86 translation", 20, anchor="end")
-    line("M229 442C353 415 477 352 567 316S808 236 956 208", "url(#curve)", 3, "8 8")
-    point(229, 442, blue)
-    point(956, 208, blue)
-    add(f'<circle cx="567" cy="316" r="19" fill="{mint}" fill-opacity=".14"/>')
-    point(567, 316, mint)
-    text(153, 362, "QEMU TCG", 27, blue, 700)
-    text(153, 395, "Also used by UTM", 19)
-    text(567, 215, "natemu", 42, mint, 700, "middle")
-    text(567, 251, "6.2× QEMU TCG", 24, "#e8fff7", 700, "middle")
-    text(567, 279, "16 workloads  ·  M4", 19, anchor="middle")
-    text(567, 398, "Windows and Linux", 23, "#e8fff7", 600, "middle")
-    text(567, 427, "on Apple Silicon", 21, anchor="middle")
-    text(956, 278, "App translators", 26, blue, 700, "middle")
-    apps = [("Prism", "Windows 11"), ("Rosetta", "macOS"), ("FEX", "Linux"), ("Box64", "Linux")]
-    for i, (tool, system) in enumerate(apps):
-        y = 321 + i * 37
-        add(f'<circle cx="805" cy="{y-7}" r="4" fill="{blue}"/>')
-        text(821, y, tool, 21, white, 600)
-        text(1102, y, system, 20, anchor="end")
-    line("M103 478H1132", "#61738c", 1.6)
-    for x, color, title, subtitle in [
-        (253, white, "Many apps + kernels", "Multiple CPU architectures"),
-        (580, mint, "x86 apps + kernels", "Boot an x86-64 OS"),
-        (951, white, "x86 apps only", "Keep the existing Arm OS"),
+    # Highlighted center column for natemu (sits cleanly below the 100% Native VM line)
+    add('<rect x="396" y="136" width="336" height="390" rx="14" fill="url(#natemu-col)" stroke="#1f4c46" stroke-width="1.2"/>')
+    line("M396 150V524 M732 150V524", "#2e3f57", 1.2, "4 6")
+
+    # Y-axis: y=120 is 100%, y=440 is 0% (3.2 px per %)
+    line("M98 440V106 M92 115L98 106L104 115", "#6f839e", 1.8)
+    text(84, 125, "100%", 14.5, "#d2bfff", 700, "end")
+    text(84, 285, "50%", 13.5, "#8fa3be", 400, "end")
+    text(84, 444, "0%", 13.5, "#8fa3be", 400, "end")
+    line("M108 280H1126", "#1e2d42", 1, "3 6")
+
+    # 100% Native VM ceiling
+    line("M108 120H552 M1076 120H1126", "#9d8ec3", 1.7, "5 7")
+    add('<polygon points="578,110 588,120 578,130 568,120" fill="#d2bfff"/>')
+    text(600, 127, "Native VM", 19, "#d2bfff", 700)
+    text(1064, 127, "Arm guest, no x86 translation", 16, "#b7c7df", 400, "end")
+
+    # Column 1: QEMU TCG (4.0% -> y=427)
+    add('<circle cx="242" cy="427" r="9" fill="#7c93b5" stroke="#0c1421" stroke-width="3"/>')
+    text(242, 376, "QEMU TCG", 22, BLUE, 700, "middle")
+    text(242, 403, "4% · Also used by UTM", 16, DIM, 600, "middle")
+
+    # Column 2: natemu (46.3% -> y=292)
+    add('<circle cx="564" cy="292" r="24" fill="#63e6c0" fill-opacity="0.18"/>')
+    add('<circle cx="564" cy="292" r="11" fill="#63e6c0" stroke="#0c1421" stroke-width="3"/>')
+    text(564, 218, "natemu", 38, MINT, 700, "middle")
+    text(564, 251, "46%", 22, "#e8fff7", 700, "middle")
+    text(564, 346, "x86 apps + OS", 17, "#e8fff7", 600, "middle")
+    text(564, 370, "~12× faster than QEMU TCG", 14, "#9bc9be", 400, "middle")
+
+    # Column 3: App translators tightly clustered along centerline x=928
+    # Box64* 56.0% -> y=261; FEX HW TSO 50.1% -> y=280; Rosetta 2 48.9% -> y=284
+    text(928, 178, "App translators", 21, BLUE, 700, "middle")
+    text(928, 200, "Arm Linux", 14, "#8fa3be", 400, "middle")
+    line("M928 214V346", "#23344a", 1.2, "3 5")
+
+    # Box64* (dotted hollow amber ring at x=928, y=261) -> label right
+    add('<circle cx="928" cy="261" r="8.5" fill="#0c1421" stroke="#f5b971" stroke-width="2.6" stroke-dasharray="3.5 2.5"/>')
+    line("M939 261H954", "#8a7356", 1.2, "3 2.5")
+    text(960, 260, "Box64*  56%*", 15, "#fce2c2", 700)
+    text(960, 276, "incomplete (4/5)", 12, "#8fa3be", 400)
+
+    # FEX-Emu HW TSO (purple dot at x=935, y=280) -> angled leader down-right
+    add('<circle cx="935" cy="280" r="8.5" fill="#d2bfff" stroke="#0c1421" stroke-width="2.6"/>')
+    line("M942 286L954 306H960", "#7c6fa3", 1.2)
+    text(966, 310, "FEX-Emu  50%", 15, "#e9dfff", 700)
+    text(966, 326, "HW TSO", 12, "#a597cf", 400)
+
+    # Rosetta 2 (blue dot at x=921, y=284) -> label left
+    add('<circle cx="921" cy="284" r="8.5" fill="#9ebcff" stroke="#0c1421" stroke-width="2.6"/>')
+    line("M910 284H896", "#6482b3", 1.2)
+    text(890, 289, "Rosetta 2  49%", 15, "#d9e6ff", 700, "end")
+
+    # Bottom scope axis
+    line("M98 446H1126", "#4d607a", 1.5)
+    for x, color, title, sub_color, subtitle in [
+        (242, WHITE, "Many architectures", "#8fa3be", "Full emulation, any CPU"),
+        (564, MINT, "Full x86 support", "#c9f7e8", "Windows, Linux and more"),
+        (928, WHITE, "x86 apps only", "#8fa3be", "Requires an Arm OS"),
     ]:
-        text(x, 522, title, 24, color, 700, "middle")
-        text(x, 553, subtitle, 20, anchor="middle")
+        text(x, 482, title, 21, color, 700, "middle")
+        text(x, 508, subtitle, 15.5, sub_color, 400, "middle")
     return svg
 
 
@@ -236,12 +263,180 @@ def architecture():
     return d.svg
 
 
+def benchmarks_m4():
+    """CPU performance on Apple M4: equal-width vertical columns highlighting natemu against app translators."""
+    W, H = 1160, 476
+    svg = header(
+        W, H,
+        "CPU performance on Apple M4 (% of Native VM)",
+        "Equal-width vertical bars comparing natemu (full x86-64 OS) against Rosetta 2, FEX-Emu (HW TSO) and Box64 "
+        "across 7-Zip, Geekbench 6 Single-Core, Geekbench 6 Multi-Core, Blender 5.3 CPU render and Linux kernel "
+        "compilation on Apple M4 (4 vCPUs), normalized to a 4-core Native VM.",
+    )
+    add = svg.append
+
+    def text(x, y, label, size=14, color=DIM, weight=400, anchor="start"):
+        add(f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-size="{size}" '
+            f'font-weight="{weight}" fill="{color}">{escape(label)}</text>')
+
+    add('<defs><linearGradient id="mint-bar" x1="0" y1="0" x2="0" y2="1">'
+        '<stop offset="0" stop-color="#7ef2cf"/><stop offset="1" stop-color="#3cd4aa"/>'
+        '</linearGradient></defs>')
+    add(f'<rect x="1" y="1" width="{W-2}" height="{H-2}" rx="18" fill="#0c1421" stroke="#34455c"/>')
+
+    text(34, 46, "CPU performance on Apple M4", 27, WHITE, 700)
+    text(1126, 45, "% of Native VM (4 vCPUs)  ·  higher is better", 16, DIM, 400, "end")
+    add('<path d="M34 66H1126" stroke="#2c3e55" stroke-width="1"/>')
+
+    # Legend: natemu glowing mint pill; translators calm desaturated cool tones
+    add('<rect x="34" y="79" width="228" height="28" rx="7" fill="#102d30" stroke="#35947f" stroke-width="1.3"/>')
+    add('<rect x="46" y="88" width="16" height="10" rx="2.5" fill="#63e6c0"/>')
+    text(70, 98, "natemu (full x86-64 OS)", 14, "#e8fff7", 700)
+
+    text(284, 98, "App translators:", 13, "#6f839e", 400)
+    for lx, color, label in [
+        (394, "#5b7aa8", "Rosetta 2"),
+        (502, "#635a8c", "FEX (HW TSO)"),
+        (642, "#46586e", "Box64"),
+    ]:
+        add(f'<rect x="{lx}" y="88" width="13" height="10" rx="2.5" fill="{color}"/>')
+        text(lx + 19, 98, label, 13.5, "#9fb2cc", 500)
+
+    # Plot area: y=146 (100%) to y=366 (0%) -> 2.2 px per %
+    top_y, base_y = 146, 366
+    scale = (base_y - top_y) / 100.0
+    add(f'<path d="M84 {top_y}H1126" stroke="#9d8ec3" stroke-width="1.8" stroke-dasharray="6 6"/>')
+    text(72, top_y + 5, "100%", 13.5, "#d2bfff", 700, "end")
+    text(1126, top_y - 9, "Native VM (4 cores)", 13.5, "#d2bfff", 700, "end")
+
+    mid_y = top_y + int(50 * scale)
+    add(f'<path d="M84 {mid_y}H1126" stroke="#1e2d42" stroke-width="1" stroke-dasharray="3 5"/>')
+    text(72, mid_y + 5, "50%", 13, "#6f839e", 400, "end")
+    add(f'<path d="M84 {base_y}H1126" stroke="#3c4f69" stroke-width="1.5"/>')
+    text(72, base_y + 5, "0%", 13, "#6f839e", 400, "end")
+
+    # Equal-width bars (30 px each, 7 px gap -> group width = 141 px) across 5 spacious groups
+    groups = [
+        ("Geekbench 6", "Single-Core", [50.6, 50.5, 61.0, 50.4], False),
+        ("Geekbench 6", "Multi-Core (4T)", [51.0, 52.3, 62.1, 53.3], False),
+        ("7-Zip", "4 threads", [71.8, 89.2, 88.0, 83.8], False),
+        ("Blender 5.3*", "CPU render (4T)", [36.8, 45.4, 54.4, 41.9], False),
+        ("Linux kernel", "compilation · 1.3× Rosetta", [32.5, 24.6, 17.7, None], True),
+    ]
+    bar_w, gap = 30, 7
+    ref_colors = ["#5b7aa8", "#635a8c", "#46586e"]
+    ref_txt = ["#9bb2d1", "#a39bc7", "#7d90aa"]
+
+    for gi, (title, subtitle, vals, win_accent) in enumerate(groups):
+        gx = 118 + gi * 202
+        # Subtle highlight lane behind natemu's bar (same bar width!)
+        lane_stroke = ' stroke="#265d53" stroke-width="1"' if win_accent else ""
+        lane_op = "0.10" if win_accent else "0.06"
+        add(f'<rect x="{gx-5}" y="{top_y+2}" width="{bar_w+10}" height="{base_y-top_y-2}" '
+            f'rx="7" fill="#63e6c0" fill-opacity="{lane_op}"{lane_stroke}/>')
+
+        for bi, val in enumerate(vals):
+            bx = gx + bi * (bar_w + gap)
+            cx = bx + bar_w / 2
+            if val is None:
+                text(cx, base_y - 8, "fail", 11.5, "#7d90aa", 500, "middle")
+                continue
+            bh = round(val * scale)
+            by = base_y - bh
+            pct_lbl = f"{int(val + 0.5)}%"
+            if bi == 0:
+                add(f'<rect x="{bx}" y="{by}" width="{bar_w}" height="{bh}" rx="5" fill="url(#mint-bar)"/>')
+                text(cx, by - 9, pct_lbl, 15.5, MINT, 700, "middle")
+            else:
+                add(f'<rect x="{bx}" y="{by}" width="{bar_w}" height="{bh}" rx="4.5" fill="{ref_colors[bi-1]}"/>')
+                text(cx, by - 7, pct_lbl, 11.5, ref_txt[bi-1], 500, "middle")
+
+        center = gx + (4 * bar_w + 3 * gap) / 2
+        text(center, base_y + 28, title, 16, WHITE, 700, "middle")
+        text(center, base_y + 47, subtitle, 12.5, MINT if win_accent else "#8fa3be", 700 if win_accent else 400, "middle")
+
+    text(34, 456, "Apple M4 · 4 vCPUs · Cold cache · *Blender vs 4-thread macOS", 12.5, "#7d90aa", 400)
+    return svg
+
+
+def benchmarks_gpu():
+    """User-facing GPU performance on Apple M2 Max (30-core GPU): Linux Vulkan Geekbench GPU & Windows 10 3DMark."""
+    W, H = 1160, 344
+    svg = header(
+        W, H,
+        "GPU performance on Apple M2 Max (30-core GPU)",
+        "User-facing GPU scores on Apple M2 Max (30-core GPU, 8 vCPUs): Linux Vulkan Geekbench 6 GPU "
+        "(62,229, 51% of Native Metal) and Geekbench 7 GPU (51,854, 44% of Native Metal), plus Windows 10 3DMark "
+        "Steel Nomad Light DX12 (5,392, 40 FPS) and Fire Strike Extreme DX11 (4,384; 4,487 Graphics, 9,451 Physics).",
+    )
+    add = svg.append
+
+    def text(x, y, label, size=14, color=DIM, weight=400, anchor="start"):
+        add(f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-size="{size}" '
+            f'font-weight="{weight}" fill="{color}">{escape(label)}</text>')
+
+    add(f'<rect x="1" y="1" width="{W-2}" height="{H-2}" rx="18" fill="#0c1421" stroke="#34455c"/>')
+    text(34, 45, "GPU performance", 27, WHITE, 700)
+    text(1126, 44, "Apple M2 Max (30-core GPU)  ·  8 vCPUs", 16, DIM, 400, "end")
+    add('<path d="M34 65H1126" stroke="#2c3e55" stroke-width="1"/>')
+
+    # Left Card: Linux · Vulkan vs Native Metal
+    add('<rect x="34" y="84" width="530" height="232" rx="14" fill="#111c2c" stroke="#263850"/>')
+    text(58, 118, "Linux · Vulkan", 19, WHITE, 700)
+    text(540, 117, "vs Native Metal", 13.5, "#8fa3be", 400, "end")
+
+    for i, (label, pct, guest_s, native_s) in enumerate([
+        ("Geekbench 6 GPU", 51.0, "62,229", "122,065 Metal"),
+        ("Geekbench 7 GPU", 44.4, "51,854", "116,852 Metal"),
+    ]):
+        ry = 158 + i * 84
+        text(58, ry, label, 16, WHITE, 600)
+        text(540, ry, f"{int(pct + 0.5)}%", 17.5, MINT, 700, "end")
+        add(f'<rect x="58" y="{ry+10}" width="482" height="16" rx="6" fill="#1b293d"/>')
+        bw = round(482 * pct / 100.0)
+        add(f'<rect x="58" y="{ry+10}" width="{bw}" height="16" rx="6" fill="{MINT}"/>')
+        text(58, ry + 44, guest_s, 13.5, "#c9f7e8", 600)
+        text(540, ry + 44, native_s, 13.5, "#9bb0cc", 400, "end")
+
+    # Right Card: Windows 10 · 3DMark (high-contrast legible sub-scores!)
+    add('<rect x="596" y="84" width="530" height="232" rx="14" fill="#111c2c" stroke="#263850"/>')
+    text(620, 118, "Windows 10 · 3DMark", 19, WHITE, 700)
+    text(1102, 117, "1440p · Valid", 13.5, "#8fa3be", 400, "end")
+
+    # Tile 1: Steel Nomad Light (DX12)
+    add('<rect x="620" y="136" width="234" height="162" rx="12" fill="#152336" stroke="#273d59"/>')
+    add('<rect x="638" y="150" width="48" height="21" rx="5" fill="#102d30" stroke="#2c7566"/>')
+    text(662, 165, "DX12", 12, MINT, 700, "middle")
+    text(638, 193, "Steel Nomad Light", 16, WHITE, 700)
+    text(638, 240, "5,392", 38, MINT, 700)
+    text(638, 265, "40.0 FPS", 14.5, "#e8fff7", 600)
+    text(638, 285, "Hot run  ·  5,116 cold", 13.5, "#b7c7df", 400)
+
+    # Tile 2: Fire Strike Extreme (DX11)
+    add('<rect x="868" y="136" width="234" height="162" rx="12" fill="#152336" stroke="#273d59"/>')
+    add('<rect x="886" y="150" width="48" height="21" rx="5" fill="#1a2c47" stroke="#3c5b8a"/>')
+    text(910, 165, "DX11", 12, BLUE, 700, "middle")
+    text(886, 193, "Fire Strike Extreme", 16, WHITE, 700)
+    text(886, 240, "4,384", 38, BLUE, 700)
+    text(886, 265, "Graphics", 13.5, "#9bb0cc", 400)
+    text(1084, 265, "4,487", 14.5, WHITE, 700, "end")
+    text(886, 285, "Physics", 13.5, "#9bb0cc", 400)
+    text(1084, 285, "9,451", 14.5, WHITE, 700, "end")
+    return svg
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail if any diagram is missing or stale")
     args = parser.parse_args()
     stale = []
-    for name, draw in [("scope", scope), ("comparison", comparison), ("architecture", architecture)]:
+    for name, draw in [
+        ("scope", scope),
+        ("comparison", comparison),
+        ("architecture", architecture),
+        ("benchmarks-m4", benchmarks_m4),
+        ("benchmarks-gpu", benchmarks_gpu),
+    ]:
         path = Path(__file__).with_name(f"natemu-{name}.svg")
         data = ("\n".join(draw()) + "\n</svg>\n").encode("utf-8")
         if path.is_file() and path.read_bytes() == data:

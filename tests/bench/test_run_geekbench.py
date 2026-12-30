@@ -72,13 +72,34 @@ class Commands(unittest.TestCase):
 
 class GuestAndPins(unittest.TestCase):
     def test_guest_script_is_valid_bash(self):
-        subprocess.run(['bash', '-n'], input=run_geekbench.guest_script(), text=True, check=True)
+        for ver in (run_geekbench.GB_VERSION, run_geekbench.GB6_VERSION):
+            for binary in ('geekbench_avx2', 'geekbench_x86_64'):
+                script = run_geekbench.guest_script(ver, binary)
+                subprocess.run(['bash', '-n'], input=script, text=True, check=True)
+                self.assertIn(f'./{binary} --cpu', script)
 
     def test_tarball_pin_matches_resources_toml(self):
         res = tomllib.loads((pathlib.Path(__file__).resolve().parents[1] / 'resources.toml').read_text())
-        gb = res['resource']['geekbench-tarball']
-        self.assertEqual(gb['sha256'], run_geekbench.GB_TARBALL_SHA)
-        self.assertIn(run_geekbench.GB_VERSION, gb['urls'][0])
+        gb7 = res['resource']['geekbench-tarball']
+        self.assertEqual(gb7['sha256'], run_geekbench.GB_TARBALL_SHA)
+        self.assertIn(run_geekbench.GB_VERSION, gb7['urls'][0])
+        gb6 = res['resource']['geekbench6-tarball']
+        self.assertEqual(gb6['sha256'], run_geekbench.GB6_TARBALL_SHA)
+        self.assertIn(run_geekbench.GB6_VERSION, gb6['urls'][0])
+
+    def test_geekbench6_launch_uses_gb6_disk(self):
+        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
+        (d / 'launch.toml').write_text(tomli_w.dumps({
+            'engine': {'fexc': 'fexc', 'runtime': 'rt', 'compile_cache': 'off'},
+            'disk': [{'id': 'root', 'path': 'x'}, {'id': 'gb6', 'path': 'y', 'readonly': True}],
+        }))
+        a = types.SimpleNamespace(
+            emu='natemu', version='6.7.3', binary='geekbench_x86_64',
+            natemu=pathlib.Path('natemu'), launch=d / 'launch.toml', inputs=pathlib.Path('in'),
+            ram=8, vcpus=4, perf_log=False, out=d, natemu_set=[],
+        )
+        vm = run_geekbench.phase_command(a, pathlib.Path('root.raw'), pathlib.Path('gb6.ext4'), 'bench-1')
+        self.assertEqual(vm.launch.get('disk.gb6.path'), 'gb6.ext4')
 
 
 if __name__ == '__main__':
