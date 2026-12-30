@@ -5,9 +5,9 @@
 
 **natemu** runs x86-64 OSes on Apple Silicon fast, with Direct3D and Vulkan GPU acceleration.
 
-*Experimental · Requires macOS 15+ (recommended: **M3 or newer on macOS 26+**).*
-
 ## [Set up natemu →](docs/guide/setup.md)
+
+Experimental. Requires macOS 15+. **M3 or newer on macOS 26+** is recommended for the best experience.
 
 [Create or edit a VM](docs/guide/vms.md) · [Performance](#performance) ·
 [Compatibility](#compatibility) · [How it works](#how-it-works)
@@ -59,7 +59,7 @@ hardware TSO do the heavy lifting.
 
 ![](docs/images/natemu-comparison.svg)
 
-**Hardware-assisted emulation.** With [shadow paging](docs/design/memory.md#shadow-paging),
+**Hardware-assisted emulation.** With [shadow paging](https://en.wikipedia.org/wiki/Shadow_page_table),
 natemu mirrors x86 memory mappings in Arm page tables.
 The CPU translates addresses and enforces permissions. Arm address space identifiers (ASIDs)
 keep cached mappings distinct across guest processes, avoiding unnecessary flushes.
