@@ -85,7 +85,9 @@ use crate::{
 /// 79: 4-way `DL1` experiment (reverted to 2-way `DL1`: `L1_SET_BITS = 15`, `L1_WAYS = 2`, `SEGMENT_SLOTS = [3, 5]`).
 /// 80: `Control::flag_lookahead_off` (`debug.translation.flag_lookahead`).
 /// 81: pure-integer EL1 fast `SYSCALL`/`SYSRET` gate (`Control::fast_sys`).
-pub const MODE: u64 = 81;
+/// 82: Hot/cold deduplication (split blocks store only `[hot_size..code_size)` in cold, `Block::code = cold_start - hot_size`)
+/// and `Block::tramp_mask: u16` (only hot-referenced exits `> hot_size` allocate pre-body trampolines).
+pub const MODE: u64 = 82;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -3409,6 +3411,57 @@ pub mod cache {
             let want = if total < 64 * 1024 { HOT_ZONE } else { (SEG_BYTES * self.mix[0] / total / 2) & !15 };
             (lo <= hi).then(|| want.clamp(lo, hi))
         }
+        /// Where a block goes in the code area: when `hot != 0`, tries to place its cold tail (`cold_size` bytes, 16-byte
+        /// aligned) and its hot copy (`hot` bytes) inside one `SEG_BYTES` segment; falls back to placing the whole unsplit
+        /// block (`whole_size` bytes, `at = u64::MAX`) when the segment cannot hold both or the region end is reached.
+        pub fn reserve_split(
+            &mut self,
+            code_used: &mut u64,
+            code_bytes: u64,
+            cap: u64,
+            whole_size: u64,
+            cold_size: u64,
+            hot: u64,
+        ) -> Option<(u64, u64)> {
+            if hot != 0 {
+                let mut code = fill_at(code_used.next_multiple_of(16), cold_size, cap);
+                let limit = if code_bytes < region_limit(region(code), cap) {
+                    code_bytes
+                } else {
+                    region_limit(region(code), cap)
+                };
+                let fits = |s: &Self, code: u64| s.hot_used + hot + 4 <= s.hot_end && code + cold_size <= s.seg_end;
+                if !fits(self, code) && code + SEG_BYTES <= limit {
+                    if let Some(z) = self.zone(hot, cold_size) {
+                        self.stats[0] += 1;
+                        self.stats[1] += self.hot_end.saturating_sub(self.hot_used);
+                        self.stats[2] += u64::from(code + cold_size > self.seg_end && self.hot_used + hot + 4 <= self.hot_end);
+                        (self.hot_used, self.hot_end, self.seg_end) = (code, code + z, code + SEG_BYTES);
+                        code += z;
+                        *code_used = code;
+                    }
+                }
+                if fits(self, code) && code + cold_size <= code_bytes {
+                    let at = self.hot_used;
+                    (self.mix[0], self.mix[1]) = (self.mix[0] + hot, self.mix[1] + cold_size);
+                    if self.mix[0] + self.mix[1] > 8 << 20 {
+                        self.mix = [self.mix[0] / 2, self.mix[1] / 2];
+                    }
+                    self.stats[3] += cold_size + hot;
+                    return Some((code, at));
+                }
+            }
+            let code = fill_at(code_used.next_multiple_of(16), whole_size, cap);
+            if code + whole_size > code_bytes {
+                return None;
+            }
+            self.mix[1] += whole_size;
+            if self.mix[0] + self.mix[1] > 8 << 20 {
+                self.mix = [self.mix[0] / 2, self.mix[1] / 2];
+            }
+            self.stats[3] += whole_size;
+            Some((code, u64::MAX))
+        }
         /// Where a block of `size` bytes goes (its whole code, 16-byte aligned, from `*code_used` up) and, when its hot copy
         /// takes `hot` bytes (0: not split), that copy (`u64::MAX`: none). A new segment opens (`*code_used` moves to its code
         /// side) when this one's hot zone or its end is reached. `None`: the area (`code_bytes`) is full.
@@ -3416,37 +3469,7 @@ pub mod cache {
         /// [`Control::region_cap`]): a block that would cross its region's end begins the next region's code, and a
         /// region's last bytes take whole blocks only, as the area's did.
         pub fn reserve(&mut self, code_used: &mut u64, code_bytes: u64, cap: u64, size: u64, hot: u64) -> Option<(u64, u64)> {
-            let mut code = fill_at(code_used.next_multiple_of(16), size, cap);
-            let limit = if code_bytes < region_limit(region(code), cap) { code_bytes } else { region_limit(region(code), cap) };
-            let mut at = u64::MAX;
-            if hot != 0 {
-                let fits = |s: &Self, code: u64| s.hot_used + hot + 4 <= s.hot_end && code + size <= s.seg_end;
-                if !fits(self, code) && code + SEG_BYTES <= limit {
-                    // (Only for a block a segment can hold: else it is placed whole.)
-                    if let Some(z) = self.zone(hot, size) {
-                        self.stats[0] += 1;
-                        self.stats[1] += self.hot_end.saturating_sub(self.hot_used);
-                        self.stats[2] += u64::from(code + size > self.seg_end && self.hot_used + hot + 4 <= self.hot_end);
-                        (self.hot_used, self.hot_end, self.seg_end) = (code, code + z, code + SEG_BYTES);
-                        // (Nothing else is placed in the hot zone.)
-                        code += z;
-                        *code_used = code;
-                    }
-                }
-                if fits(self, code) {
-                    at = self.hot_used;
-                }
-            }
-            if code + size > code_bytes {
-                return None;
-            }
-            let h = if at == u64::MAX { 0 } else { hot };
-            (self.mix[0], self.mix[1]) = (self.mix[0] + h, self.mix[1] + size);
-            if self.mix[0] + self.mix[1] > 8 << 20 {
-                self.mix = [self.mix[0] / 2, self.mix[1] / 2];
-            }
-            self.stats[3] += size + h;
-            Some((code, at))
+            self.reserve_split(code_used, code_bytes, cap, size, size, hot)
         }
     }
     /// Why the placement re-check of a pool entry refused ([`Control::pool_recheck`]).
@@ -3721,7 +3744,11 @@ pub mod cache {
         /// U2: the vCPUs (bits) other than its placer that have adopted it (an `AtomicU64`, set once a vCPU): what tells a
         /// first adoption, a host or pool request saved, from a later L1 refill of the same block.
         pub adopters: u64,
-        pub _pad_adopters: u64,
+        /// Hot/cold, a split block: bit `i` (`0..MAX_LINK_POINTS + 1`) is set when exit `i` of [`Block::exits`]
+        /// (with `e[i] > hot_size`) has a pre-body trampoline in the hot zone (directly targeted by a branch in
+        /// `[ENTRY_OFFSET, hot_size)`).
+        pub tramp_mask: u16,
+        pub _pad_tramp: [u8; 6],
     }
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
@@ -3874,14 +3901,19 @@ pub mod cache {
         pub fn full_entry(&self) -> u64 {
             self.full_entry_at(CODE_VA)
         }
+        /// Code-area offset of the block's placed cold region start: `code + hot_size` for a split (deduplicated) block
+        /// whose `[0, hot_size)` lives only in the hot zone, or `code` for an unsplit block.
+        pub fn cold_start(&self) -> u32 {
+            if self.hot_size != 0 { self.code + self.hot_size } else { self.code }
+        }
         /// Frame-keyed plan 8.2: a [`GUARDED`] block's guard stub in executable code base `base`.
         pub fn guard_entry_at(&self, base: u64) -> u64 {
-            self.code_va_at(base) - u64::from(self.guard_lead())
+            base + u64::from(self.cold_start()) - u64::from(self.guard_lead())
         }
-        /// U6: the bytes from a [`GUARDED`] block's stub to its code: [`GUARD_LEAD`], and a position-independent
-        /// translation's own lead ([`PIC_LEAD`]) after the stub.
+        /// U6: the bytes from a [`GUARDED`] block's stub to its cold code start: [`GUARD_LEAD`], plus [`PIC_LEAD`] for
+        /// unsplit [`PIC`] translations (split [`PIC`] blocks place `AND_PAGE`/`STORE_BASE` in the hot zone).
         pub fn guard_lead(&self) -> u32 {
-            GUARD_LEAD + if self.flags & PIC != 0 { PIC_LEAD } else { 0 }
+            GUARD_LEAD + if self.flags & PIC != 0 && self.hot_size == 0 { PIC_LEAD } else { 0 }
         }
         /// U6: the stub's word whose `adr` names it at a miss ([`GUARD_MISS_ADR`], [`GUARD_MISS_ADR_PIC`]).
         pub fn guard_miss_adr(&self) -> u64 {
@@ -3890,7 +3922,7 @@ pub mod cache {
         /// U6: its stub's words as its record makes them ([`guard_words`], [`guard_words_pic`]), for the guest-state
         /// alias `guest_state_va`.
         pub fn guard_stub(&self, guest_state_va: u64) -> [u32; 16] {
-            let at = self.code as u64 - self.guard_lead() as u64;
+            let at = self.guard_entry_at(0);
             if self.flags & PIC != 0 {
                 let target = if self.hot_size != 0 {
                     self.hot_body() - 4
@@ -3920,8 +3952,8 @@ pub mod cache {
             super::exit_offsets(&self.links, self.dispatch_exit)
         }
         /// Hot/cold, a split block: the code-area offset its words' offsets are from in its hot copy. The trampolines of its
-        /// exits but the first come first (exit i at `hot + 4i`), then its words `[ENTRY_OFFSET, hot_size)`, then the first
-        /// exit's trampoline (at `hot_body + hot_size`, so a target's hot copy may follow it).
+        /// hot-referenced exits after `hot_size` come first (`hot + 4 * slot`), then its words `[ENTRY_OFFSET, hot_size)`,
+        /// then the exit trampoline at `hot_size` if one stands there (`hot_body + hot_size`).
         pub fn hot_body(&self) -> u64 {
             u64::from(self.hot_body)
         }
@@ -3930,18 +3962,52 @@ pub mod cache {
         pub fn hot_body_for(&self) -> u32 {
             let (e, n) = self.exits();
             let pic_pad = if self.flags & PIC != 0 { 8 } else { 0 };
-            let base = self.hot + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32 + pic_pad;
+            let pre = (0..n)
+                .filter(|&i| e[i] > self.hot_size && (self.tramp_mask >> i) & 1 != 0)
+                .count() as u32;
+            let base = self.hot + 4 * pre + pic_pad;
             if (base + super::ENTRY_OFFSET) & 7 != 0 { base + 4 } else { base }
         }
-        /// Hot/cold, a split block: each exit word's code-area offset and its trampoline's: in place for an exit in its body
-        /// or right after it (`hot_body + offset`), else one of the words before its body, in exit order.
+        /// Code-area offset of the last word occupied by a split block's hot copy (`hot_body + hot_size` when an exit
+        /// trampoline stands at `hot_size`, else `hot_body + hot_size - 4`).
+        pub fn hot_end(&self) -> u64 {
+            if self.hot_size == 0 {
+                return u64::from(self.hot);
+            }
+            let (e, n) = self.exits();
+            let h = u64::from(self.hot_size);
+            if e[..n].contains(&self.hot_size) {
+                self.hot_body() + h
+            } else {
+                self.hot_body() + h - 4
+            }
+        }
+        /// Code-area offset `x` lies inside `self`'s hot copy (pre-body trampolines, PIC prologue/NOP, body, tail trampoline).
+        pub fn in_hot(&self, x: u64) -> bool {
+            self.hot_size != 0 && u64::from(self.hot) + 4 <= x && x <= self.hot_end()
+        }
+        /// Hot/cold, a split block: each exit word's code-area offset and its trampoline's: in place for an exit at or
+        /// before `hot_size` (`hot_body + offset`), or a pre-body slot (`hot + 4 * slot`) for exits `> hot_size` whose
+        /// bit is set in [`Block::tramp_mask`].
         pub fn trampolines(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
             let (e, n) = self.exits();
-            let (code, hot, body, h) = (u64::from(self.code), u64::from(self.hot), self.hot_body(), self.hot_size);
-            let after = e[..n].iter().position(|&x| x > h).unwrap_or(n);
-            (0..if h != 0 { n } else { 0 }).map(move |i| {
-                let at = if e[i] <= h { body + u64::from(e[i]) } else { hot + 4 * (i - after + 1) as u64 };
-                (code + u64::from(e[i]), at)
+            let (code, hot, body, h, mask) = (
+                u64::from(self.code),
+                u64::from(self.hot),
+                self.hot_body(),
+                self.hot_size,
+                self.tramp_mask,
+            );
+            let mut slot = 0u64;
+            (0..if h != 0 { n } else { 0 }).filter_map(move |i| {
+                if e[i] <= h {
+                    Some((code + u64::from(e[i]), body + u64::from(e[i])))
+                } else if (mask >> i) & 1 != 0 {
+                    slot += 1;
+                    Some((code + u64::from(e[i]), hot + 4 * slot))
+                } else {
+                    None
+                }
             })
         }
         /// Split-check plan step A: the hot copy's word (a code-area offset) standing for code offset `o` of a split block:
@@ -3954,6 +4020,42 @@ pub mod cache {
                 return None;
             }
             (o < h || self.trampolines().any(|(e, at)| e == u64::from(self.code) + h && at == body + h)).then_some(body + o)
+        }
+        /// Code-area offset where execution should resume for logical native offset `o`: its hot word when `o` lives in
+        /// the hot copy, else `code + o` in the cold region.
+        pub fn resume_offset(&self, o: u64) -> u64 {
+            self.hot_word(o).unwrap_or_else(|| u64::from(self.code) + o)
+        }
+        /// Reconstructs the logical code word at native offset `o` (`0 <= o < self.code_size`), reading placed code-area
+        /// words via `raw`. For split (deduplicated) blocks, words in `[ENTRY_OFFSET, hot_size)` are read from the hot
+        /// copy and unmapped back to logical offsets, and offset `0` is reconstructed from `flags`/`code_size`.
+        pub fn logical_word(&self, o: u64, raw: impl Fn(u64) -> u32) -> u32 {
+            if self.hot_size == 0 || o >= u64::from(self.hot_size) {
+                return raw(u64::from(self.code) + o);
+            }
+            if o == 0 {
+                return if self.flags & PIC != 0 {
+                    crate::pic::STORE_BASE
+                } else if self.flags & TIER0 != 0 {
+                    0
+                } else {
+                    self.code_size
+                };
+            }
+            let body = self.hot_body();
+            let code = u64::from(self.code);
+            let h = u64::from(self.hot_size);
+            let hw = raw(body + o);
+            let unmap = |t: u64| {
+                if let Some((e, _)) = self.trampolines().find(|&(_, at)| at == t) {
+                    e
+                } else if t >= body + u64::from(super::ENTRY_OFFSET) && t <= body + h {
+                    code + (t - body)
+                } else {
+                    t
+                }
+            };
+            super::moved_word(hw, body + o, code + o, unmap).unwrap_or(hw)
         }
         /// Split-check plan step A: the code-area offset a probing split stub's `adr x0` target `t` (a code-area offset)
         /// stands for: a hot word [`Block::hot_word`] gives maps back to its code word, code + (t - hot_body); any other
@@ -3979,12 +4081,13 @@ pub mod cache {
             let (at, own) = (self.link_at(p.offset), u64::from(self.code) + u64::from(p.offset));
             if at == own { p.word } else { 0x1400_0000 | (own.wrapping_sub(at) >> 2) as u32 & 0x03ff_ffff }
         }
-        /// The code-area offset of its first word ([`Block::full_entry`]'s, for a [`PIC`] block).
+        /// The code-area offset of its first placed cold word (`guard_entry` if [`GUARDED`], `AND_PAGE` if unsplit [`PIC`],
+        /// else [`Block::cold_start`]). Strictly monotonic in placement order inside a chunk.
         pub fn start(&self) -> u32 {
-            self.code
+            self.cold_start()
                 - if self.flags & GUARDED != 0 {
                     self.guard_lead()
-                } else if self.flags & PIC != 0 {
+                } else if self.flags & PIC != 0 && self.hot_size == 0 {
                     4
                 } else {
                     0
@@ -4856,6 +4959,76 @@ pub fn body_end(word: impl Fn(u64) -> u32, size: u64, stop: impl Fn(u64) -> bool
     }
     Some(end)
 }
+/// Hot/cold layout: the target offset of a direct AArch64 branch instruction `w` at offset `o`, or `None`.
+pub fn branch_target(w: u32, o: u64) -> Option<u64> {
+    let (shift, bits) = match w {
+        w if w & 0xfc00_0000 == 0x1400_0000 => (0, 26),
+        w if w & 0xff00_0000 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 => (5, 19),
+        w if w & 0x7e00_0000 == 0x3600_0000 => (5, 14),
+        _ => return None,
+    };
+    let mask = (1u32 << bits) - 1;
+    let imm = ((w >> shift & mask) << (32 - bits)) as i32 >> (32 - bits);
+    Some(o.wrapping_add((i64::from(imm) * 4) as u64))
+}
+/// Hot/cold layout: validates that `[ENTRY_OFFSET, h)` can be cleanly hot/cold split and deduplicated (every exit and
+/// optional x87 `RUN_END` sits at `>= h`, every hot word is movable, no fallthrough into a non-exit at `h`, no branch
+/// targeting a non-exit at `h`), and returns `(tramp_mask, want_hot_bytes)` where `tramp_mask` has bit `i` set iff
+/// exit `i` of [`exit_offsets`] (`> h`) is directly targeted by a branch in `[ENTRY_OFFSET, h)`.
+pub fn plan_split(
+    word: impl Fn(u64) -> u32,
+    h: u32,
+    size: u32,
+    links: &[LinkPoint; MAX_LINK_POINTS],
+    dispatch_exit: u32,
+    is_pic: bool,
+    run_info: Option<(u64, u64)>,
+) -> Option<(u16, u64)> {
+    if h < ENTRY_OFFSET || h >= size || h % 4 != 0 {
+        return None;
+    }
+    let (e, n) = exit_offsets(links, dispatch_exit);
+    if n == 0 || e[..n].iter().any(|&x| x < h) {
+        return None;
+    }
+    if let Some((re, ret)) = run_info
+        && (re < u64::from(h) || ret < u64::from(h) || word(ret) != run_return_word_at(ret))
+    {
+        return None;
+    }
+    let exit_at_h = e[..n].contains(&h);
+    if !exit_at_h && (h == ENTRY_OFFSET || falls_through(word(u64::from(h) - 4))) {
+        return None;
+    }
+    let mut mask = 0u16;
+    for o in (u64::from(ENTRY_OFFSET)..u64::from(h)).step_by(4) {
+        let w = word(o);
+        if (w & 0x7c00_0000 == 0x1400_0000 && w & 0xfc00_0000 != 0x1400_0000)
+            || w & 0x3b00_0000 == 0x1800_0000
+            || w & 0x1f00_0000 == 0x1000_0000
+        {
+            return None;
+        }
+        if let Some(t) = branch_target(w, o) {
+            if t == u64::from(h) && !exit_at_h {
+                return None;
+            }
+            if t < u64::from(ENTRY_OFFSET) || t >= u64::from(size) {
+                return None;
+            }
+            if t > u64::from(h)
+                && let Some(i) = e[..n].iter().position(|&x| u64::from(x) == t)
+            {
+                mask |= 1u16 << i;
+            }
+        }
+    }
+    let pre = u64::from(mask.count_ones());
+    let pic_pad = if is_pic { 8 } else { 0 };
+    // +4 headroom for 8-byte alignment of `hot_body + ENTRY_OFFSET` (and +4 if `exit_at_h` occupies `hot_body + h`).
+    let want = 4 * pre + pic_pad + u64::from(h) + if exit_at_h { 4 } else { 0 };
+    Some((mask, want))
+}
 /// Hot/cold layout: a block's exit words (each link point's first word and the computed exit's `b`), ascending, and
 /// how many.
 pub fn exit_offsets(links: &[LinkPoint; MAX_LINK_POINTS], dispatch_exit: u32) -> ([u32; MAX_LINK_POINTS + 1], usize) {
@@ -4971,10 +5144,13 @@ pub fn relocate_code_mode(
 ) -> Result<(), usize> {
     relocate_code_span(code, relocs, links, from, to, guest_bytes, 0, false, bits32)
 }
-/// [`relocate_code_mode`] with single-page `SETTING_REGION` span bounds (`span_lo`, `is_region`).
+/// Word-based core of [`relocate_code_span`], operating through `read_word(byte_offset)` / `write_word(byte_offset, w)`
+/// so both contiguous slices and split (hot/cold deduplicated) placements share the exact same logic with zero scratch buffer.
 #[allow(clippy::too_many_arguments)]
-pub fn relocate_code_span(
-    code: &mut [u8],
+pub fn relocate_code_span_words(
+    size: usize,
+    read_word: impl Fn(usize) -> u32,
+    mut write_word: impl FnMut(usize, u32),
     relocs: &[u32],
     links: &mut [LinkPoint; MAX_LINK_POINTS],
     from: u64,
@@ -5005,30 +5181,19 @@ pub fn relocate_code_span(
     {
         return Err(refusal::PLACE);
     }
-    let size = code.len();
-    let word = |code: &[u8], at: usize| {
-        u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]])
-    };
     for p in links.iter().filter(|p| p.offset != 0) {
         let at = p.offset as usize;
         if at % 4 != 0 || at + 4 > size {
             return Err(refusal::LINK);
         }
-        code[at..at + 4].copy_from_slice(&p.word.to_le_bytes());
+        write_word(at, p.word);
     }
-    // Distance 0 (the same RIP, as for a kernel's code or a fixed-address program run by a peer): nothing is rewritten, the code
-    // is the block admission accepted at this very RIP (the host admits every object at the RIP it is for, and a template is
-    // only ever published or copied as admitted), so the move re-encoding, which proves that the rewritten words are what fexc
-    // would emit at a NEW RIP, has nothing to prove (and refuses the 32-bit forms of code below 4 GiB, and any form FEX's
-    // constant loader would pick differently, though no word changes); the offset-order rule guards a word being moved twice
-    // (+ 2d), moot at d = 0. What does not depend on moving is still checked: the place (above) and every link point as an
-    // exit of the code as admitted ([`link_point`]).
     if d == 0 {
         let size = size as u32;
         return if links
             .iter()
             .filter(|p| p.offset != 0)
-            .all(|p| link_point(|at| word(code, at as usize), size, p, bits32))
+            .all(|p| link_point(|at| read_word(at as usize), size, p, bits32))
         {
             Ok(())
         } else {
@@ -5036,8 +5201,6 @@ pub fn relocate_code_span(
         };
     }
     let mut moved = [false; MAX_LINK_POINTS];
-    // Each relocation is rewritten once, in place: they must be in offset order, none starting inside the words or slot
-    // of the one before (admission does not refuse a duplicated or overlapping record; one moved twice would be + 2d).
     let mut free = 0;
     for &r in relocs {
         let at = (r >> 6) as usize * 4;
@@ -5046,12 +5209,15 @@ pub fn relocate_code_span(
                 return Err(refusal::LITERAL);
             }
             free = at + 8;
-            let old = u64::from_le_bytes(code[at..at + 8].try_into().unwrap());
+            let lo = read_word(at);
+            let hi = read_word(at + 4);
+            let old = u64::from(lo) | (u64::from(hi) << 32);
             let value = old.wrapping_add(d);
             if !canonical(value) || (bits32 && (old | value) >> 32 != 0) {
                 return Err(refusal::LITERAL);
             }
-            code[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            write_word(at, value as u32);
+            write_word(at + 4, (value >> 32) as u32);
             continue;
         }
         if at < free || at + 4 > size {
@@ -5060,7 +5226,7 @@ pub fn relocate_code_span(
         let mut words = [0; 5];
         let n = ((size - at) / 4).min(5);
         for (k, w) in words[..n].iter_mut().enumerate() {
-            *w = word(code, at + 4 * k);
+            *w = read_word(at + 4 * k);
         }
         let reg = r & 31;
         let Some((new, k, _)) = relocate_move_mode(&words[..n], reg, d, bits32) else {
@@ -5068,7 +5234,7 @@ pub fn relocate_code_span(
         };
         free = at + 4 * k;
         for (j, w) in new[..k].iter().enumerate() {
-            code[at + 4 * j..at + 4 * j + 4].copy_from_slice(&w.to_le_bytes());
+            write_word(at + 4 * j, *w);
         }
         for (i, p) in links
             .iter_mut()
@@ -5083,11 +5249,51 @@ pub fn relocate_code_span(
     }
     let size = size as u32;
     for (i, p) in links.iter().enumerate().filter(|(_, p)| p.offset != 0) {
-        if !moved[i] || !link_point(|at| word(code, at as usize), size, p, bits32) {
+        if !moved[i] || !link_point(|at| read_word(at as usize), size, p, bits32) {
             return Err(refusal::LINK);
         }
     }
     Ok(())
+}
+/// [`relocate_code_mode`] with single-page `SETTING_REGION` span bounds (`span_lo`, `is_region`).
+#[allow(clippy::too_many_arguments)]
+pub fn relocate_code_span(
+    code: &mut [u8],
+    relocs: &[u32],
+    links: &mut [LinkPoint; MAX_LINK_POINTS],
+    from: u64,
+    to: u64,
+    guest_bytes: u32,
+    span_lo: u16,
+    is_region: bool,
+    bits32: bool,
+) -> Result<(), usize> {
+    let len = code.len();
+    let ptr = code.as_mut_ptr();
+    // SAFETY: `read_word` and `write_word` only access 4-byte-aligned in-bounds offsets `< len` inside `code`.
+    relocate_code_span_words(
+        len,
+        |at| unsafe {
+            let p = ptr.add(at);
+            u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+        },
+        |at, w| unsafe {
+            let b = w.to_le_bytes();
+            let p = ptr.add(at);
+            *p = b[0];
+            *p.add(1) = b[1];
+            *p.add(2) = b[2];
+            *p.add(3) = b[3];
+        },
+        relocs,
+        links,
+        from,
+        to,
+        guest_bytes,
+        span_lo,
+        is_region,
+        bits32,
+    )
 }
 /// The placeholder fexc emits for the resident to relocate when it places a block: a computed exit's branch (`b .`,
 /// becomes `b` to [`cache::DISPATCH`]).
@@ -7440,6 +7646,7 @@ mod tests {
         let mut b: super::cache::Block = unsafe { core::mem::zeroed() };
         (b.code, b.code_size, b.hot, b.hot_size) = (0x2_0000, 0x80, 0x1000, 0x40);
         b.links[0] = super::LinkPoint { offset: 0x60, word: 0, target: 1 };
+        b.tramp_mask = 1;
         b.hot_body = b.hot_body_for();
         let body = b.hot_body();
         let e = u64::from(super::ENTRY_OFFSET);
@@ -7449,6 +7656,7 @@ mod tests {
         assert_eq!(b.probe_return_admitted(body + e - 4), body + e - 4);
         assert_eq!(b.probe_return_admitted(0x2_0010), 0x2_0010);
         b.links[1] = super::LinkPoint { offset: 0x40, word: 0, target: 2 };
+        b.tramp_mask = 1 << 1;
         b.hot_body = b.hot_body_for();
         let body = b.hot_body();
         assert_eq!(b.probe_return_admitted(body + 0x40), 0x2_0040, "an exit's trampoline in place at hot_size");
@@ -7461,6 +7669,7 @@ mod tests {
                 for k in 0..after {
                     a.links[k] = super::LinkPoint { offset: 0x50 + 4 * k as u32, word: 0, target: 1 + k as u64 };
                 }
+                a.tramp_mask = (1u16 << after) - 1;
                 a.hot_body = a.hot_body_for();
                 assert_eq!((a.hot_body + super::ENTRY_OFFSET) & 7, 0, "hot={hot:#x} after={after}");
                 assert!(a.hot_body >= hot + 4 * after as u32 && a.hot_body <= hot + 4 * after as u32 + 4);
@@ -10116,7 +10325,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 81);
+        assert_eq!(MODE, 82);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
@@ -10275,9 +10484,10 @@ mod tests {
             region_stops: 0,
             stamp: 0,
             adopters: 0,
-            _pad_adopters: 0,
+            tramp_mask: 1 << 1,
+            _pad_tramp: [0; 6],
         };
-        // With 1 exit after hot_size (offset 0x40 > 0x20): trampoline at hot+4 = 0x104,
+        // With 1 hot-targeted exit after hot_size (offset 0x40 > 0x20): trampoline at hot+4 = 0x104,
         // base = 0x100 + 4 + 8 = 0x10c, (0x10c + 4) & 7 == 0 -> hot_body = 0x10c.
         let hb = b.hot_body_for();
         assert_eq!(hb, 0x10c);
@@ -10289,16 +10499,148 @@ mod tests {
         assert_eq!(b.entry_at(0), u64::from(hb + super::ENTRY_OFFSET));
         // Guard stub cbz x1 at word 11 must target `hot_body - 4`.
         let stub = b.guard_stub(0x1_0000_0000);
-        let at = u64::from(b.code) - u64::from(b.guard_lead());
+        let at = b.guard_entry_at(0);
         let cbz = stub[11];
         assert_eq!(cbz & 0xff00_001f, 0xb400_0001);
         let imm19 = ((((cbz >> 5) & 0x7_ffff) as i32) << 13) >> 13;
         let target = ((at + 44) as i64 + i64::from(imm19) * 4) as u64;
         assert_eq!(target, u64::from(hb - 4));
-        // With 0 exits after hot_size: base = 0x108, (0x108 + 4) & 7 == 4 -> hot_body = 0x10c (NOP at 0x104).
-        b.links[1] = super::LinkPoint::NONE;
+        // With 0 hot-targeted exits after hot_size (tramp_mask = 0 even with cold exit at 0x40):
+        // base = 0x108, (0x108 + 4) & 7 == 4 -> hot_body = 0x10c (NOP at 0x104).
+        b.tramp_mask = 0;
         let hb0 = b.hot_body_for();
         assert_eq!(hb0, 0x10c);
         assert_eq!(hb0 - 8, b.hot + 4);
+        assert_eq!(b.trampolines().count(), 1, "only in-place exit at hot_size gets a trampoline");
+        assert_eq!(b.link_at(0x40), u64::from(b.code) + 0x40, "untargeted cold exit patches in cold");
+    }
+
+    #[test]
+    fn plan_split_omits_dead_cold_trampolines_and_logical_word_round_trips() {
+        use cache::*;
+        use crate::tier0::{EmitConfig, MAX_SITES, compile_block};
+        use crate::code_object::Site;
+
+        // 1. Real Tier-0 Jcc with deferred flags (`test rax, rax; je +0x20; add rax, 1`):
+        //    the hot conditional branch targets cold `stub_off < lp_off` (materializing PF/AF),
+        //    so the cold taken exit has NO direct hot branch and MUST NOT allocate a pre-body trampoline.
+        let mut code = [0u8; 4096];
+        let mut sites: [Site; MAX_SITES] = unsafe { core::mem::zeroed() };
+        let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        let cfg = EmitConfig::default();
+        let x86 = &[0x48, 0x85, 0xc0, 0x74, 0x20, 0x48, 0x83, 0xc0, 0x01];
+        let e = compile_block(0x40_1000, x86, &cfg, &mut code, &mut sites, &mut links).unwrap();
+        assert_eq!(e.links_len, 2);
+        let src = |o: u64| u32::from_le_bytes(code[o as usize..o as usize + 4].try_into().unwrap());
+        let (mask, _want) = plan_split(src, e.hot_body_end, e.code_len, &links, e.dispatch_exit, false, None).unwrap();
+        assert_eq!(mask, 0, "deferred-flag Jcc cold exit must not allocate a dead pre-body trampoline");
+
+        // 2. Contrast: `jbe +0x20` after `cmp` where flags are already ready (`add rax, 1` does not
+        //    defer flags, wait: `cmp rax, rbx; je +0x20` has `ExitFlags::CmpReg` unless `jz` only needs
+        //    ZF & AF? Test an explicit synthetic block with BOTH a direct-targeted exit and an
+        //    untargeted cold-stub exit, and verify `logical_word` reconstructs EVERY word bit-for-bit!)
+        let h = 0x18u32;
+        let size = 0x40u32;
+        let mut orig = [NOP; 16];
+        orig[0] = 0; // TIER0 header
+        // +0x04: b.eq +0x20 (targets +0x24 = direct cold exit lp1)
+        orig[1] = 0x5400_0000 | (((0x20u32 >> 2) & 0x7_ffff) << 5);
+        // +0x08: b.ne +0x24 (targets +0x2c = cold stub BEFORE lp2 at +0x30)
+        orig[2] = 0x5400_0001 | (((0x24u32 >> 2) & 0x7_ffff) << 5);
+        // +0x0c: cbz x4, +0x08 (internal hot branch to +0x14)
+        orig[3] = 0xb400_0004 | (((0x08u32 >> 2) & 0x7_ffff) << 5);
+        // +0x10: add x4, x4, #1
+        orig[4] = 0x9100_0484;
+        // +0x14: add x5, x5, #2 (falls through to lp0 at +0x18 = hot_size)
+        orig[5] = 0x9100_08a5;
+        // +0x18 (lp0): movz x0, #0x1000; svc #1; nop
+        orig[6] = 0xd282_0000;
+        orig[7] = 0xd400_0021;
+        orig[8] = NOP;
+        // +0x24 (lp1): movz x0, #0x2000; svc #1
+        orig[9] = 0xd284_0000;
+        orig[10] = 0xd400_0021;
+        // +0x2c (cold stub before lp2): cfinv
+        orig[11] = 0xd500_401f;
+        // +0x30 (lp2): movz x0, #0x3000; svc #1
+        orig[12] = 0xd286_0000;
+        orig[13] = 0xd400_0021;
+        let synth_links = [
+            LinkPoint { offset: 0x18, word: orig[6], target: 0x1000 },
+            LinkPoint { offset: 0x24, word: orig[9], target: 0x2000 },
+            LinkPoint { offset: 0x30, word: orig[12], target: 0x3000 },
+            LinkPoint::NONE,
+        ];
+        let synth_src = |o: u64| orig[(o / 4) as usize];
+        let (mask2, want2) = plan_split(synth_src, h, size, &synth_links, 0, false, None).unwrap();
+        // Exit 0 (+0x18 == h): in-place; Exit 1 (+0x24): direct-targeted -> bit 1 set; Exit 2 (+0x30): untargeted -> bit 2 clear!
+        assert_eq!(mask2, 1 << 1);
+        assert_eq!(want2, 4 + u64::from(h) + 4);
+
+        // Place deduplicated into a simulated code area: ONLY [h..size) in cold, [4..h) + 2 trampolines in hot!
+        let mut mem = [0u32; 0x2000];
+        let hot = 0x100u32;
+        let cold_start = 0x2000u32; // GUARD_LEAD before cold_start if guarded
+        let mut b: Block = unsafe { core::mem::zeroed() };
+        (b.code, b.code_size, b.flags) = (cold_start - h, size, TIER0 | GUARDED);
+        (b.hot, b.hot_size, b.tramp_mask, b.links) = (hot, h, mask2, synth_links);
+        b.hot_body = b.hot_body_for();
+        assert_eq!(b.cold_start(), cold_start);
+        assert_eq!(b.guard_lead(), GUARD_LEAD);
+        assert_eq!(b.guard_entry_at(0), u64::from(cold_start - GUARD_LEAD));
+        assert_eq!(b.start(), cold_start - GUARD_LEAD);
+        assert_eq!(b.hot_end(), b.hot_body() + u64::from(h));
+
+        // Write ONLY cold words [h..size) at cold_start (leave [b.code..cold_start) filled with poison 0xdead_beef!).
+        for off in (b.code..cold_start).step_by(4) {
+            mem[(off / 4) as usize] = 0xdead_beef;
+        }
+        for o in (h..size).step_by(4) {
+            mem[((b.code + o) / 4) as usize] = orig[(o / 4) as usize];
+        }
+        // Write hot body [4..h) moved and trampolines.
+        let (code_base, body) = (u64::from(b.code), b.hot_body());
+        let map = |t: u64| {
+            if t >= code_base + 4 && t <= code_base + u64::from(h) {
+                return body + (t - code_base);
+            }
+            b.trampolines().find(|&(ex, _)| ex == t).map_or(t, |(_, at)| at)
+        };
+        for o in (u64::from(ENTRY_OFFSET)..u64::from(h)).step_by(4) {
+            let w = moved_word(orig[(o / 4) as usize], code_base + o, body + o, map).unwrap();
+            mem[((body + o) / 4) as usize] = w;
+        }
+        for (ex, at) in b.trampolines() {
+            mem[(at / 4) as usize] = trampoline_word(mem[(ex / 4) as usize], ex, at);
+        }
+        assert_eq!(b.trampolines().count(), 2, "only in-place +0x18 and targeted +0x24 have trampolines");
+        assert_eq!(b.link_at(0x30), u64::from(b.code) + 0x30, "untargeted +0x30 links at cold");
+
+        // Verify `logical_word` reconstructs EVERY SINGLE WORD [0..size) bit-for-bit without touching poisoned [b.code..cold_start)!
+        let raw = |at: u64| {
+            assert!(at >= u64::from(cold_start) || b.in_hot(at), "must never read unallocated virtual prefix at {at:#x}");
+            mem[(at / 4) as usize]
+        };
+        for o in (0..size).step_by(4) {
+            assert_eq!(b.logical_word(u64::from(o), raw), orig[(o / 4) as usize], "mismatch at offset {o:#x}");
+        }
+    }
+
+    #[test]
+    fn seg_fill_reserve_split_deduplicates_and_falls_back_cleanly() {
+        use cache::{HEAD_BYTES, SEG_BYTES, SegFill};
+        let mut f = SegFill::default();
+        let mut used = HEAD_BYTES as u64;
+        f.reset(used);
+        let limit = HEAD_BYTES as u64 + 4 * SEG_BYTES;
+        // Normal split block: reserves only cold_size (64) instead of whole_size (160).
+        let (cold_at, hot_at) = f.reserve_split(&mut used, limit, 0, 160, 64, 100).unwrap();
+        assert_ne!(hot_at, u64::MAX);
+        assert_eq!(f.stats[3], 64 + 100);
+        // Oversized block that cannot fit SEG_BYTES: falls back cleanly to whole_size with hot = u64::MAX.
+        used = cold_at + 64;
+        let (whole_at, hot_whole) = f.reserve_split(&mut used, limit, 0, SEG_BYTES, SEG_BYTES, 100).unwrap();
+        assert_eq!(hot_whole, u64::MAX);
+        assert!(whole_at + SEG_BYTES <= limit);
     }
 }

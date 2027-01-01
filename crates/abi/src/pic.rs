@@ -214,24 +214,28 @@ pub fn reaches(base: u64) -> bool {
 fn word(code: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(code[at..at + 4].try_into().unwrap())
 }
-/// The move of `reg` at `at` in `code` (as admitted, at page `base`): its word count and its [`form`]. `Err`: the
-/// [`refusal`]. 32-bit code: fexc's one form alone, k its value less `base` modulo 2^32 (signed).
-fn one(code: &[u8], at: usize, reg: u32, base: u64, bits32: bool) -> Result<(usize, [u32; 4]), usize> {
-    if at + 4 > code.len() || reg == 28 {
+/// Word-based core of [`one`].
+fn one_words(
+    len: usize,
+    read_word: &impl Fn(usize) -> u32,
+    at: usize,
+    reg: u32,
+    base: u64,
+    bits32: bool,
+) -> Result<(usize, [u32; 4]), usize> {
+    if at + 4 > len || reg == 28 {
         return Err(refusal::MOVE);
     }
     let mut words = [0; 5];
-    let n = ((code.len() - at) / 4).min(5);
+    let n = ((len - at) / 4).min(5);
     for (k, w) in words[..n].iter_mut().enumerate() {
-        *w = word(code, at + 4 * k);
+        *w = read_word(at + 4 * k);
     }
     if bits32 {
         let v = move32_value(&words[..n], reg).ok_or(refusal::MOVE)?;
         let k = i64::from(v.wrapping_sub(base) as u32 as i32);
         return form(3, reg, k, true).map(|f| (3, f)).ok_or(refusal::REACH);
     }
-    // In 64-bit code a 32-bit form (a value below 4 GiB) is refused, as perf chunk 10's rule refuses it: FEX would wrap such
-    // a value at 4 GiB, the 64-bit form at another base would not.
     let Some((n, v)) = move_value(&words[..n], reg).filter(|_| words[0] >> 31 == 1) else {
         return Err(refusal::MOVE);
     };
@@ -242,10 +246,19 @@ fn one(code: &[u8], at: usize, reg: u32, base: u64, bits32: bool) -> Result<(usi
         .map(|f| (n, f))
         .ok_or(refusal::REACH)
 }
-/// Whether the template `code` (admitted for `rip`; `relocs` packed, [`RELOC_MOVE`]; its link points `links`) has a
-/// rewrite: each relocation in order, none starting inside the one before (as perf chunk 10's re-check), each move with a
-/// [`form`], every link point at a move of x0. `Err`: the [`refusal`]; nothing is written. `bits32`: 32-bit code's.
-pub fn eligible(code: &[u8], relocs: &[u32], links: &[LinkPoint], rip: u64, bits32: bool) -> Result<(), usize> {
+#[cfg(test)]
+fn one(code: &[u8], at: usize, reg: u32, base: u64, bits32: bool) -> Result<(usize, [u32; 4]), usize> {
+    one_words(code.len(), &|o| word(code, o), at, reg, base, bits32)
+}
+/// Word-based [`eligible`].
+pub fn eligible_words(
+    len: usize,
+    read_word: impl Fn(usize) -> u32,
+    relocs: &[u32],
+    links: &[LinkPoint],
+    rip: u64,
+    bits32: bool,
+) -> Result<(), usize> {
     let mut free = 0;
     for &r in relocs {
         let at = (r >> 6) as usize * 4;
@@ -253,15 +266,12 @@ pub fn eligible(code: &[u8], relocs: &[u32], links: &[LinkPoint], rip: u64, bits
             return Err(refusal::MOVE);
         }
         let n = if r & RELOC_MOVE == 0 {
-            // The one guest-RIP literal is the block tail's `RIP` (FEX's `JITCodeTail`, 8 bytes in, at the offset the
-            // code header word holds), which no generated code reads (it stays the template's): one anywhere else would
-            // be read with the template's RIP.
-            if code.len() < 4 || at != word(code, 0) as usize + 8 || at + 8 > code.len() {
+            if len < 4 || at != read_word(0) as usize + 8 || at + 8 > len {
                 return Err(refusal::MOVE);
             }
             2
         } else {
-            one(code, at, r & 31, rip & !0xfff, bits32)?.0
+            one_words(len, &read_word, at, r & 31, rip & !0xfff, bits32)?.0
         };
         free = at + 4 * n;
     }
@@ -272,6 +282,36 @@ pub fn eligible(code: &[u8], relocs: &[u32], links: &[LinkPoint], rip: u64, bits
     };
     if links.iter().any(|p| p.offset != 0 && !at_move(p.offset)) {
         return Err(refusal::MOVE);
+    }
+    Ok(())
+}
+/// Whether the template `code` (admitted for `rip`; `relocs` packed, [`RELOC_MOVE`]; its link points `links`) has a
+/// rewrite: each relocation in order, none starting inside the one before (as perf chunk 10's re-check), each move with a
+/// [`form`], every link point at a move of x0. `Err`: the [`refusal`]; nothing is written. `bits32`: 32-bit code's.
+pub fn eligible(code: &[u8], relocs: &[u32], links: &[LinkPoint], rip: u64, bits32: bool) -> Result<(), usize> {
+    eligible_words(code.len(), |o| word(code, o), relocs, links, rip, bits32)
+}
+/// Word-based [`rewrite`] for split (hot/cold deduplicated) placements.
+pub fn rewrite_words(
+    len: usize,
+    read_word: impl Fn(usize) -> u32,
+    mut write_word: impl FnMut(usize, u32),
+    relocs: &[u32],
+    links: &mut [LinkPoint; MAX_LINK_POINTS],
+    rip: u64,
+    bits32: bool,
+) -> Result<(), usize> {
+    eligible_words(len, &read_word, relocs, links, rip, bits32)?;
+    for &r in relocs.iter().filter(|&&r| r & RELOC_MOVE != 0) {
+        let at = (r >> 6) as usize * 4;
+        let (n, f) = one_words(len, &read_word, at, r & 31, rip & !0xfff, bits32)?;
+        for (j, w) in f[..n].iter().enumerate() {
+            write_word(at + 4 * j, *w);
+        }
+    }
+    write_word(0, STORE_BASE);
+    for p in links.iter_mut().filter(|p| p.offset != 0) {
+        p.word = load_base(0);
     }
     Ok(())
 }
@@ -286,19 +326,28 @@ pub fn rewrite(
     rip: u64,
     bits32: bool,
 ) -> Result<(), usize> {
-    eligible(code, relocs, links, rip, bits32)?;
-    for &r in relocs.iter().filter(|&&r| r & RELOC_MOVE != 0) {
-        let at = (r >> 6) as usize * 4;
-        let (n, f) = one(code, at, r & 31, rip & !0xfff, bits32)?;
-        for (j, w) in f[..n].iter().enumerate() {
-            code[at + 4 * j..at + 4 * j + 4].copy_from_slice(&w.to_le_bytes());
-        }
-    }
-    code[..4].copy_from_slice(&STORE_BASE.to_le_bytes());
-    for p in links.iter_mut().filter(|p| p.offset != 0) {
-        p.word = load_base(0);
-    }
-    Ok(())
+    let len = code.len();
+    let ptr = code.as_mut_ptr();
+    // SAFETY: `read_word` and `write_word` only access 4-byte-aligned in-bounds offsets `< len` inside `code`.
+    rewrite_words(
+        len,
+        |at| unsafe {
+            let p = ptr.add(at);
+            u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+        },
+        |at, w| unsafe {
+            let b = w.to_le_bytes();
+            let p = ptr.add(at);
+            *p = b[0];
+            *p.add(1) = b[1];
+            *p.add(2) = b[2];
+            *p.add(3) = b[3];
+        },
+        relocs,
+        links,
+        rip,
+        bits32,
+    )
 }
 /// The offset of the word after link point `p`'s move (its `svc #LINK`, or the `b` an `svc`-word link put there): past the
 /// point's first word (whatever it holds now: linked, armed), the rest of the move, the `add`/`sub x0`/`nop` words of a

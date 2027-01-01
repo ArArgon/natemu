@@ -125,7 +125,7 @@ mod on {
                     id,
                     class,
                     detached: false,
-                    hot: offset != pc.wrapping_sub(cache::block_code_va(b)),
+                    hot: b.in_hot(pc.wrapping_sub(cache::exec_code_va())),
                     step: b.flags & STEP != 0,
                     dead: cache::is_dead(b),
                 }

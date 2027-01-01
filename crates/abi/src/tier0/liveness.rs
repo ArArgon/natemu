@@ -14,8 +14,19 @@ pub const F_ALL: u8 = F_CF | F_PF | F_AF | F_ZF | F_SF | F_OF;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlagInfo {
-    /// Flags live immediately *after* this instruction completes.
+    /// Flags live immediately *after* this instruction completes (including at `Site` fault
+    /// boundaries and `Jcc` taken edges).
     pub live_out: u8,
+    /// Flags live on the normal straight-line path after this instruction (ignoring `Site`
+    /// fault barriers and `Jcc` taken-edge `PF`/`AF`, which are recovered lazily via `Site`
+    /// metadata and cold `ExitStub`s).
+    pub normal_live_out: u8,
+    /// Bitmask of x86 GPRs (`0..16`) overwritten after this instruction and before the last
+    /// reachable flag observer (`Site`, `Jcc`, reader, exit) prior to a full `PF`/`AF` kill.
+    pub clobbered_gprs: u16,
+    /// True if a partial flag writer or `CMC`/`CL`-shift executes before the next full `F_ALL`
+    /// kill (so deferring `NZCV` via `FullTest`/`FullZero` would force an early flush).
+    pub partial_flag_after: bool,
 }
 
 impl FlagInfo {
@@ -38,6 +49,10 @@ impl FlagInfo {
     #[inline(always)]
     pub const fn need_nzcv(self) -> bool {
         self.live_out & F_NZCV != 0
+    }
+    #[inline(always)]
+    pub const fn normal_need_pf_or_af(self) -> bool {
+        self.normal_live_out & (F_PF | F_AF) != 0
     }
 }
 
@@ -286,6 +301,97 @@ pub fn analyze_decoded_into_with_exit(insns: &[DecodedInsn], exit_live: u8, out:
     analyze_with_exit(insns, |d| &d.insn, exit_live & F_ALL, out);
 }
 
+#[inline(always)]
+const fn gpr_bit(r: u8, size: u8, rex: u8) -> u16 {
+    let high8 = size == 1 && rex == 0 && r >= 4 && r < 8;
+    let real = if high8 { r - 4 } else { r };
+    if real < 16 { 1u16 << real } else { 0 }
+}
+
+/// Conservative bitmask of x86 GPRs (`0..16`) that `i` may modify.
+/// Any unrecognized opcode returns `0xffff`.
+pub const fn insn_written_gprs(i: &Insn) -> u16 {
+    let osz = i.osz();
+    let bsize = if i.op & 1 == 0 { 1 } else { osz };
+    match i.op {
+        0x00..=0x3f => {
+            if ((i.op >> 3) & 7) == 7 {
+                return 0; // CMP
+            }
+            match i.op & 7 {
+                0 | 1 => if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) },
+                2 | 3 => gpr_bit(i.reg, bsize, i.rex),
+                _ => 1 << 0,
+            }
+        }
+        0x40..=0x4f => 1u16 << i.opreg(),
+        0x50..=0x57 | 0x68 | 0x6a | 0x9c => 1 << 4,
+        0x58..=0x5f => (1 << 4) | (1u16 << i.opreg()),
+        0x63 | 0x69 | 0x6b | 0x8d | 0x140..=0x14f | 0x1af | 0x1b6 | 0x1b7 | 0x1b8
+        | 0x1bc | 0x1bd | 0x1be | 0x1bf => 1u16 << i.reg,
+        0x70..=0x7f | 0x180..=0x18f | 0x84 | 0x85 | 0x9e | 0xa8 | 0xa9 | 0xe3 | 0xe9 | 0xeb
+        | 0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd | 0x10d | 0x118..=0x11f | 0x1ae | 0x1c3 => 0,
+        0x80 | 0x81 | 0x83 => {
+            if !i.mem() && i.group() != 7 {
+                let size = if i.op == 0x80 { 1 } else { osz };
+                gpr_bit(i.rm, size, i.rex)
+            } else {
+                0
+            }
+        }
+        0x86 | 0x87 => {
+            gpr_bit(i.reg, bsize, i.rex)
+                | if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) }
+        }
+        0x88 | 0x89 => if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) },
+        0x8a | 0x8b => gpr_bit(i.reg, bsize, i.rex),
+        0x8f => (1 << 4) | if i.mem() { 0 } else { 1u16 << i.rm },
+        0x90..=0x97 => {
+            let r = i.opreg();
+            if r == 0 { 0 } else { (1 << 0) | (1u16 << r) }
+        }
+        0x98 | 0x9f | 0xa0 | 0xa1 | 0xd7 => 1 << 0,
+        0x99 => 1 << 2,
+        0xa2 | 0xa3 => 0,
+        0xa4..=0xa7 | 0xaa..=0xaf => (1 << 0) | (1 << 1) | (1 << 6) | (1 << 7),
+        0xb0..=0xb7 => gpr_bit(i.opreg(), 1, i.rex),
+        0xb8..=0xbf => 1u16 << i.opreg(),
+        0xc0 | 0xc1 | 0xc6 | 0xc7 | 0xd0..=0xd3 => {
+            if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) }
+        }
+        0xc2 | 0xc3 | 0xe8 => 1 << 4,
+        0xc9 => (1 << 4) | (1 << 5),
+        0xe0..=0xe2 => 1 << 1,
+        0xf6 | 0xf7 => match i.group() {
+            0 | 1 => 0,
+            2 | 3 => if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) },
+            4 | 5 | 6 | 7 => (1 << 0) | (1 << 2),
+            _ => 0xffff,
+        },
+        0xfe | 0xff => match i.group() {
+            0 | 1 => if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) },
+            2 | 6 => 1 << 4,
+            4 => 0,
+            _ => 0xffff,
+        },
+        0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17f | 0x1d6 | 0x1ef => 0,
+        0x17e => if i.rep != 0xf3 && !i.mem() { 1u16 << i.rm } else { 0 },
+        0x190..=0x19f => if i.mem() { 0 } else { gpr_bit(i.rm, 1, i.rex) },
+        0x1a3 => 0,
+        0x1ab | 0x1b3 | 0x1bb => if i.mem() { 0 } else { 1u16 << i.rm },
+        0x1ba => if !i.mem() && i.group() != 4 { 1u16 << i.rm } else { 0 },
+        0x1a4 | 0x1a5 | 0x1ac | 0x1ad => if i.mem() { 0 } else { 1u16 << i.rm },
+        0x1b0 | 0x1b1 => (1 << 0) | if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) },
+        0x1c0 | 0x1c1 => {
+            gpr_bit(i.reg, bsize, i.rex)
+                | if i.mem() { 0 } else { gpr_bit(i.rm, bsize, i.rex) }
+        }
+        0x1c7 => (1 << 0) | (1 << 2),
+        0x1c8..=0x1cf => 1u16 << i.opreg(),
+        _ => 0xffff,
+    }
+}
+
 /// Backward 6-bit flag liveness using same-page lookahead (`page` covering `[page_window_off .. page_window_off + page.len())`
 /// on `rip`'s 4 KiB page) for fallthrough, direct `JMP`, and conditional branch (`Jcc`/`LOOPcc`/`JRCXZ`) exits.
 pub fn analyze_decoded_into_in_page(
@@ -336,26 +442,74 @@ pub fn analyze_decoded_into_in_page(
             F_ALL
         }
     };
+    let mut normal = live;
+    let mut clobbered = 0u16;
+    let mut seen_obs = (live & (F_PF | F_AF)) != 0;
+    let mut partial_after = false;
 
     let mut idx = insns.len();
     while idx > 0 {
         idx -= 1;
         let dec = &insns[idx];
         let insn = &dec.insn;
-        out[idx].write(FlagInfo { live_out: live });
-        if is_site_barrier(insn) {
+        out[idx].write(FlagInfo {
+            live_out: live,
+            normal_live_out: normal,
+            clobbered_gprs: clobbered,
+            partial_flag_after: partial_after,
+        });
+        let (reads, writes) = flag_effect(insn);
+        let site = is_site_barrier(insn);
+        let exit = is_exit_barrier(insn);
+        let is_jcc = matches!(insn.op, 0x70..=0x7f | 0x180..=0x18f);
+        let is_cond = super::is_cond_branch(insn);
+        let taken = if is_cond {
+            lookahead_target(branch_target(rip, dec, bits32))
+        } else {
+            F_ALL
+        };
+        if site {
             live = F_ALL;
         } else if matches!(insn.op, 0xeb | 0xe9) {
             live = lookahead_target(branch_target(rip, dec, bits32));
-        } else if super::is_cond_branch(insn) {
-            let taken = lookahead_target(branch_target(rip, dec, bits32));
-            let (reads, _) = flag_effect(insn);
+        } else if is_cond {
             live = live | taken | reads;
-        } else if is_exit_barrier(insn) {
+        } else if exit {
             live = F_ALL;
         } else {
-            let (reads, writes) = flag_effect(insn);
             live = (live & !writes) | reads;
+        }
+        // Normal-path liveness ignores memory/fault Site barriers (recovered on fault via Site
+        // metadata) and defers Jcc taken-edge PF/AF to the cold ExitStub.
+        if is_jcc {
+            normal = normal | (taken & F_NZCV) | reads;
+        } else if matches!(insn.op, 0xeb | 0xe9) {
+            normal = lookahead_target(branch_target(rip, dec, bits32));
+        } else if is_cond {
+            normal = normal | taken | reads;
+        } else if exit || matches!(insn.op, 0x9c | 0xa4..=0xa7 | 0xaa..=0xaf) {
+            normal = F_ALL;
+        } else {
+            normal = (normal & !writes) | reads;
+        }
+        // Track GPRs clobbered before a later observer (commit-after-memory means an instruction's
+        // own Sites observe pre-instruction GPRs, so GPR writes only affect later observers).
+        let is_cl_shift = matches!(insn.op, 0xd2 | 0xd3 | 0x1a5 | 0x1ad);
+        if (writes & (F_PF | F_AF)) == (F_PF | F_AF) && !exit && !is_cl_shift {
+            clobbered = 0;
+            seen_obs = site;
+        } else {
+            if seen_obs {
+                clobbered |= insn_written_gprs(insn);
+            }
+            if site || exit || (reads & (F_PF | F_AF)) != 0 || is_cl_shift {
+                seen_obs = true;
+            }
+        }
+        if writes == F_ALL && !exit && !is_cl_shift {
+            partial_after = false;
+        } else if insn.op == 0xf5 || is_cl_shift || (writes != 0 && writes != F_ALL) || is_jcc {
+            partial_after = true;
         }
     }
 }
@@ -364,24 +518,67 @@ pub fn analyze_decoded_into_in_page(
 fn analyze_with_exit<T>(items: &[T], get: fn(&T) -> &Insn, exit_live: u8, out: &mut [MaybeUninit<FlagInfo>]) {
     debug_assert!(out.len() >= items.len());
     let mut live = exit_live;
+    let mut normal = exit_live;
+    let mut clobbered = 0u16;
+    let mut seen_obs = (exit_live & (F_PF | F_AF)) != 0;
+    let mut partial_after = false;
     let last_idx = items.len().saturating_sub(1);
     let mut idx = items.len();
     while idx > 0 {
         idx -= 1;
         let insn = get(&items[idx]);
-        out[idx].write(FlagInfo { live_out: live });
-        if is_site_barrier(insn) {
+        out[idx].write(FlagInfo {
+            live_out: live,
+            normal_live_out: normal,
+            clobbered_gprs: clobbered,
+            partial_flag_after: partial_after,
+        });
+        let (reads, writes) = flag_effect(insn);
+        let site = is_site_barrier(insn);
+        let exit = is_exit_barrier(insn);
+        let is_jcc = matches!(insn.op, 0x70..=0x7f | 0x180..=0x18f);
+        if site {
             live = F_ALL;
         } else if idx == last_idx && matches!(insn.op, 0xeb | 0xe9) {
             live = exit_live;
         } else if idx == last_idx && super::is_cond_branch(insn) {
-            let (reads, _) = flag_effect(insn);
             live = exit_live | reads;
-        } else if is_exit_barrier(insn) {
+        } else if exit {
             live = F_ALL;
         } else {
-            let (reads, writes) = flag_effect(insn);
             live = (live & !writes) | reads;
+        }
+        // Normal-path liveness ignores memory/fault Site barriers (recovered on fault via Site
+        // metadata) and defers Jcc taken-edge PF/AF to the cold ExitStub.
+        if is_jcc {
+            normal |= (if idx == last_idx { exit_live & F_NZCV } else { F_NZCV }) | reads;
+        } else if idx == last_idx && matches!(insn.op, 0xeb | 0xe9) {
+            normal = exit_live;
+        } else if idx == last_idx && super::is_cond_branch(insn) {
+            normal |= exit_live | reads;
+        } else if exit || matches!(insn.op, 0x9c | 0xa4..=0xa7 | 0xaa..=0xaf) {
+            normal = F_ALL;
+        } else {
+            normal = (normal & !writes) | reads;
+        }
+        // Track GPRs clobbered before a later observer (commit-after-memory means an instruction's
+        // own Sites observe pre-instruction GPRs, so GPR writes only affect later observers).
+        let is_cl_shift = matches!(insn.op, 0xd2 | 0xd3 | 0x1a5 | 0x1ad);
+        if (writes & (F_PF | F_AF)) == (F_PF | F_AF) && !exit && !is_cl_shift {
+            clobbered = 0;
+            seen_obs = site;
+        } else {
+            if seen_obs {
+                clobbered |= insn_written_gprs(insn);
+            }
+            if site || exit || (reads & (F_PF | F_AF)) != 0 || is_cl_shift {
+                seen_obs = true;
+            }
+        }
+        if writes == F_ALL && !exit && !is_cl_shift {
+            partial_after = false;
+        } else if insn.op == 0xf5 || is_cl_shift || (writes != 0 && writes != F_ALL) || is_jcc {
+            partial_after = true;
         }
     }
 }

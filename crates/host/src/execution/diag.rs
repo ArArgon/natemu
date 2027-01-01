@@ -409,6 +409,8 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                 Some((e, _)) => e - u64::from(b.code),
                 None => offset.wrapping_sub(b.hot_body()),
             }
+        } else if offset < u64::from(b.cold_start()) {
+            offset.wrapping_sub(u64::from(b.cold_start()))
         } else {
             offset.wrapping_sub(u64::from(b.code))
         };
@@ -483,7 +485,7 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
 
 /// Code-area offset `x` is in split block `b`'s hot copy (the resident's `cache::in_hot`).
 fn hot(b: &cache::Block, x: u64) -> bool {
-    b.hot_size != 0 && u64::from(b.hot) + 4 <= x && x < b.hot_body() + u64::from(b.hot_size) + 4
+    b.in_hot(x)
 }
 
 #[cfg(test)]

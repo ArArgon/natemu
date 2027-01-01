@@ -2703,11 +2703,11 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
         }
         let e = t.entry() - cache::CODE_VA;
         entries_at.insert(e, t.rip);
-        if exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some() {
+        if exec::run_test_info(|o| t.logical_word(o, word), u64::from(t.code_size)).is_some() {
             entries_at.insert(e + 8, t.rip);
         }
         if t.flags & cache::GUARDED != 0 {
-            stubs_at.insert(u64::from(t.code) - u64::from(t.guard_lead()), t.rip);
+            stubs_at.insert(t.guard_entry_at(0), t.rip);
         }
     }
     let branch_to = |at: u64| {
@@ -3079,7 +3079,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         .filter(|t| t.flags & (cache::GUARDED | cache::DEAD) == cache::GUARDED)
     {
         // (U6: a position-independent translation's is `guard_words_pic`'s, before its own lead.)
-        let at = u64::from(t.code) - u64::from(t.guard_lead());
+        let at = t.guard_entry_at(0);
         let want = t.guard_stub(control.guest_state_va);
         // (U6: word 0 is the forwarding slot: the `nop`, or a `b` to the stub of a guarded block of the same RIP and
         // context, which a vCPU wrote once this block was dead by generation.)
@@ -3091,7 +3091,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 (n.flags ^ t.flags) & cache::PIC == 0
                     && (if pic { (n.rip ^ t.rip) & 0xfff == 0 } else { n.rip == t.rip })
                     && n.context == t.context
-                    && to == u64::from(n.code) - u64::from(n.guard_lead())
+                    && to == n.guard_entry_at(0)
             })
         });
         // (U6: the miss's last word, `b GUARD_MISS`, may be a `b` to a dispatcher slot of the stub's own region: a dead
@@ -3161,9 +3161,9 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
         .flat_map(|t| {
             let e = t.entry() - cache::CODE_VA;
-            let skip = (exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some())
+            let skip = (exec::run_test_info(|o| t.logical_word(o, word), u64::from(t.code_size)).is_some())
                 .then_some(e + 8);
-            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(t.guard_lead()));
+            let stub = (t.flags & cache::GUARDED != 0).then(|| t.guard_entry_at(0));
             [Some(e), skip, stub].into_iter().flatten()
         })
         .collect();
@@ -3226,7 +3226,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // M2 task 4: the one word of a block's code the resident changes besides its link points: the return of the run's end
     // of a top x87 run test, to the third word of the copy the block is entered at (its hot copy's when it has one).
     for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && b.code_size != 0) {
-        if let Some((_, ret)) = exec::run_test_info(|o| word(u64::from(b.code) + o), u64::from(b.code_size)) {
+        if let Some((_, ret)) = exec::run_test_info(|o| b.logical_word(o, word), u64::from(b.code_size)) {
             let at = u64::from(b.code) + ret;
             let w = word(at);
             let to = at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
@@ -3267,8 +3267,8 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             let code = u64::from(b.code);
             let t = exec::probe::adr_x0_target(word(at), at).unwrap_or(0);
             let admitted = b.probe_return_admitted(t);
-            let into = |o: u64| {
-                let w = word(o);
+            let into = |off: u64| {
+                let w = b.logical_word(off, word);
                 let d = if w & 0x7e00_0000 == 0x3600_0000 {
                     (((w >> 5 & 0x3fff) << 18) as i32 >> 16) as i64 // tbz/tbnz
                 } else if w & 0x7e00_0000 == 0x3400_0000 || w & 0xff00_0010 == 0x5400_0000 {
@@ -3278,9 +3278,9 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 } else {
                     return false;
                 };
-                o.wrapping_add(d as u64) == at
+                (code + off).wrapping_add(d as u64) == at
             };
-            let branches: Vec<u64> = (code..at).step_by(4).filter(|&o| into(o)).collect();
+            let branches: Vec<u64> = (0..u64::from(site.native_offset)).step_by(4).filter(|&off| into(off)).map(|off| code + off).collect();
             if branches.len() != 1 || admitted != branches[0] + 4 {
                 return Err(format!(
                     "probing split stub at {:#x} of the block at {:#x}: its `adr` returns to {:#x}, branches to it from {:x?}",
@@ -9884,7 +9884,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 81);
+        assert_eq!(exec::MODE, 82);
+        assert!(!exec::mode_accepted(81));
         assert!(!exec::mode_accepted(80));
         assert!(!exec::mode_accepted(79));
         assert!(!exec::mode_accepted(78));

@@ -169,6 +169,16 @@ launch = { debug.translation = { tier0 = true, promotion = false } }
 smoke = true
 
 [[suite]]
+name = "tier0-deferred-flags"
+driver = "run_tier0_deferred_flags:Tier0DeferredFlagsFault"
+uses = ["natemu", "fexc", "nasm"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."tier0-deferred-flags"]
+launch = { debug.translation = { tier0 = true, promotion = false } }
+smoke = true
+
+[[suite]]
 name = "fexc-load-sra"
 driver = "run_fexc_load_sra_fault:FexcLoadSraFault"
 uses = ["natemu", "fexc", "nasm"]

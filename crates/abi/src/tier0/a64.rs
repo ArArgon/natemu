@@ -863,6 +863,72 @@ impl<'a> CodeBuf<'a> {
         )
     }
 
+    pub fn ldrs_uimm(&mut self, bytes: u8, wide: bool, rt: u8, rn: u8, byte_off: u32) -> Result<u32, ()> {
+        if bytes > 4 || (bytes == 4 && !wide) {
+            return Err(());
+        }
+        let sz = Self::size_bits(bytes)?;
+        if byte_off & (u32::from(bytes) - 1) != 0 {
+            return Err(());
+        }
+        let imm12 = byte_off >> sz;
+        if imm12 >= 4096 {
+            return Err(());
+        }
+        let opc = if wide { 2u32 } else { 3u32 };
+        self.emit(
+            (sz << 30)
+                | 0x3900_0000
+                | (opc << 22)
+                | (imm12 << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        )
+    }
+
+    pub fn ldurs(&mut self, bytes: u8, wide: bool, rt: u8, rn: u8, simm9: i16) -> Result<u32, ()> {
+        if bytes > 4 || (bytes == 4 && !wide) {
+            return Err(());
+        }
+        let sz = Self::size_bits(bytes)?;
+        if !(-256..=255).contains(&simm9) {
+            return Err(());
+        }
+        let opc = if wide { 2u32 } else { 3u32 };
+        self.emit(
+            (sz << 30)
+                | 0x3800_0000
+                | (opc << 22)
+                | (((simm9 as u32) & 0x1ff) << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        )
+    }
+
+    pub fn ldrs_reg(&mut self, bytes: u8, wide: bool, rt: u8, rn: u8, rm: u8, shift: u8) -> Result<u32, ()> {
+        if bytes > 4 || (bytes == 4 && !wide) {
+            return Err(());
+        }
+        let sz = Self::size_bits(bytes)?;
+        let s_bit = if shift == 0 {
+            0u32
+        } else if u32::from(shift) == sz {
+            1u32
+        } else {
+            return Err(());
+        };
+        let opc = if wide { 2u32 } else { 3u32 };
+        self.emit(
+            (sz << 30)
+                | 0x3820_6800
+                | (opc << 22)
+                | (u32::from(rm & 31) << 16)
+                | (s_bit << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        )
+    }
+
     // ---- SIMD & FP Move / Bitwise / Load-Store ----
 
     #[inline(always)]

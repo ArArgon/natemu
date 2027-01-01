@@ -42403,6 +42403,20 @@
   long-15-prefixes
   long-16-readbyte
 
+[tier0-deferred-flags/tier0-deferred-flags]
+  pf-test-cbz-load
+  pf-test-cbz-load-even
+  pf-cmp-imm-jcc-store
+  pf-add-reg-store
+  pf-sub-imm-jcc-store
+  pf-xor-zero-clobber-store
+  pf-cmp-mem-imm-jcc-store
+  split-test-cbz-store
+  watchpoint-add-reg-store
+  smc-step-from-add-reg
+  de-add-reg-div
+  step-tf-test-cbz-load
+
 [tier0-rmw/tier0-rmw-split-flags]
   tier0/add/dir-ro/add-c1
   tier0/add/dir-unmap/add-c1

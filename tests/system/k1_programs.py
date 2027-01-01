@@ -768,8 +768,8 @@ def store_pic_body(i):
             f'    mov r12, rax\n    nop\n    lea r13, [rel .p2_rv3_ret]\n    mov rax, {RVT + 0x300:#x}\n    jmp rax\n.p2_rv3_ret:\n')
 
 
-RG_FILL = 6
-RG_FILL_PERF = 2
+RG_FILL = 8
+RG_FILL_PERF = 2.5
 
 
 def regions_filler_memory(i, pages=RG_FILL):
@@ -780,10 +780,13 @@ def regions_filler_memory(i, pages=RG_FILL):
     tables = [q(base + 8 * (HIGH >> 39 & 511), (base + 0x5000) | 0x27),
               q(base + 0x5000 + 8 * (HIGH >> 30 & 511), (base + 0x6000) | 0x27),
               q(base + 0x6000 + 8 * (HIGH >> 21 & 511), (base + 0x7000) | 0x27)]
-    ptes = ((d + fill_fc) | P.LEAF).to_bytes(8, 'little') * pages + ((d + fill_fe) | P.LEAF).to_bytes(8, 'little')
+    whole = int(pages)
+    half = pages > whole
+    ptes = ((d + fill_fc) | P.LEAF).to_bytes(8, 'little') * whole + ((d + fill_fe) | P.LEAF).to_bytes(8, 'little')
+    tail_page = (b'\x74\x00' * 1024 if half else b'') + P.asm('jmp r13')
     return tables + [{'addr': f'0x{high_leaf(i, 0, HIGH):x}', 'data': ptes.hex(), 'capture': False},
                      {'addr': f'0x{d + fill_fc:x}', 'data': (b'\x74\x00' * 2048).hex(), 'capture': False},
-                     {'addr': f'0x{d + fill_fe:x}', 'data': P.asm('jmp r13').hex(), 'capture': False}]
+                     {'addr': f'0x{d + fill_fe:x}', 'data': tail_page.hex(), 'capture': False}]
 
 
 def rg_collide(d):

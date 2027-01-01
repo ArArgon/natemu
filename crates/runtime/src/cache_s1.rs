@@ -395,7 +395,7 @@ pub fn plan_guard_forward_in(
     use natemu_abi::execution::cache::{GUARDED, PIC};
     let pic = dead.flags & PIC != 0;
     let dead_ok = dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
-        && stub == u64::from(dead.code).wrapping_sub(u64::from(dead.guard_lead()))
+        && stub == dead.guard_entry_at(0)
         && state_acquire(dead) & BLOCK_READY != 0
         && !dead_gens_live;
     if core::ptr::eq(dead, live) || !dead_ok {
@@ -418,7 +418,7 @@ pub fn plan_guard_forward_in(
     if guard_far_test {
         return ForwardPlan::CheckFar;
     }
-    let to = u64::from(live.code).wrapping_sub(u64::from(live.guard_lead()));
+    let to = live.guard_entry_at(0);
     match branch_in_reach(stub, to) {
         Some(b) => ForwardPlan::Direct(b),
         None => ForwardPlan::CheckFar,

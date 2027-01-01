@@ -4,7 +4,8 @@ use core::mem::MaybeUninit;
 
 use super::a64::{AtomicOp, CodeBuf, Cond, Extend, Shift, XZR};
 use super::decode::{Insn, NONE, RIP, Seg, canonical};
-use super::liveness::{F_CF, F_NZCV, F_OF, F_PF, F_SF, F_ZF, FlagInfo};
+use super::flags::DeferredFlags;
+use super::liveness::{self, F_AF, F_ALL, F_CF, F_OF, F_PF, F_SF, F_ZF, FlagInfo};
 use super::{
     BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS,
     SEG_LIM_FS, SEG_LIM_GS, SEG_NULL_DS, SEG_NULL_ES, SEG_NULL_FS, SEG_NULL_GS, StopReason,
@@ -100,19 +101,11 @@ impl AluOp {
 }
 
 #[derive(Clone, Copy)]
-enum ExitFlags {
-    Ready,
-    Test { src: u8, cmp_wide: Option<bool> },
-    CmpReg { lhs: u8, rhs: u8 },
-    CmpImm { lhs: u8, bit4: bool },
-}
-
-#[derive(Clone, Copy)]
 struct ExitStub {
     branch_off: u32,
     target: u64,
-    needs_cfinv: bool,
-    flags: ExitFlags,
+    cf_inv: bool,
+    flags: DeferredFlags,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +142,10 @@ enum ColdStub {
     StoreRun {
         branch_off: u32,
         first_site: usize,
-        len: usize,
+        len: u8,
+        max_size: u8,
+        imm_mask: u8,
+        imms: [i32; MAX_STORE_RUN],
     },
     PushRun {
         branch_off: u32,
@@ -157,6 +153,7 @@ enum ColdStub {
         len: u8,
         size: u8,
         cf_inv: u8,
+        deferred_bytes: (u8, u8),
         regs: [u8; 6],
         guest_offs: [u32; 6],
     },
@@ -171,6 +168,7 @@ enum EaMode {
 }
 
 const MAX_COLD_STUBS: usize = 48;
+const MAX_STORE_RUN: usize = 8;
 
 pub fn emit_block(
     plan: &BlockPlan,
@@ -233,6 +231,8 @@ pub fn emit_block_parts(
         push_run_ok: cfg.push_run_ok,
         aligned_mask: 0,
         cf_inv: true,
+        deferred: DeferredFlags::Live,
+        deferred_set_this_insn: false,
         exits: [const { MaybeUninit::uninit() }; MAX_LINK_POINTS],
         exits_len: 0,
         cold_stubs: [const { MaybeUninit::uninit() }; MAX_COLD_STUBS],
@@ -272,6 +272,8 @@ struct Emitter<'a> {
     /// Bitmask of x86 GPRs (`0..16`) currently proven stack-slot aligned (8-byte in 64-bit, 4-byte in 32-bit).
     aligned_mask: u16,
     cf_inv: bool,
+    deferred: DeferredFlags,
+    deferred_set_this_insn: bool,
     exits: [MaybeUninit<ExitStub>; MAX_LINK_POINTS],
     exits_len: usize,
     cold_stubs: [MaybeUninit<ColdStub>; MAX_COLD_STUBS],
@@ -355,7 +357,7 @@ impl<'a> Emitter<'a> {
         Ok(true)
     }
 
-    fn push_site(&mut self, site: Site) -> Result<(), ()> {
+    fn push_site_raw(&mut self, site: Site) -> Result<(), ()> {
         if self.sites_len >= self.sites.len() {
             return Err(());
         }
@@ -364,23 +366,43 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn push_cold(&mut self, stub: ColdStub) -> Result<(), ()> {
+    fn push_site(&mut self, mut site: Site) -> Result<(), ()> {
+        let (fwb, ce) = self.deferred.site_bytes();
+        site.flags_written_before = fwb;
+        site.completed_effects = ce;
+        self.push_site_raw(site)
+    }
+
+    fn push_cold(&mut self, mut stub: ColdStub) -> Result<(), ()> {
         if self.cold_len >= MAX_COLD_STUBS {
             return Err(());
+        }
+        let (fwb, ce) = self.deferred.site_bytes();
+        match &mut stub {
+            ColdStub::Guard { site, .. }
+            | ColdStub::Divide { site, .. }
+            | ColdStub::Segment { site, .. }
+            | ColdStub::Align { site, .. }
+            | ColdStub::Stack { site, .. }
+            | ColdStub::Split { site, .. } => {
+                site.flags_written_before = fwb;
+                site.completed_effects = ce;
+            }
+            ColdStub::StoreRun { .. } | ColdStub::PushRun { .. } => {}
         }
         self.cold_stubs[self.cold_len].write(stub);
         self.cold_len += 1;
         Ok(())
     }
 
-    fn push_exit_stub(&mut self, branch_off: u32, target: u64, flags: ExitFlags) -> Result<(), ()> {
+    fn push_exit_stub(&mut self, branch_off: u32, target: u64, flags: DeferredFlags) -> Result<(), ()> {
         if self.exits_len >= MAX_LINK_POINTS {
             return Err(());
         }
         self.exits[self.exits_len].write(ExitStub {
             branch_off,
             target,
-            needs_cfinv: !self.cf_inv,
+            cf_inv: self.cf_inv,
             flags,
         });
         self.exits_len += 1;
@@ -522,21 +544,44 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let dec = &insns[idx];
-            if matches!(dec.insn.op, 0x89 | 0xc7)
+            if matches!(dec.insn.op, 0x190..=0x19f) && !dec.insn.mem() && idx + 1 < insn_cap {
+                let nxt = &insns[idx + 1].insn;
+                if nxt.op == 0x1b6
+                    && !nxt.mem()
+                    && nxt.osz() >= 4
+                    && nxt.rm == dec.insn.rm
+                    && nxt.reg == dec.insn.rm
+                    && !is_high8(1, dec.insn.rex, dec.insn.rm)
+                    && !is_high8(1, nxt.rex, nxt.rm)
+                {
+                    self.prepare_deferred_before_insn(&dec.insn, live[idx + 1])?;
+                    self.deferred_set_this_insn = false;
+                    self.emit_cond_byte_no_nzcv((dec.insn.op & 15) as u8, gpr(nxt.reg))?;
+                    self.finalize_deferred_after_insn(&dec.insn);
+                    self.clear_aligned(nxt.reg);
+                    idx += 2;
+                    continue;
+                }
+            }
+            if matches!(dec.insn.op, 0x89 | 0xc7 | 0x111 | 0x17f | 0x1d6 | 0x17e)
                 && let Some(len) = self.try_emit_store_run(&insns[idx..insn_cap])?
             {
                 idx += len;
                 continue;
             }
             if idx + 1 < insn_cap && matches!(insns[idx + 1].insn.op, 0x70..=0x7f | 0x180..=0x18f)
-                && !live[idx + 1].need_pf_or_af()
+                && live[idx + 1].normal_live_out == 0
+                && !live[idx + 1].partial_flag_after
                 && !(dec.insn.mem() && self.is_null_mem_seg(&dec.insn))
                 && self.try_emit_flag_exit(dec, &insns[idx + 1], live[idx + 1])?
             {
+                self.update_aligned_after_insn(&dec.insn);
                 idx += 2;
                 continue;
             }
             let fl = live[idx];
+            self.prepare_deferred_before_insn(&dec.insn, fl)?;
+            self.deferred_set_this_insn = false;
             let next_rip = self.wrap_rip(
                 self.rip
                     .wrapping_add(u64::from(dec.guest_offset))
@@ -546,11 +591,13 @@ impl<'a> Emitter<'a> {
             if ended_by_insn {
                 break;
             }
+            self.finalize_deferred_after_insn(&dec.insn);
             self.update_aligned_after_insn(&dec.insn);
             idx += 1;
         }
 
         let hot_body_end = if !ended_by_insn {
+            self.flush_deferred()?;
             self.ensure_cf_inverted(true)?;
             let lp_off = self.code.offset();
             let raw_fall = self.rip.wrapping_add(u64::from(header.guest_bytes));
@@ -575,25 +622,9 @@ impl<'a> Emitter<'a> {
             let stub_off = self.code.offset();
             self.code.patch_branch(ex.branch_off, stub_off)?;
             // Restore the taken edge before its patchable link, including on direct links.
-            match ex.flags {
-                ExitFlags::Ready => {}
-                ExitFlags::Test { src, cmp_wide } => {
-                    if let Some(w) = cmp_wide {
-                        self.code.cmp_imm(w, src, 0, false)?;
-                    }
-                    if src != PF_REG {
-                        self.code.mov_reg(false, PF_REG, src)?;
-                    }
-                    self.code.mov_reg(false, AF_REG, src)?;
-                }
-                ExitFlags::CmpReg { lhs, rhs } => {
-                    self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
-                }
-                ExitFlags::CmpImm { lhs, bit4 } => {
-                    self.emit_af_imm(lhs, bit4)?;
-                }
-            }
-            if ex.needs_cfinv {
+            let mut stub_cf_inv = ex.cf_inv;
+            self.emit_materialize_deferred(ex.flags, &mut stub_cf_inv)?;
+            if !stub_cf_inv {
                 self.code.cfinv()?;
             }
             self.emit_link_point(ex.target)?;
@@ -609,7 +640,7 @@ impl<'a> Emitter<'a> {
                     let off = self.code.brk(1)?;
                     self.code.patch_branch(branch_off, off)?;
                     site.native_offset = off;
-                    self.push_site(site)?;
+                    self.push_site_raw(site)?;
                 }
                 ColdStub::Divide { branch_off, branch_off2, mut site } => {
                     let off = self.code.brk(3)?;
@@ -618,25 +649,25 @@ impl<'a> Emitter<'a> {
                         self.code.patch_branch(br2, off)?;
                     }
                     site.native_offset = off;
-                    self.push_site(site)?;
+                    self.push_site_raw(site)?;
                 }
                 ColdStub::Segment { branch_off, mut site } => {
                     let off = self.code.brk(14)?;
                     self.code.patch_branch(branch_off, off)?;
                     site.native_offset = off;
-                    self.push_site(site)?;
+                    self.push_site_raw(site)?;
                 }
                 ColdStub::Align { branch_off, mut site } => {
                     let off = self.code.brk(4)?;
                     self.code.patch_branch(branch_off, off)?;
                     site.native_offset = off;
-                    self.push_site(site)?;
+                    self.push_site_raw(site)?;
                 }
                 ColdStub::Stack { branch_off, mut site } => {
                     let off = self.code.brk(10)?;
                     self.code.patch_branch(branch_off, off)?;
                     site.native_offset = off;
-                    self.push_site(site)?;
+                    self.push_site_raw(site)?;
                 }
                 ColdStub::Split {
                     branch_off,
@@ -648,33 +679,30 @@ impl<'a> Emitter<'a> {
                 } => {
                     let cold_entry = self.code.offset();
                     self.code.patch_branch(branch_off, cold_entry)?;
-                    let split_br = if imm == -i32::from(size) {
+                    let safe_br = if imm == -i32::from(size) {
                         self.code.and_imm(false, 0, base_reg, u64::from(size) - 1)?;
-                        self.code.cbnz(false, 0, 0)?
-                    } else if imm == 0 {
-                        self.code.add_imm(true, 0, base_reg, u16::from(size - 1), false)?;
-                        self.code.eor_shifted(true, 0, 0, base_reg, Shift::Lsl, 0)?;
-                        self.code.tbnz(0, 12, 0)?
+                        self.code.cbz(false, 0, 0)?
                     } else {
-                        if imm > 0 {
-                            self.code.add_imm(true, 0, base_reg, imm as u16, false)?;
+                        // Hot guard proved `base % size != 0` and `imm % size == 0`, so `EA % size != 0`.
+                        // Access splits iff `((EA + size) & (4096 - size)) == 0`.
+                        let add = ((imm + i32::from(size)) & 4095) as u16;
+                        let end = if add != 0 {
+                            self.code.add_imm(false, 0, base_reg, add, false)?;
+                            0
                         } else {
-                            self.code.sub_imm(true, 0, base_reg, (-imm) as u16, false)?;
-                        }
-                        self.code.add_imm(true, 1, 0, u16::from(size - 1), false)?;
-                        self.code.eor_shifted(true, 0, 0, 1, Shift::Lsl, 0)?;
-                        self.code.tbnz(0, 12, 0)?
+                            base_reg
+                        };
+                        self.code.and_imm(false, 0, end, 4096 - u64::from(size))?;
+                        self.code.cbnz(false, 0, 0)?
                     };
-                    let b_resume = self.code.b(0)?;
-                    self.code.patch_branch(b_resume, resume_off)?;
+                    self.code.patch_branch(safe_br, resume_off)?;
                     let split_off = self.code.brk(2)?;
-                    self.code.patch_branch(split_br, split_off)?;
                     site.native_offset = split_off;
-                    self.push_site(site)?;
+                    self.push_site_raw(site)?;
                 }
-                ColdStub::StoreRun { branch_off, first_site, len } => {
+                ColdStub::StoreRun { branch_off, first_site, len, max_size, imm_mask, imms } => {
                     self.code.patch_branch(branch_off, self.code.offset())?;
-                    self.emit_unaligned_stores(first_site, len)?;
+                    self.emit_unaligned_stores(first_site, usize::from(len), max_size, imm_mask, &imms)?;
                 }
                 ColdStub::PushRun {
                     branch_off,
@@ -682,6 +710,7 @@ impl<'a> Emitter<'a> {
                     len,
                     size,
                     cf_inv,
+                    deferred_bytes: (fwb, ce),
                     regs,
                     guest_offs,
                 } => {
@@ -696,7 +725,7 @@ impl<'a> Emitter<'a> {
                         let split_br = self.code.cbz(false, 0, 0)?;
                         let rt = gpr(regs[j]);
                         let str_off = self.code.str_pre(size, rt, rsp, delta)?;
-                        self.push_site(Site {
+                        self.push_site_raw(Site {
                             native_offset: str_off,
                             guest_offset: guest_offs[j],
                             guest_offset2: NONE32,
@@ -717,9 +746,9 @@ impl<'a> Emitter<'a> {
                             data_class: CLASS_GPR,
                             nzcv: 0,
                             cf_inverted: cf_inv,
-                            flags_written_before: 0,
+                            flags_written_before: fwb,
                             ordering: ORD_PLAIN,
-                            completed_effects: EFFECTS_NONE,
+                            completed_effects: ce,
                             located: 1,
                         })?;
                         split_info[j] = (split_br, str_off);
@@ -730,7 +759,7 @@ impl<'a> Emitter<'a> {
                         let (split_br, str_off) = split_info[j];
                         let split_off = self.code.brk(2)?;
                         self.code.patch_branch(split_br, split_off)?;
-                        self.push_site(Site {
+                        self.push_site_raw(Site {
                             native_offset: split_off,
                             guest_offset: guest_offs[j],
                             guest_offset2: str_off,
@@ -751,9 +780,9 @@ impl<'a> Emitter<'a> {
                             data_class: CLASS_GPR,
                             nzcv: 0,
                             cf_inverted: cf_inv,
-                            flags_written_before: 0,
+                            flags_written_before: fwb,
                             ordering: ORD_PLAIN,
-                            completed_effects: EFFECTS_NONE,
+                            completed_effects: ce,
                             located: 1,
                         })?;
                     }
@@ -842,18 +871,29 @@ impl<'a> Emitter<'a> {
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<bool, ()> {
+        self.push_need_split_scr(0, size, guest_off, insn_nat_off, insn_cf_inv)
+    }
+
+    fn push_need_split_scr(
+        &mut self,
+        scr: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<bool, ()> {
         if self.is_aligned(4) {
             return Ok(false);
         }
         if size == self.ptr_size() && self.push_run_ok {
-            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, size)?;
+            self.emit_stack_check_reg(scr, guest_off, insn_nat_off, insn_cf_inv, size)?;
             return Ok(false);
         }
         Ok(true)
     }
 
-    /// Emits `and x0, xRSP, #7|#3; cbnz x0, cold_stack` (`kind::STACK`, `brk #10`) and marks `RSP`/`ESP`
-    /// slot-aligned on the fall-through path.
+    /// Emits `and x[scr], xRSP, #7|#3; cbnz x[scr], cold_stack` (`kind::STACK`, `brk #10`) and
+    /// marks `RSP`/`ESP` slot-aligned on the fall-through path.
     fn emit_stack_check(
         &mut self,
         guest_off: u32,
@@ -861,9 +901,20 @@ impl<'a> Emitter<'a> {
         insn_cf_inv: bool,
         size: u8,
     ) -> Result<(), ()> {
+        self.emit_stack_check_reg(0, guest_off, insn_nat_off, insn_cf_inv, size)
+    }
+
+    fn emit_stack_check_reg(
+        &mut self,
+        scr: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        size: u8,
+    ) -> Result<(), ()> {
         let rsp = gpr(4);
-        self.code.and_imm(true, 0, rsp, self.slot_mask())?;
-        let branch_off = self.code.cbnz(true, 0, 0)?;
+        self.code.and_imm(true, scr, rsp, self.slot_mask())?;
+        let branch_off = self.code.cbnz(true, scr, 0)?;
         self.push_cold(ColdStub::Stack {
             branch_off,
             site: Site {
@@ -907,6 +958,19 @@ impl<'a> Emitter<'a> {
     ) -> Result<bool, ()> {
         if size <= 1 || self.store_known_aligned(i, size) {
             return Ok(false);
+        }
+        // Both cache_s1::find_template and shared PIC preserve RIP's page offset, so any
+        // RIP-relative store whose last byte stays within the page can never straddle.
+        if i.base == RIP && i.index == NONE && !matches!(i.seg, Seg::Fs | Seg::Gs) {
+            let ea_off = self
+                .rip
+                .wrapping_add(u64::from(guest_off))
+                .wrapping_add(u64::from(i.len))
+                .wrapping_add(i.disp)
+                & 4095;
+            if ea_off <= 4096 - u64::from(size) {
+                return Ok(false);
+            }
         }
         if self.store_can_stack_check(i, size) {
             self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, size)?;
@@ -1413,6 +1477,57 @@ impl<'a> Emitter<'a> {
         Ok(reg)
     }
 
+    #[inline(always)]
+    const fn disp_fits_uimm_or_unscaled(sd: i64, size: u8) -> bool {
+        let sz = size as i64;
+        (sd >= 0 && sd % sz == 0 && (sd / sz) < 4096) || (sd >= -256 && sd <= 255)
+    }
+
+    #[inline(always)]
+    const fn disp_fits_store_aligned(sd: i64, size: u8) -> bool {
+        let sz = size as i64;
+        sd % sz == 0 && ((sd >= -256 && sd <= 255) || (sd >= 0 && (sd / sz) < 4096))
+    }
+
+    /// Tries to fold a direct-PIC 64-bit RIP-relative EA's low offset into `DirectImm`.
+    fn try_prepare_pic_rip_ea(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        next_rip: u64,
+        require_aligned_disp: bool,
+    ) -> Result<Option<EaMode>, ()> {
+        if !self.pic || self.bits32 || i.base != RIP || i.index != NONE || matches!(i.seg, Seg::Fs | Seg::Gs) {
+            return Ok(None);
+        }
+        let target = next_rip.wrapping_add(i.disp);
+        let base = self.rip & !0xfff;
+        let k = target.wrapping_sub(base) as i64;
+        let fits = |d: i64| {
+            if require_aligned_disp {
+                Self::disp_fits_store_aligned(d, size)
+            } else {
+                Self::disp_fits_uimm_or_unscaled(d, size)
+            }
+        };
+        // Same-page or small negative offset: single `ldr x20, [x28, #PAGE_BASE]` + `[x20, #k]`.
+        if k != 0 && fits(k) {
+            self.code.emit(crate::pic::load_base(u32::from(SCR_ADDR)))?;
+            return Ok(Some(EaMode::DirectImm { base: SCR_ADDR, imm: k as i32 }));
+        }
+        // Within +-16 MiB with non-zero low 12 bits: 2-word `pic::form(hi)` + `[x20, #lo]`.
+        let hi = k & !0xfff;
+        let lo = k - hi; // in 0..4096
+        if lo != 0 && hi != 0 && hi.unsigned_abs() < crate::pic::REACH && fits(lo) {
+            if let Some(words) = crate::pic::form(2, u32::from(SCR_ADDR), hi, false) {
+                self.code.emit(words[0])?;
+                self.code.emit(words[1])?;
+                return Ok(Some(EaMode::DirectImm { base: SCR_ADDR, imm: lo as i32 }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Chooses direct `[base, #imm]` / `[base, index, lsl #s]` when legal, else computes EA into `SCR_ADDR`.
     #[allow(clippy::too_many_arguments)]
     fn prepare_ea(
@@ -1427,31 +1542,22 @@ impl<'a> Emitter<'a> {
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<EaMode, ()> {
+        let sd = if self.bits32 {
+            (i.disp as u32 as i32) as i64
+        } else {
+            i.disp as i64
+        };
         if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 {
             let base = gpr(i.base);
             if i.index == NONE {
                 if i.disp == 0 {
                     return Ok(EaMode::DirectImm { base, imm: 0 });
                 }
-                if allow_offset {
-                    let sd = if self.bits32 {
-                        (i.disp as u32 as i32) as i64
-                    } else {
-                        i.disp as i64
-                    };
-                    let sz = i64::from(size);
-                    if sd >= 0 && sd % sz == 0 && (sd / sz) < 4096 {
-                        return Ok(EaMode::DirectImm {
-                            base,
-                            imm: sd as i32,
-                        });
-                    }
-                    if (-256..=255).contains(&sd) {
-                        return Ok(EaMode::DirectImm {
-                            base,
-                            imm: sd as i32,
-                        });
-                    }
+                if allow_offset && Self::disp_fits_uimm_or_unscaled(sd, size) {
+                    return Ok(EaMode::DirectImm {
+                        base,
+                        imm: sd as i32,
+                    });
                 }
             } else if allow_index
                 && i.disp == 0
@@ -1463,14 +1569,40 @@ impl<'a> Emitter<'a> {
                     index: gpr(i.index),
                     shift: i.scale,
                 });
+            } else if allow_offset && i.disp != 0 && Self::disp_fits_uimm_or_unscaled(sd, size) {
+                // Fold `[base + index*scale + disp]` into `add x20, base, index, lsl #s` + `[x20, #disp]`.
+                self.code
+                    .add_shifted(self.ptr_wide(), SCR_ADDR, base, gpr(i.index), Shift::Lsl, i.scale)?;
+                return Ok(EaMode::DirectImm {
+                    base: SCR_ADDR,
+                    imm: sd as i32,
+                });
             }
+        } else if allow_offset
+            && matches!(i.seg, Seg::Fs | Seg::Gs)
+            && !self.is_limited_seg(i.seg)
+            && i.base == NONE
+            && i.index == NONE
+            && Self::disp_fits_uimm_or_unscaled(sd, size)
+        {
+            // Flat `fs:[const]` / `gs:[const]` -> `ldr x20, [x28, #FS/GS_BASE]` + `[x20, #disp]`.
+            let off = if i.seg == Seg::Fs { frame::FS_BASE } else { frame::GS_BASE };
+            self.code.ldr_uimm(self.ptr_size(), SCR_ADDR, STATE_REG, off)?;
+            return Ok(EaMode::DirectImm {
+                base: SCR_ADDR,
+                imm: sd as i32,
+            });
+        } else if allow_offset
+            && let Some(ea) = self.try_prepare_pic_rip_ea(i, size, next_rip, false)?
+        {
+            return Ok(ea);
         }
         let reg = self.compute_ea_raw(i, next_rip, 0, Some((size, write, guest_off, insn_nat_off, insn_cf_inv)))?;
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
     }
 
     /// Chooses direct `[base, #imm]` when legal for stores (allowing `imm == -size` or
-    /// `imm % size == 0` with `imm in -256..4096` when `base` is a guest GPR), else computes EA into `SCR_ADDR`.
+    /// `imm % size == 0` within `str_uimm`/`stur` range), else computes EA into `SCR_ADDR`.
     #[allow(clippy::too_many_arguments)]
     fn prepare_ea_store(
         &mut self,
@@ -1485,20 +1617,45 @@ impl<'a> Emitter<'a> {
         if size == 1 {
             return self.prepare_ea(i, 1, next_rip, allow_offset, allow_offset, true, guest_off, insn_nat_off, insn_cf_inv);
         }
-        if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 && i.index == NONE {
+        let sd = if self.bits32 {
+            (i.disp as u32 as i32) as i64
+        } else {
+            i.disp as i64
+        };
+        if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 {
             let base = gpr(i.base);
-            let sd = if self.bits32 {
-                (i.disp as u32 as i32) as i64
-            } else {
-                i.disp as i64
-            };
-            let sz = i64::from(size);
-            if sd == 0 || (allow_offset && sd % sz == 0 && (-256..4096).contains(&sd)) {
+            if i.index == NONE {
+                if sd == 0 || (allow_offset && Self::disp_fits_store_aligned(sd, size)) {
+                    return Ok(EaMode::DirectImm {
+                        base,
+                        imm: sd as i32,
+                    });
+                }
+            } else if allow_offset && sd != 0 && Self::disp_fits_store_aligned(sd, size) {
+                self.code
+                    .add_shifted(self.ptr_wide(), SCR_ADDR, base, gpr(i.index), Shift::Lsl, i.scale)?;
                 return Ok(EaMode::DirectImm {
-                    base,
+                    base: SCR_ADDR,
                     imm: sd as i32,
                 });
             }
+        } else if allow_offset
+            && matches!(i.seg, Seg::Fs | Seg::Gs)
+            && !self.is_limited_seg(i.seg)
+            && i.base == NONE
+            && i.index == NONE
+            && Self::disp_fits_store_aligned(sd, size)
+        {
+            let off = if i.seg == Seg::Fs { frame::FS_BASE } else { frame::GS_BASE };
+            self.code.ldr_uimm(self.ptr_size(), SCR_ADDR, STATE_REG, off)?;
+            return Ok(EaMode::DirectImm {
+                base: SCR_ADDR,
+                imm: sd as i32,
+            });
+        } else if allow_offset
+            && let Some(ea) = self.try_prepare_pic_rip_ea(i, size, next_rip, true)?
+        {
+            return Ok(ea);
         }
         let reg = self.compute_ea_raw(i, next_rip, 0, Some((size, true, guest_off, insn_nat_off, insn_cf_inv)))?;
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
@@ -1646,6 +1803,67 @@ impl<'a> Emitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_load_ea_signed(
+        &mut self,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        dst_wide: bool,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        segment: u8,
+        guest_offset2: u32,
+    ) -> Result<u32, ()> {
+        let (nat_off, base_reg, index_reg, shift, imm) = match ea {
+            EaMode::DirectImm { base, imm } => {
+                let off = if imm == 0 {
+                    self.code.ldrs_uimm(size, dst_wide, rt, base, 0)?
+                } else if imm > 0
+                    && (imm as u32) % u32::from(size) == 0
+                    && ((imm as u32) / u32::from(size)) < 4096
+                {
+                    self.code.ldrs_uimm(size, dst_wide, rt, base, imm as u32)?
+                } else {
+                    self.code.ldurs(size, dst_wide, rt, base, imm as i16)?
+                };
+                (off, base, NO_REG, 0, imm)
+            }
+            EaMode::DirectIndex { base, index, shift } => {
+                let off = self.code.ldrs_reg(size, dst_wide, rt, base, index, shift)?;
+                (off, base, index, shift, 0)
+            }
+        };
+        self.push_site(Site {
+            native_offset: nat_off,
+            guest_offset: guest_off,
+            guest_offset2,
+            insn_native_offset: insn_nat_off,
+            imm,
+            kind: kind::LOAD,
+            width: size,
+            intent: INTENT_READ,
+            rmw: RMW_NONE,
+            segment,
+            base_reg,
+            index_reg,
+            extend: EXT_NONE,
+            shift,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [rt, 0],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: insn_cf_inv as u8,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        })?;
+        Ok(nat_off)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_store_ea(
         &mut self,
         ea: EaMode,
@@ -1714,7 +1932,7 @@ impl<'a> Emitter<'a> {
                     debug_assert!(base > 1);
                     debug_assert!(
                         imm == -i32::from(size)
-                            || (imm % i32::from(size) == 0 && (-256..4096).contains(&imm))
+                            || Self::disp_fits_store_aligned(i64::from(imm), size)
                     );
                     if imm == -i32::from(size) {
                         self.code
@@ -1851,18 +2069,10 @@ impl<'a> Emitter<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_mov_store(
-        &mut self, i: &Insn, ea: EaMode, rt: u8, size: u8, next_rip: u64,
+        &mut self, i: &Insn, ea: EaMode, rt: u8, size: u8, _next_rip: u64,
         guest_off: u32, insn_nat_off: u32, insn_cf_inv: bool,
     ) -> Result<(), ()> {
-        // Both cache_s1::find_template and shared PIC preserve RIP's page offset.
-        // Hence the last byte stays on this page at every alias of a RIP-relative MOV.
-        let within_page = i.base == RIP && i.index == NONE && !matches!(i.seg, Seg::Fs | Seg::Gs)
-            && (next_rip.wrapping_add(i.disp) & 4095) <= 4096 - u64::from(size);
-        let need_split = if size <= 1 || within_page {
-            false
-        } else {
-            self.resolve_store_split_check(i, size, guest_off, insn_nat_off, insn_cf_inv)?
-        };
+        let need_split = self.resolve_store_split_check(i, size, guest_off, insn_nat_off, insn_cf_inv)?;
         let seg = self.mem_segment(i);
         self.emit_store_ea_raw(
             ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, kind::STORE, RMW_NONE,
@@ -1871,13 +2081,73 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Consecutive MOV stores leave the common base and all sources unchanged. A single
-    /// alignment check proves that none of these naturally spaced stores can straddle a page.
+    /// Classifies an instruction eligible for [`try_emit_store_run`].
+    /// Returns `(size, rt, is_fpr, nz_imm, comp, disp)` when eligible.
+    fn classify_store_run(&self, i: &Insn, base_x86: u8) -> Option<(u8, u8, bool, Option<i32>, u32, i32)> {
+        if !i.mem()
+            || i.lock
+            || i.base != base_x86
+            || i.index != NONE
+            || matches!(i.seg, Seg::Fs | Seg::Gs)
+            || self.is_null_mem_seg(i)
+        {
+            return None;
+        }
+        let (size, rt, is_fpr, nz_imm, comp) = match i.op {
+            0x88 => {
+                if is_high8(1, i.rex, i.reg) {
+                    return None;
+                }
+                (1u8, gpr(i.reg), false, None, Self::completion_store(i.len, 1))
+            }
+            0x89 => {
+                let sz = i.osz();
+                (sz, gpr(i.reg), false, None, Self::completion_store(i.len, sz))
+            }
+            0xc6 => {
+                let val = i.imm & 0xff;
+                let (rt, nz) = if val == 0 { (XZR, None) } else { (SCR_T2, Some(i.imm as i32)) };
+                (1u8, rt, false, nz, Self::completion_store(i.len, 1))
+            }
+            0xc7 => {
+                let sz = i.osz();
+                let val = i.imm & size_mask(sz);
+                let (rt, nz) = if val == 0 { (XZR, None) } else { (SCR_T2, Some(i.imm as i32)) };
+                (sz, rt, false, nz, Self::completion_store(i.len, sz))
+            }
+            0x111 if self.sse_enabled => {
+                let sz = if i.rep == 0xf3 { 4 } else if i.rep == 0xf2 { 8 } else { 16 };
+                (sz, xmm(i.reg), true, None, NONE32)
+            }
+            0x17f if self.sse_enabled && !i.opsize => (16, xmm(i.reg), true, None, NONE32),
+            0x1d6 if self.sse_enabled => (8, xmm(i.reg), true, None, NONE32),
+            0x17e if self.sse_enabled && i.rep != 0xf3 => {
+                let sz = if i.w() { 8 } else { 4 };
+                (sz, xmm(i.reg), true, None, NONE32)
+            }
+            _ => return None,
+        };
+        let sd = if self.bits32 {
+            (i.disp as u32 as i32) as i64
+        } else {
+            i.disp as i64
+        };
+        let disp_ok = if size == 1 {
+            Self::disp_fits_uimm_or_unscaled(sd, 1)
+        } else {
+            Self::disp_fits_store_aligned(sd, size)
+        };
+        if !disp_ok {
+            return None;
+        }
+        Some((size, rt, is_fpr, nz_imm, comp, sd as i32))
+    }
+
+    /// Consecutive stores sharing a common base leave the base and all sources unchanged. A single
+    /// alignment check against `max_size` proves none of these naturally spaced stores can straddle a page.
     fn try_emit_store_run(&mut self, insns: &[DecodedInsn]) -> Result<Option<usize>, ()> {
         let first = &insns[0].insn;
-        let size = first.osz();
-        if size < 4
-            || first.base >= 16
+        if first.base >= 16
             || self.is_aligned(first.base)
             || (first.base == 4 && self.push_run_ok)
             || insns.len() < 2
@@ -1885,75 +2155,154 @@ impl<'a> Emitter<'a> {
         {
             return Ok(None);
         }
-        let mut len = 0;
-        for dec in insns.iter().take(4) {
-            let i = &dec.insn;
-            let disp = if self.bits32 {
-                (i.disp as u32 as i32) as i64
-            } else {
-                i.disp as i64
-            };
-            if !(i.op == 0x89 || (i.op == 0xc7 && i.imm == 0))
-                || !i.mem() || i.lock || i.osz() != size || i.base != first.base
-                || i.index != NONE || matches!(i.seg, Seg::Fs | Seg::Gs)
-                || self.is_null_mem_seg(i)
-                || disp & i64::from(size - 1) != 0 || !(-256..4096).contains(&disp)
-            {
-                break;
-            }
-            len += 1;
-        }
-        // Hot stores, cold stores (except the last), and one split trap per access.
-        if len < 2 || self.sites.len() - self.sites_len < 3 * len - 1 {
+        let Some((sz0, _, _, _, _, _)) = self.classify_store_run(first, first.base) else {
+            return Ok(None);
+        };
+        if sz0 <= 1 {
             return Ok(None);
         }
+        let mut items = [(0u8, 0u8, false, None::<i32>, 0u32, 0i32); MAX_STORE_RUN];
+        let mut len = 0usize;
+        for dec in insns.iter().take(MAX_STORE_RUN) {
+            let Some(item) = self.classify_store_run(&dec.insn, first.base) else {
+                break;
+            };
+            items[len] = item;
+            len += 1;
+        }
+        // Trim trailing 1-byte stores so the last store always has `width > 1` (paired with a split site).
+        while len > 0 && items[len - 1].0 == 1 {
+            len -= 1;
+        }
+        let rem_sites = self.sites.len().saturating_sub(self.sites_len);
+        let mut multi_cnt = items[..len].iter().filter(|x| x.0 > 1).count();
+        while len >= 2 && (2 * len - 1 + multi_cnt > rem_sites || items[len - 1].0 == 1) {
+            len -= 1;
+            while len > 0 && items[len - 1].0 == 1 {
+                len -= 1;
+            }
+            multi_cnt = items[..len].iter().filter(|x| x.0 > 1).count();
+        }
+        if multi_cnt < 2 {
+            return Ok(None);
+        }
+        let max_size = items[..len].iter().map(|x| x.0).max().unwrap_or(4);
         let first_site = self.sites_len;
         let base = gpr(first.base);
-        self.code.and_imm(false, 0, base, u64::from(size - 1))?;
+        self.code.and_imm(false, 0, base, u64::from(max_size - 1))?;
         let branch_off = self.code.cbnz(false, 0, 0)?;
-        for dec in &insns[..len] {
-            let i = &dec.insn;
-            let disp = if self.bits32 { i.disp as u32 as i32 } else { i.disp as i32 };
-            let seg = self.mem_segment(i);
+        let mut imm_mask = 0u8;
+        let mut imms = [0i32; MAX_STORE_RUN];
+        for (j, dec) in insns[..len].iter().enumerate() {
+            let (sz, rt, is_fpr, nz_imm, comp, disp) = items[j];
+            let insn_nat = self.code.offset();
+            if let Some(iv) = nz_imm {
+                imm_mask |= 1u8 << j;
+                imms[j] = iv;
+                self.code.load_u64(SCR_T2, (iv as i64 as u64) & size_mask(sz))?;
+            }
+            let seg = self.mem_segment(&dec.insn);
             self.emit_store_ea_raw(
                 EaMode::DirectImm { base, imm: disp },
-                if i.op == 0x89 { gpr(i.reg) } else { XZR },
-                size, u32::from(dec.guest_offset), self.code.offset(), self.cf_inv,
-                kind::STORE, RMW_NONE, seg, Self::completion_store(i.len, size),
-                false, false,
+                rt,
+                sz,
+                u32::from(dec.guest_offset),
+                insn_nat,
+                self.cf_inv,
+                kind::STORE,
+                RMW_NONE,
+                seg,
+                comp,
+                is_fpr,
+                false,
             )?;
         }
-        self.push_cold(ColdStub::StoreRun { branch_off, first_site, len })?;
+        self.push_cold(ColdStub::StoreRun {
+            branch_off,
+            first_site,
+            len: len as u8,
+            max_size,
+            imm_mask,
+            imms,
+        })?;
         Ok(Some(len))
     }
 
-    fn emit_unaligned_stores(&mut self, first: usize, len: usize) -> Result<(), ()> {
+    fn emit_unaligned_stores(
+        &mut self,
+        first: usize,
+        len: usize,
+        max_size: u8,
+        imm_mask: u8,
+        imms: &[i32; MAX_STORE_RUN],
+    ) -> Result<(), ()> {
         for j in 0..len {
             let hot = self.sites[first + j];
             let start = self.code.offset();
-            // The guard proved EA % width != 0. The access splits iff the exclusive
-            // end is in the first width bytes of a page. Only its low 12 bits matter.
-            let add = ((hot.imm + i32::from(hot.width)) & 4095) as u16;
-            let mut end = hot.base_reg;
-            if add != 0 {
-                self.code.add_imm(false, 0, end, add, false)?;
-                end = 0;
+            if imm_mask & (1u8 << j) != 0 {
+                let val = (imms[j] as i64 as u64) & size_mask(hot.width);
+                self.code.load_u64(SCR_T2, val)?;
             }
-            self.code.and_imm(false, 0, end, 4096 - u64::from(hot.width))?;
-            let safe = self.code.cbnz(false, 0, 0)?;
-            let trap = self.code.brk(2)?;
-            // A completed split resumes after its paired STR. Keep all but the last
-            // store here so that every later access still executes its own check.
-            let last = j + 1 == len;
-            let store = if last { hot.native_offset } else { self.code.offset() };
-            self.code.patch_branch(safe, store)?;
-            self.push_site(Site {
-                native_offset: trap, insn_native_offset: start, kind: kind::SPLIT,
-                guest_offset2: store, ..hot
-            })?;
-            if !last {
+            if hot.width == 1 {
+                let store = self.code.offset();
                 self.code.emit(self.code.word_at(hot.native_offset)?)?;
-                self.push_site(Site { native_offset: store, insn_native_offset: start, ..hot })?;
+                self.push_site_raw(Site { native_offset: store, insn_native_offset: start, ..hot })?;
+                continue;
+            }
+            let last = j + 1 == len;
+            if hot.width == max_size {
+                // The hot guard proved `base % width != 0` and `imm % width == 0`, so `EA % width != 0`.
+                // Access splits iff `((EA + width) & (4096 - width)) == 0`.
+                let add = ((hot.imm + i32::from(hot.width)) & 4095) as u16;
+                let mut end = hot.base_reg;
+                if add != 0 {
+                    self.code.add_imm(false, 0, end, add, false)?;
+                    end = 0;
+                }
+                self.code.and_imm(false, 0, end, 4096 - u64::from(hot.width))?;
+                let safe = self.code.cbnz(false, 0, 0)?;
+                let trap = self.code.brk(2)?;
+                let store = if last { hot.native_offset } else { self.code.offset() };
+                self.code.patch_branch(safe, store)?;
+                self.push_site_raw(Site {
+                    native_offset: trap,
+                    insn_native_offset: start,
+                    kind: kind::SPLIT,
+                    guest_offset2: store,
+                    ..hot
+                })?;
+                if !last {
+                    self.code.emit(self.code.word_at(hot.native_offset)?)?;
+                    self.push_site_raw(Site { native_offset: store, insn_native_offset: start, ..hot })?;
+                }
+            } else {
+                // `width < max_size`: `EA % width == 0` is possible, so check page bit 12 directly.
+                let r = (hot.imm & 4095) as u16;
+                if r != 0 {
+                    self.code.add_imm(false, 0, hot.base_reg, r, false)?;
+                    self.code.add_imm(false, 1, 0, u16::from(hot.width - 1), false)?;
+                    self.code.eor_shifted(false, 0, 0, 1, Shift::Lsl, 0)?;
+                } else {
+                    self.code.add_imm(false, 0, hot.base_reg, u16::from(hot.width - 1), false)?;
+                    self.code.eor_shifted(false, 0, 0, hot.base_reg, Shift::Lsl, 0)?;
+                }
+                let split_br = self.code.tbnz(0, 12, 0)?;
+                let safe = self.code.b(0)?;
+                let trap = self.code.brk(2)?;
+                self.code.patch_branch(split_br, trap)?;
+                let store = if last { hot.native_offset } else { self.code.offset() };
+                self.code.patch_branch(safe, store)?;
+                self.push_site_raw(Site {
+                    native_offset: trap,
+                    insn_native_offset: start,
+                    kind: kind::SPLIT,
+                    guest_offset2: store,
+                    ..hot
+                })?;
+                if !last {
+                    self.code.emit(self.code.word_at(hot.native_offset)?)?;
+                    self.push_site_raw(Site { native_offset: store, insn_native_offset: start, ..hot })?;
+                }
             }
         }
         Ok(())
@@ -1966,8 +2315,19 @@ impl<'a> Emitter<'a> {
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<(), ()> {
+        self.emit_push_pre_scr(rt, 0, guest_off, insn_nat_off, insn_cf_inv)
+    }
+
+    fn emit_push_pre_scr(
+        &mut self,
+        rt: u8,
+        scr: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<(), ()> {
         let psize = self.ptr_size();
-        let emit_split = self.push_need_split(psize, guest_off, insn_nat_off, insn_cf_inv)?;
+        let emit_split = self.push_need_split_scr(scr, psize, guest_off, insn_nat_off, insn_cf_inv)?;
         self.emit_store_ea_inner(
             EaMode::DirectImm {
                 base: gpr(4),
@@ -2025,10 +2385,16 @@ impl<'a> Emitter<'a> {
         if k < 2 || self.cold_len >= MAX_COLD_STUBS {
             return Ok(None);
         }
+        // PushRun modifies RSP after push 0 before pushes 1..k execute, so flush any
+        // RSP-dependent deferred flags before the run starts.
+        if (self.deferred.deps_mask() & (1 << 4)) != 0 {
+            self.flush_deferred()?;
+        }
         let psize = self.ptr_size();
         let delta = -i16::from(psize);
         let rsp = gpr(4);
         let cf_inv = self.cf_inv as u8;
+        let deferred_bytes = self.deferred.site_bytes();
         self.code.and_imm(false, 0, rsp, self.slot_mask())?;
         let branch_off = self.code.cbnz(false, 0, 0)?;
         for j in 0..k {
@@ -2068,6 +2434,7 @@ impl<'a> Emitter<'a> {
             len: k as u8,
             size: psize,
             cf_inv,
+            deferred_bytes,
             regs,
             guest_offs,
         })?;
@@ -2086,6 +2453,245 @@ impl<'a> Emitter<'a> {
 
     const fn completion_store(len: u8, width: u8) -> u32 {
         (len as u32) | (1u32 << 4) | (width.trailing_zeros() << 12) | (1u32 << 31)
+    }
+
+    // ---- Deferred Flag State Machine ----
+
+    #[inline(always)]
+    fn set_deferred(&mut self, d: DeferredFlags) {
+        self.deferred = d;
+        self.deferred_set_this_insn = true;
+    }
+
+    #[inline(always)]
+    const fn defer_pf_af(fl: FlagInfo, recipe: DeferredFlags) -> (FlagInfo, DeferredFlags) {
+        if !fl.need_pf_or_af() {
+            (fl, DeferredFlags::Live)
+        } else if !fl.normal_need_pf_or_af() && (recipe.deps_mask() & fl.clobbered_gprs) == 0 {
+            (
+                FlagInfo {
+                    live_out: fl.live_out & !(F_PF | F_AF),
+                    ..fl
+                },
+                recipe,
+            )
+        } else {
+            (fl, DeferredFlags::Live)
+        }
+    }
+
+    /// Defers ALL 6 flags (`NZCV` + `PF` + `AF`) when `normal_live_out == 0` and the recipe
+    /// will not be clobbered or forced to flush before the next full flag kill; otherwise
+    /// falls back to `defer_pf_af` with `pf_af_recipe`.
+    #[inline(always)]
+    const fn defer_full_or_pf_af(
+        fl: FlagInfo,
+        full_recipe: DeferredFlags,
+        pf_af_recipe: DeferredFlags,
+    ) -> (FlagInfo, DeferredFlags) {
+        if fl.live_out == 0 {
+            (fl, DeferredFlags::Live)
+        } else if fl.normal_live_out == 0
+            && !fl.partial_flag_after
+            && (full_recipe.deps_mask() & fl.clobbered_gprs) == 0
+        {
+            (
+                FlagInfo {
+                    live_out: 0,
+                    ..fl
+                },
+                full_recipe,
+            )
+        } else {
+            Self::defer_pf_af(fl, pf_af_recipe)
+        }
+    }
+
+    #[inline(always)]
+    const fn defer_af_keep_pf(fl: FlagInfo, recipe: DeferredFlags) -> (FlagInfo, DeferredFlags) {
+        if !fl.need_pf_or_af() {
+            (fl, DeferredFlags::Live)
+        } else if !fl.normal_need_pf_or_af() && (recipe.deps_mask() & fl.clobbered_gprs) == 0 {
+            (
+                FlagInfo {
+                    live_out: (fl.live_out & !F_AF) | F_PF,
+                    ..fl
+                },
+                recipe,
+            )
+        } else {
+            (fl, DeferredFlags::Live)
+        }
+    }
+
+    /// Emits AArch64 instructions to materialize `d` into `PF_REG` (`w26`), `AF_REG` (`w27`),
+    /// and (for `FullTest`) `NZCV` + `*cf_inv`. Never touches `NZCV` for `PF`/`AF`-only modes.
+    fn emit_materialize_deferred(&mut self, d: DeferredFlags, cf_inv: &mut bool) -> Result<(), ()> {
+        match d {
+            DeferredFlags::Live => {}
+            DeferredFlags::ConstPfAf { pf, af } => {
+                let pf_v = u16::from(!pf);
+                let af_v = pf_v ^ if af { 0x10 } else { 0 };
+                if pf_v == 0 {
+                    self.code.mov_reg(false, PF_REG, XZR)?;
+                } else {
+                    self.code.movz(false, PF_REG, pf_v, 0)?;
+                }
+                if af_v == 0 {
+                    self.code.mov_reg(false, AF_REG, XZR)?;
+                } else {
+                    self.code.movz(false, AF_REG, af_v, 0)?;
+                }
+            }
+            DeferredFlags::FullZero => {
+                self.code.cmp_shifted(false, XZR, XZR, Shift::Lsl, 0)?;
+                *cf_inv = true;
+                self.code.mov_reg(false, PF_REG, XZR)?;
+                self.code.mov_reg(false, AF_REG, XZR)?;
+            }
+            DeferredFlags::LogicReg { reg } => {
+                let r = gpr(reg);
+                self.code.mov_reg(false, PF_REG, r)?;
+                self.code.mov_reg(false, AF_REG, r)?;
+            }
+            DeferredFlags::LogicPfReg => {
+                self.code.mov_reg(false, AF_REG, PF_REG)?;
+            }
+            DeferredFlags::AddReg { dst, rhs } => {
+                let (rd, rb) = (gpr(dst), gpr(rhs));
+                self.code.sub_shifted(false, SCR_T4, rd, rb, Shift::Lsl, 0)?;
+                self.code.eor_shifted(false, AF_REG, SCR_T4, rb, Shift::Lsl, 0)?;
+                self.code.mov_reg(false, PF_REG, rd)?;
+            }
+            DeferredFlags::AddImm { dst, imm8 } => {
+                let rd = gpr(dst);
+                if imm8 == 0 {
+                    self.code.mov_reg(false, PF_REG, rd)?;
+                    self.code.mov_reg(false, AF_REG, rd)?;
+                } else {
+                    self.code.sub_imm(false, SCR_T4, rd, u16::from(imm8), false)?;
+                    self.emit_af_imm(SCR_T4, imm8 & 0x10 != 0)?;
+                    self.code.mov_reg(false, PF_REG, rd)?;
+                }
+            }
+            DeferredFlags::AddSelf { dst } => {
+                let rd = gpr(dst);
+                self.code.mov_reg(false, PF_REG, rd)?;
+                self.code.mov_reg(false, AF_REG, XZR)?;
+            }
+            DeferredFlags::SubReg { dst, rhs } => {
+                let (rd, rb) = (gpr(dst), gpr(rhs));
+                self.code.add_shifted(false, SCR_T4, rd, rb, Shift::Lsl, 0)?;
+                self.code.eor_shifted(false, AF_REG, SCR_T4, rb, Shift::Lsl, 0)?;
+                self.code.mov_reg(false, PF_REG, rd)?;
+            }
+            DeferredFlags::SubImm { dst, imm8 } => {
+                let rd = gpr(dst);
+                if imm8 == 0 {
+                    self.code.mov_reg(false, PF_REG, rd)?;
+                    self.code.mov_reg(false, AF_REG, rd)?;
+                } else {
+                    self.code.add_imm(false, SCR_T4, rd, u16::from(imm8), false)?;
+                    self.emit_af_imm(SCR_T4, imm8 & 0x10 != 0)?;
+                    self.code.mov_reg(false, PF_REG, rd)?;
+                }
+            }
+            DeferredFlags::NegReg { dst } => {
+                let rd = gpr(dst);
+                self.code.neg(false, AF_REG, rd)?;
+                self.code.mov_reg(false, PF_REG, rd)?;
+            }
+            DeferredFlags::CmpReg { lhs, rhs } => {
+                let (ra, rb) = (gpr(lhs), gpr(rhs));
+                self.code.sub_shifted(false, PF_REG, ra, rb, Shift::Lsl, 0)?;
+                self.code.eor_shifted(false, AF_REG, ra, rb, Shift::Lsl, 0)?;
+            }
+            DeferredFlags::CmpImm { lhs, imm8 } => {
+                let ra = gpr(lhs);
+                if imm8 == 0 {
+                    self.code.mov_reg(false, PF_REG, ra)?;
+                    self.code.mov_reg(false, AF_REG, ra)?;
+                } else {
+                    self.code.sub_imm(false, PF_REG, ra, u16::from(imm8), false)?;
+                    self.emit_af_imm(ra, imm8 & 0x10 != 0)?;
+                }
+            }
+            DeferredFlags::CmpMemImm { imm8 } => {
+                if imm8 == 0 {
+                    self.code.mov_reg(false, AF_REG, PF_REG)?;
+                } else {
+                    self.code.add_imm(false, AF_REG, PF_REG, u16::from(imm8), false)?;
+                    if imm8 & 0x10 != 0 {
+                        self.code.eor_imm(false, AF_REG, AF_REG, 0x10)?;
+                    }
+                }
+            }
+            DeferredFlags::CmpMemReg { rhs } => {
+                let rb = gpr(rhs);
+                self.code.add_shifted(false, SCR_T4, PF_REG, rb, Shift::Lsl, 0)?;
+                self.code.eor_shifted(false, AF_REG, SCR_T4, rb, Shift::Lsl, 0)?;
+            }
+            DeferredFlags::CmpRegMem { lhs } => {
+                let ra = gpr(lhs);
+                self.code.sub_shifted(false, SCR_T4, ra, PF_REG, Shift::Lsl, 0)?;
+                self.code.eor_shifted(false, AF_REG, ra, SCR_T4, Shift::Lsl, 0)?;
+            }
+            DeferredFlags::FullTest { reg, wide } => {
+                let r = gpr(reg);
+                self.code.cmp_imm(wide, r, 0, false)?;
+                *cf_inv = true;
+                self.code.mov_reg(false, PF_REG, r)?;
+                self.code.mov_reg(false, AF_REG, r)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_deferred(&mut self) -> Result<(), ()> {
+        let d = self.deferred;
+        if !d.is_live() {
+            let mut cf_inv = self.cf_inv;
+            self.emit_materialize_deferred(d, &mut cf_inv)?;
+            self.cf_inv = cf_inv;
+            self.deferred = DeferredFlags::Live;
+        }
+        Ok(())
+    }
+
+    fn prepare_deferred_before_insn(&mut self, i: &Insn, fl: FlagInfo) -> Result<(), ()> {
+        if self.deferred.is_live() {
+            return Ok(());
+        }
+        let is_full = self.deferred.is_full();
+        let def_mask = if is_full { F_ALL } else { F_PF | F_AF };
+        let (reads, writes) = liveness::flag_effect(i);
+        let is_non_pf_jcc = matches!(i.op, 0x70..=0x7f | 0x180..=0x18f)
+            && !matches!(i.op as u8 & 15, 10 | 11);
+
+        let must_flush = (reads & def_mask) != 0
+            || (liveness::is_exit_barrier(i) && !is_non_pf_jcc)
+            || matches!(i.op, 0x9c | 0x9f | 0xa4..=0xa7 | 0xaa..=0xaf | 0xd2 | 0xd3 | 0x1a5 | 0x1ad)
+            || (is_full && (i.op == 0xf5 || (writes != 0 && writes != F_ALL)))
+            || ((writes & def_mask) != def_mask
+                && (fl.live_out & def_mask) != 0
+                && (liveness::insn_written_gprs(i) & self.deferred.deps_mask()) != 0);
+
+        if must_flush {
+            self.flush_deferred()?;
+        }
+        Ok(())
+    }
+
+    fn finalize_deferred_after_insn(&mut self, i: &Insn) {
+        if self.deferred_set_this_insn || self.deferred.is_live() {
+            return;
+        }
+        let (_, writes) = liveness::flag_effect(i);
+        if (writes & (F_PF | F_AF)) != 0
+            || (liveness::insn_written_gprs(i) & self.deferred.deps_mask()) != 0
+        {
+            self.deferred = DeferredFlags::Live;
+        }
     }
 
     // ---- Flag Materialization Helpers ----
@@ -2144,24 +2750,53 @@ impl<'a> Emitter<'a> {
                 let is_sub = !matches!(op, AluOp::Add);
                 let need_res = op.writes_dst() || fl.need_pf_or_af();
                 if size < 4 {
-                    self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
-                    if is_sub {
+                    if matches!(op, AluOp::Cmp) && rhs == XZR {
+                        // CMP(lhs, 0): result == lhs, CF = 0, OF = 0, AF = 0.
                         if fl.need_nzcv() {
-                            self.code.subs_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                            self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
+                            self.code.cmp_imm(false, SCR_T4, 0, false)?;
                             self.cf_inv = true;
-                        } else if need_res {
-                            self.code.sub_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
                         }
-                    } else if fl.need_nzcv() {
-                        self.code.adds_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
-                        self.cf_inv = false;
+                        self.emit_pf_af_logic(fl, lhs)?;
+                    } else if !fl.need_nzcv() {
+                        let out = if op.writes_dst() { res_out } else if need_res { PF_REG } else { XZR };
+                        if out != XZR {
+                            if is_sub {
+                                self.code.sub_shifted(false, out, lhs, rhs, Shift::Lsl, 0)?;
+                            } else {
+                                self.code.add_shifted(false, out, lhs, rhs, Shift::Lsl, 0)?;
+                            }
+                        }
+                        if fl.need_pf_or_af() {
+                            if out != PF_REG {
+                                self.code.mov_reg(false, PF_REG, out)?;
+                            }
+                            if fl.need_af() {
+                                self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                            }
+                        }
                     } else {
-                        self.code.add_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                        let out = if op.writes_dst() { res_out } else if need_res { PF_REG } else { XZR };
+                        self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
+                        if is_sub {
+                            self.code.subs_shifted(false, out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                            self.cf_inv = true;
+                        } else {
+                            self.code.adds_shifted(false, out, SCR_T4, rhs, Shift::Lsl, sh)?;
+                            self.cf_inv = false;
+                        }
+                        if need_res {
+                            self.code.lsr_imm(false, out, out, sh)?;
+                        }
+                        if fl.need_pf_or_af() {
+                            if out != PF_REG {
+                                self.code.mov_reg(false, PF_REG, out)?;
+                            }
+                            if fl.need_af() {
+                                self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                            }
+                        }
                     }
-                    if need_res {
-                        self.code.lsr_imm(false, res_out, res_out, sh)?;
-                    }
-                    self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
                 } else {
                     // CMP has no guest destination. Keep the difference directly in the
                     // PF register (AF also uses its bit 4), or discard it for NZCV alone.
@@ -2250,6 +2885,12 @@ impl<'a> Emitter<'a> {
                 }
             }
             AluOp::And | AluOp::Or | AluOp::Xor => {
+                if matches!(op, AluOp::And) && size >= 4 && fl.need_nzcv() && !fl.need_cf() {
+                    self.code.ands_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    self.cf_inv = false;
+                    self.emit_pf_af_logic(fl, res_out)?;
+                    return Ok(());
+                }
                 match op {
                     AluOp::And => {
                         self.code.and_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
@@ -2305,12 +2946,39 @@ impl<'a> Emitter<'a> {
         imm: u64,
         fl: FlagInfo,
     ) -> Result<(), ()> {
-        let src = self.reg_or_tmp(SCR_T1, dst_x86, size, rex, size < 4)?;
+        let src = self.reg_or_tmp(SCR_T1, dst_x86, size, rex, false)?;
         let dst = if size >= 4 { gpr(dst_x86) } else { SCR_T2 };
-        self.emit_alu_imm(alu, size, src, dst, imm, fl)?;
+        let (fl_use, next_def) = if !is_high8(size, rex, dst_x86) {
+            match alu {
+                AluOp::Add => Self::defer_pf_af(fl, DeferredFlags::AddImm { dst: dst_x86, imm8: imm as u8 }),
+                AluOp::Sub => Self::defer_pf_af(fl, DeferredFlags::SubImm { dst: dst_x86, imm8: imm as u8 }),
+                AluOp::Cmp => Self::defer_pf_af(fl, DeferredFlags::CmpImm { lhs: dst_x86, imm8: imm as u8 }),
+                AluOp::And if imm == 0 => Self::defer_full_or_pf_af(
+                    fl,
+                    DeferredFlags::FullZero,
+                    DeferredFlags::ConstPfAf { pf: true, af: false },
+                ),
+                AluOp::And | AluOp::Or | AluOp::Xor => {
+                    if size >= 4 {
+                        Self::defer_full_or_pf_af(
+                            fl,
+                            DeferredFlags::FullTest { reg: dst_x86, wide: wide(size) },
+                            DeferredFlags::LogicReg { reg: dst_x86 },
+                        )
+                    } else {
+                        Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: dst_x86 })
+                    }
+                }
+                AluOp::Adc | AluOp::Sbb => (fl, DeferredFlags::Live),
+            }
+        } else {
+            (fl, DeferredFlags::Live)
+        };
+        self.emit_alu_imm(alu, size, src, dst, imm, fl_use)?;
         if size < 4 && alu.writes_dst() {
             self.write_reg(dst_x86, size, rex, dst)?;
         }
+        self.set_deferred(next_def);
         Ok(())
     }
 
@@ -2358,10 +3026,11 @@ impl<'a> Emitter<'a> {
                 if imm == 0 || imm == all_ones {
                     match (alu, imm == 0) {
                         (AluOp::And, true) => {
-                            self.code.mov_reg(w, d, XZR)?;
                             if fl.need_nzcv() {
-                                self.code.cmp_shifted(w, XZR, XZR, Shift::Lsl, 0)?;
+                                self.code.subs_shifted(w, d, XZR, XZR, Shift::Lsl, 0)?;
                                 self.cf_inv = true;
+                            } else {
+                                self.code.mov_reg(w, d, XZR)?;
                             }
                             if fl.need_pf_or_af() {
                                 self.code.mov_reg(false, PF_REG, XZR)?;
@@ -2400,6 +3069,12 @@ impl<'a> Emitter<'a> {
                     return Ok(());
                 }
                 if logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
+                    if matches!(alu, AluOp::And) && fl.need_nzcv() && !fl.need_cf() {
+                        self.code.ands_imm(w, d, src, imm)?;
+                        self.cf_inv = false;
+                        self.emit_pf_af_logic(fl, d)?;
+                        return Ok(());
+                    }
                     match alu {
                         AluOp::And => {
                             self.code.and_imm(w, d, src, imm)?;
@@ -2432,28 +3107,36 @@ impl<'a> Emitter<'a> {
 
     fn emit_test_imm(&mut self, size: u8, lhs: u8, imm: u64, fl: FlagInfo) -> Result<(), ()> {
         if imm == 0 {
-            if fl.need_nzcv() {
+            let (fl_use, next_def) = Self::defer_full_or_pf_af(
+                fl,
+                DeferredFlags::FullZero,
+                DeferredFlags::ConstPfAf { pf: true, af: false },
+            );
+            if fl_use.need_nzcv() {
                 self.code.cmp_shifted(false, XZR, XZR, Shift::Lsl, 0)?;
                 self.cf_inv = true;
             }
-            if fl.need_pf_or_af() {
+            if fl_use.need_pf_or_af() {
                 self.code.mov_reg(false, PF_REG, XZR)?;
-                if fl.need_af() {
+                if fl_use.need_af() {
                     self.code.mov_reg(false, AF_REG, XZR)?;
                 }
             }
+            self.set_deferred(next_def);
             return Ok(());
         }
+        let (fl_use, next_def) = Self::defer_af_keep_pf(fl, DeferredFlags::LogicPfReg);
         let w = wide(size);
         if size >= 4 && logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
-            if fl.need_pf_or_af() {
+            if fl_use.need_pf_or_af() {
                 self.code.ands_imm(w, PF_REG, lhs, imm)?;
                 self.cf_inv = false;
-                self.emit_pf_af_logic(fl, PF_REG)?;
-            } else if fl.need_nzcv() {
+                self.emit_pf_af_logic(fl_use, PF_REG)?;
+            } else if fl_use.need_nzcv() {
                 self.code.tst_imm(w, lhs, imm)?;
                 self.cf_inv = false;
             }
+            self.set_deferred(next_def);
             return Ok(());
         }
         if size < 4 {
@@ -2461,18 +3144,31 @@ impl<'a> Emitter<'a> {
             if logical_immediate(imm, 32).is_some() {
                 // The immediate masks off all higher bits. SF is already clear when it
                 // also masks off the guest sign bit.
-                let res = if fl.need_pf_or_af() { PF_REG } else { SCR_T2 };
-                self.code.and_imm(false, res, lhs, imm)?;
-                if fl.need_nzcv() {
-                    if imm & (1 << (31 - sh)) != 0 {
-                        self.code.lsl_imm(false, SCR_T4, res, sh)?;
-                        self.code.cmp_imm(false, SCR_T4, 0, false)?;
-                    } else {
-                        self.code.cmp_imm(false, res, 0, false)?;
+                if imm & (1 << (31 - sh)) == 0 {
+                    if fl_use.need_pf_or_af() {
+                        if fl_use.need_nzcv() {
+                            self.code.ands_imm(false, PF_REG, lhs, imm)?;
+                            self.cf_inv = false;
+                        } else {
+                            self.code.and_imm(false, PF_REG, lhs, imm)?;
+                        }
+                        self.emit_pf_af_logic(fl_use, PF_REG)?;
+                    } else if fl_use.need_nzcv() {
+                        self.code.tst_imm(false, lhs, imm)?;
+                        self.cf_inv = false;
                     }
+                    self.set_deferred(next_def);
+                    return Ok(());
+                }
+                let res = if fl_use.need_pf_or_af() { PF_REG } else { SCR_T2 };
+                self.code.and_imm(false, res, lhs, imm)?;
+                if fl_use.need_nzcv() {
+                    self.code.lsl_imm(false, SCR_T4, res, sh)?;
+                    self.code.cmp_imm(false, SCR_T4, 0, false)?;
                     self.cf_inv = true;
                 }
-                self.emit_pf_af_logic(fl, res)?;
+                self.emit_pf_af_logic(fl_use, res)?;
+                self.set_deferred(next_def);
                 return Ok(());
             }
         }
@@ -2480,7 +3176,10 @@ impl<'a> Emitter<'a> {
             self.code.load_u64(SCR_T3, imm)?;
             SCR_T3
         };
-        self.emit_alu_compute(AluOp::And, size, lhs, rhs, SCR_T2, fl)
+        let res_out = if fl_use.need_pf_or_af() { PF_REG } else { SCR_T2 };
+        self.emit_alu_compute(AluOp::And, size, lhs, rhs, res_out, fl_use)?;
+        self.set_deferred(next_def);
+        Ok(())
     }
 
     /// Computes arithmetic `op(lhs, rhs)` into `res_out` *without* touching `NZCV`, `PF`, or `AF`
@@ -2692,12 +3391,14 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// The caller checked that neither PF nor AF is live on fallthrough. Only the
-    /// adjacent taken edge can observe the deferred values, before any register reuse.
+    /// Fuses `TEST r, r` / `CMP r, 0` (32/64-bit) + `JE`/`JNE` into `cbz`/`cbnz` (even across
+    /// fallthrough `Site` barriers via `DeferredFlags::FullTest`), and `CMP [mem], 0` + `JE` into
+    /// `ldr` + `cbz` (when `fall.live_out == 0`, materializing `DeferredFlags::FullZero` on taken).
+    /// Never emits `tbz`/`tbnz` for cold exits (`±32 KiB` reach is too short for hot/cold chunks).
     fn try_emit_flag_exit(&mut self, dec: &DecodedInsn, jcc: &DecodedInsn, fall: FlagInfo) -> Result<bool, ()> {
         let i = &dec.insn;
         let cc = jcc.insn.op as u8 & 15;
-        if matches!(cc, 10 | 11) {
+        if !matches!(cc, 4 | 5) {
             return Ok(false);
         }
         let next = self.wrap_rip(self.rip.wrapping_add(u64::from(jcc.guest_offset)));
@@ -2705,47 +3406,67 @@ impl<'a> Emitter<'a> {
         if !self.valid_branch_target(target) {
             return Ok(false);
         }
-
         let size = i.osz();
-        let flags = match i.op {
-            0x85 if !i.mem() && i.reg == i.rm && size >= 4 => {
-                let src = gpr(i.rm);
-                // CBZ leaves NZCV untouched. Only the taken path needs the TEST flags.
-                if matches!(cc, 4 | 5) && fall.live_out == 0 {
-                    let br = if cc == 4 {
-                        self.code.cbz(wide(size), src, 0)?
-                    } else {
-                        self.code.cbnz(wide(size), src, 0)?
-                    };
-                    self.cf_inv = true; // taken CMP sets C = !CF, fallthrough carry is dead
-                    self.push_exit_stub(br, target, ExitFlags::Test { src, cmp_wide: Some(wide(size)) })?;
+        if i.mem() {
+            // `CMP [mem], 0` + `JE` when fallthrough flags are completely dead (`fall.live_out == 0`):
+            // load into `SCR_T1` (preserving pre-CMP `self.deferred` if the load faults!) and `cbz`
+            // to a cold stub that materializes `FullZero` (`ZF=1, PF=1, SF=AF=CF=OF=0`).
+            if cc == 4 && fall.live_out == 0 && matches!(i.op, 0x80 | 0x81 | 0x83) && i.group() == 7 {
+                let cmp_sz = if i.op == 0x80 { 1 } else { size };
+                if (i.imm & size_mask(cmp_sz)) == 0 {
+                    let insn_nat_off = self.code.offset();
+                    let insn_cf_inv = self.cf_inv;
+                    let guest_off = u32::from(dec.guest_offset);
+                    let ea = self.prepare_ea(i, cmp_sz, next, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let seg = self.mem_segment(i);
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        cmp_sz,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                    )?;
+                    let br = self.code.cbz(wide(cmp_sz), SCR_T1, 0)?;
+                    self.push_exit_stub(br, target, DeferredFlags::FullZero)?;
+                    self.set_deferred(DeferredFlags::Live);
                     return Ok(true);
                 }
-                self.code.cmp_imm(wide(size), src, 0, false)?;
-                self.cf_inv = true;
-                self.emit_cond_exit(cc, target, ExitFlags::Test { src, cmp_wide: None })?;
-                return Ok(true);
             }
-            0x84 | 0x85 | 0xa8 | 0xa9 => ExitFlags::Test { src: PF_REG, cmp_wide: None },
-            0xf6 | 0xf7 if i.group() == 0 => ExitFlags::Test { src: PF_REG, cmp_wide: None },
-            0x39 | 0x3b if size >= 4 => ExitFlags::CmpReg {
-                lhs: gpr(i.reg),
-                rhs: if i.mem() { SCR_T1 } else { gpr(i.rm) },
-            },
-            0x3d | 0x81 | 0x83 if size >= 4 && (i.op == 0x3d || i.group() == 7) => ExitFlags::CmpImm {
-                lhs: if i.op == 0x3d { gpr(0) } else if i.mem() { SCR_T1 } else { gpr(i.rm) },
-                bit4: i.imm & 0x10 != 0,
-            },
+            return Ok(false);
+        }
+        if size < 4 {
+            return Ok(false);
+        }
+        let reg = match i.op {
+            0x85 if i.reg == i.rm => i.rm,
+            0x3d if (i.imm & size_mask(size)) == 0 => 0,
+            0x81 | 0x83 if i.group() == 7 && (i.imm & size_mask(size)) == 0 => i.rm,
             _ => return Ok(false),
         };
-        // A wide CMP writes its difference straight into PF_REG. Memory forms keep
-        // the one original load (and its Site) in SCR_T1 across the adjacent branch.
-        self.emit_insn(i, u32::from(dec.guest_offset), next, FlagInfo { live_out: F_NZCV | F_PF })?;
-        self.emit_cond_exit(cc, target, flags)?;
+        if (fall.clobbered_gprs & (1u16 << reg)) != 0 {
+            return Ok(false);
+        }
+
+        let src = gpr(reg);
+        let w = wide(size);
+        let br = if cc == 4 {
+            self.code.cbz(w, src, 0)?
+        } else {
+            self.code.cbnz(w, src, 0)?
+        };
+        let full = DeferredFlags::FullTest { reg, wide: w };
+        self.push_exit_stub(br, target, full)?;
+        self.set_deferred(full);
         Ok(true)
     }
 
-    fn emit_cond_exit(&mut self, cc: u8, target: u64, flags: ExitFlags) -> Result<(), ()> {
+    fn emit_cond_exit(&mut self, cc: u8, target: u64, flags: DeferredFlags) -> Result<(), ()> {
         if matches!(cc, 6 | 7) {
             self.ensure_cf_inverted(true)?;
         }
@@ -2753,16 +3474,118 @@ impl<'a> Emitter<'a> {
         self.push_exit_stub(br, target, flags)
     }
 
+    /// Flushes `self.deferred` before overwriting `dst` (for a non-flag-writing op) if `dst` is a
+    /// live deferred-flag dependency, or clears `self.deferred` when `dst` is a dead dependency.
+    fn prepare_deferred_for_gpr_write(&mut self, dst: u8, fl: FlagInfo) -> Result<(), ()> {
+        if self.deferred.is_live() || (self.deferred.deps_mask() & (1u16 << dst)) == 0 {
+            return Ok(());
+        }
+        let def_mask = if self.deferred.is_full() { F_ALL } else { F_PF | F_AF };
+        if (fl.live_out & def_mask) != 0 {
+            self.flush_deferred()?;
+        } else {
+            self.deferred = DeferredFlags::Live;
+        }
+        Ok(())
+    }
+
     /// Fold a register copy into a matching full-width write. Neither instruction
     /// has a fault site or an exit, so there is no observable intermediate state.
     fn try_emit_mov_pair(&mut self, mov: &Insn, i: &Insn, fl: FlagInfo) -> Result<bool, ()> {
         let size = mov.osz();
-        if size < 4 || mov.mem() || i.mem() || i.osz() != size {
+        if size < 4 || mov.mem() || i.mem() {
             return Ok(false);
         }
         let (dst, src) = if mov.op == 0x89 { (mov.rm, mov.reg) } else { (mov.reg, mov.rm) };
+        // `mov r32, r32` + `movsxd r64, r32` (same dst) -> `sxtw xDst, wSrc`.
+        if i.op == 0x63 && i.w() && size == 4 && i.reg == dst && i.rm == dst {
+            self.prepare_deferred_for_gpr_write(dst, fl)?;
+            self.code.sxtw(gpr(dst), gpr(src))?;
+            return Ok(true);
+        }
+        // `mov r32/64, r32/64` + `movzx/movsx r32/64, r8/16` (same dst, non-high8) -> single ext.
+        if matches!(i.op, 0x1b6 | 0x1b7 | 0x1be | 0x1bf)
+            && i.osz() >= 4
+            && i.reg == dst
+            && i.rm == dst
+            && !is_high8(if i.op & 1 == 0 { 1 } else { 2 }, i.rex, i.rm)
+        {
+            self.prepare_deferred_for_gpr_write(dst, fl)?;
+            let d = gpr(dst);
+            let s = gpr(src);
+            match i.op {
+                0x1b6 => { self.code.uxtb(false, d, s)?; }
+                0x1b7 => { self.code.uxth(false, d, s)?; }
+                0x1be => { self.code.sxtb(i.osz() == 8, d, s)?; }
+                _ => { self.code.sxth(i.osz() == 8, d, s)?; }
+            }
+            return Ok(true);
+        }
+        if i.osz() != size {
+            return Ok(false);
+        }
         if matches!(i.op, 0xc1 | 0xd1) && !matches!(i.group(), 2 | 3) && i.rm == dst {
-            self.emit_wide_shift(i, size, gpr(src), fl)?;
+            let count = if i.op == 0xd1 { 1 } else { i.imm as u32 & if size == 8 { 63 } else { 31 } };
+            if count == 0 {
+                return Ok(false);
+            }
+            if i.group() < 2 {
+                // ROL/ROR preserves PF/AF and overwrites `dst`: flush if needed before modifying `dst`.
+                if !self.deferred.is_live() {
+                    let is_full = self.deferred.is_full();
+                    let def_mask = if is_full { F_ALL } else { F_PF | F_AF };
+                    if is_full || ((fl.live_out & def_mask) != 0 && (self.deferred.deps_mask() & (1u16 << dst)) != 0) {
+                        self.flush_deferred()?;
+                    }
+                }
+                self.emit_wide_shift(i, size, gpr(src), fl)?;
+                if (self.deferred.deps_mask() & (1u16 << dst)) != 0 {
+                    self.deferred = DeferredFlags::Live;
+                }
+            } else {
+                let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: dst });
+                self.emit_wide_shift(i, size, gpr(src), fl_use)?;
+                self.set_deferred(next_def);
+            }
+            return Ok(true);
+        }
+        if (i.op == 0xff && matches!(i.group(), 0 | 1) && i.rm == dst)
+            || (matches!(i.op, 0x40..=0x4f) && i.opreg() == dst)
+        {
+            // INC/DEC preserves CF: flush any full-6-flag deferred state so CF is live in PSTATE.
+            if self.deferred.is_full() {
+                self.flush_deferred()?;
+            }
+            let is_dec = if i.op == 0xff { i.group() == 1 } else { i.op >= 0x48 };
+            let recipe = if is_dec {
+                DeferredFlags::SubImm { dst, imm8: 1 }
+            } else {
+                DeferredFlags::AddImm { dst, imm8: 1 }
+            };
+            let (fl_use, next_def) = Self::defer_pf_af(fl, recipe);
+            self.emit_inc_dec_flags(is_dec, size, gpr(src), gpr(dst), fl_use)?;
+            self.set_deferred(next_def);
+            return Ok(true);
+        }
+        if i.op == 0xf7 && i.group() == 2 && i.rm == dst {
+            self.prepare_deferred_for_gpr_write(dst, fl)?;
+            self.code.mvn_reg(wide(size), gpr(dst), gpr(src))?;
+            return Ok(true);
+        }
+        if i.op == 0xf7 && i.group() == 3 && i.rm == dst {
+            let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::NegReg { dst });
+            self.emit_neg_flags(size, gpr(src), gpr(dst), fl_use)?;
+            self.set_deferred(next_def);
+            return Ok(true);
+        }
+        if i.op == 0x1af && i.reg == dst {
+            let rhs = if i.rm == dst { src } else { i.rm };
+            self.emit_imul_2op(size, gpr(src), gpr(rhs), dst, i.rex, fl)?;
+            return Ok(true);
+        }
+        if matches!(i.op, 0x1c8..=0x1cf) && i.opreg() == dst {
+            self.prepare_deferred_for_gpr_write(dst, fl)?;
+            self.code.rev(size == 8, gpr(dst), gpr(src))?;
             return Ok(true);
         }
         let (alu, out, rhs) = match i.op {
@@ -2783,10 +3606,49 @@ impl<'a> Emitter<'a> {
         }
         if let Some(rhs) = rhs {
             // Both reads see the copied value for e.g. MOV EAX,EBX / ADD EAX,EAX.
+            let rhs_orig = rhs;
             let rhs = if rhs == dst { src } else { rhs };
-            self.emit_alu_compute(alu, size, gpr(src), gpr(rhs), gpr(dst), fl)?;
+            let (fl_use, next_def) = match alu {
+                AluOp::Add => Self::defer_pf_af(fl, if rhs_orig == dst || rhs == dst {
+                    DeferredFlags::AddSelf { dst }
+                } else {
+                    DeferredFlags::AddReg { dst, rhs }
+                }),
+                AluOp::Sub => if rhs_orig == dst || rhs == dst {
+                    Self::defer_full_or_pf_af(
+                        fl,
+                        DeferredFlags::FullZero,
+                        DeferredFlags::ConstPfAf { pf: true, af: false },
+                    )
+                } else {
+                    Self::defer_pf_af(fl, DeferredFlags::SubReg { dst, rhs })
+                },
+                _ => Self::defer_full_or_pf_af(
+                    fl,
+                    DeferredFlags::FullTest { reg: dst, wide: wide(size) },
+                    DeferredFlags::LogicReg { reg: dst },
+                ),
+            };
+            self.emit_alu_compute(alu, size, gpr(src), gpr(rhs), gpr(dst), fl_use)?;
+            self.set_deferred(next_def);
         } else {
-            self.emit_alu_imm(alu, size, gpr(src), gpr(dst), i.imm & size_mask(size), fl)?;
+            let imm = i.imm & size_mask(size);
+            let (fl_use, next_def) = match alu {
+                AluOp::Add => Self::defer_pf_af(fl, DeferredFlags::AddImm { dst, imm8: imm as u8 }),
+                AluOp::Sub => Self::defer_pf_af(fl, DeferredFlags::SubImm { dst, imm8: imm as u8 }),
+                AluOp::And if imm == 0 => Self::defer_full_or_pf_af(
+                    fl,
+                    DeferredFlags::FullZero,
+                    DeferredFlags::ConstPfAf { pf: true, af: false },
+                ),
+                _ => Self::defer_full_or_pf_af(
+                    fl,
+                    DeferredFlags::FullTest { reg: dst, wide: wide(size) },
+                    DeferredFlags::LogicReg { reg: dst },
+                ),
+            };
+            self.emit_alu_imm(alu, size, gpr(src), gpr(dst), imm, fl_use)?;
+            self.set_deferred(next_def);
         }
         Ok(true)
     }
@@ -2827,36 +3689,83 @@ impl<'a> Emitter<'a> {
                         } else if bsize >= 4 && i.reg == i.rm && matches!(alu, AluOp::Xor | AluOp::Sub | AluOp::Or | AluOp::And) {
                             let d = gpr(i.rm);
                             if matches!(alu, AluOp::Xor | AluOp::Sub) {
-                                self.code.mov_reg(wide(bsize), d, XZR)?;
-                                if fl.need_nzcv() {
-                                    self.code.cmp_shifted(wide(bsize), XZR, XZR, Shift::Lsl, 0)?;
+                                let (fl_use, next_def) = Self::defer_full_or_pf_af(
+                                    fl,
+                                    DeferredFlags::FullZero,
+                                    DeferredFlags::ConstPfAf { pf: true, af: false },
+                                );
+                                if fl_use.need_nzcv() {
+                                    self.code.subs_shifted(wide(bsize), d, XZR, XZR, Shift::Lsl, 0)?;
                                     self.cf_inv = true;
+                                } else {
+                                    self.code.mov_reg(wide(bsize), d, XZR)?;
                                 }
-                                if fl.need_pf_or_af() {
+                                if fl_use.need_pf_or_af() {
                                     self.code.mov_reg(false, PF_REG, XZR)?;
-                                    if fl.need_af() {
+                                    if fl_use.need_af() {
                                         self.code.mov_reg(false, AF_REG, XZR)?;
                                     }
                                 }
+                                self.set_deferred(next_def);
                             } else {
+                                let (fl_use, next_def) = Self::defer_full_or_pf_af(
+                                    fl,
+                                    DeferredFlags::FullTest { reg: i.rm, wide: wide(bsize) },
+                                    DeferredFlags::LogicReg { reg: i.rm },
+                                );
                                 if bsize == 4 {
                                     self.code.mov_reg(false, d, d)?;
                                 }
-                                if fl.need_nzcv() {
+                                if fl_use.need_nzcv() {
                                     self.code.cmp_imm(wide(bsize), d, 0, false)?;
                                     self.cf_inv = true;
                                 }
-                                self.emit_pf_af_logic(fl, d)?;
+                                self.emit_pf_af_logic(fl_use, d)?;
+                                self.set_deferred(next_def);
                             }
                         } else {
-                            let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
-                            let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
+                            let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, false)?;
+                            let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, false)?;
                             let direct = alu.writes_dst() && bsize >= 4;
                             let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
-                            self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl)?;
+                            let (fl_use, next_def) = if !is_high8(bsize, i.rex, i.rm) && !is_high8(bsize, i.rex, i.reg) {
+                                match alu {
+                                    AluOp::Add => Self::defer_pf_af(fl, if i.rm == i.reg {
+                                        DeferredFlags::AddSelf { dst: i.rm }
+                                    } else {
+                                        DeferredFlags::AddReg { dst: i.rm, rhs: i.reg }
+                                    }),
+                                    AluOp::Sub => if i.rm == i.reg {
+                                        Self::defer_full_or_pf_af(
+                                            fl,
+                                            DeferredFlags::FullZero,
+                                            DeferredFlags::ConstPfAf { pf: true, af: false },
+                                        )
+                                    } else {
+                                        Self::defer_pf_af(fl, DeferredFlags::SubReg { dst: i.rm, rhs: i.reg })
+                                    },
+                                    AluOp::Cmp => Self::defer_pf_af(fl, DeferredFlags::CmpReg { lhs: i.rm, rhs: i.reg }),
+                                    AluOp::And | AluOp::Or | AluOp::Xor => {
+                                        if bsize >= 4 {
+                                            Self::defer_full_or_pf_af(
+                                                fl,
+                                                DeferredFlags::FullTest { reg: i.rm, wide: wide(bsize) },
+                                                DeferredFlags::LogicReg { reg: i.rm },
+                                            )
+                                        } else {
+                                            Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.rm })
+                                        }
+                                    }
+                                    AluOp::Adc | AluOp::Sbb => (fl, DeferredFlags::Live),
+                                }
+                            } else {
+                                (fl, DeferredFlags::Live)
+                            };
+                            self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl_use)?;
                             if alu.writes_dst() && !direct {
                                 self.write_reg(i.rm, bsize, i.rex, SCR_T2)?;
                             }
+                            self.set_deferred(next_def);
                         }
                     }
                     2 | 3 => {
@@ -2880,38 +3789,107 @@ impl<'a> Emitter<'a> {
                         } else if bsize >= 4 && i.reg == i.rm && matches!(alu, AluOp::Xor | AluOp::Sub | AluOp::Or | AluOp::And) {
                             let d = gpr(i.reg);
                             if matches!(alu, AluOp::Xor | AluOp::Sub) {
-                                self.code.mov_reg(wide(bsize), d, XZR)?;
-                                if fl.need_nzcv() {
-                                    self.code.cmp_shifted(wide(bsize), XZR, XZR, Shift::Lsl, 0)?;
+                                let (fl_use, next_def) = Self::defer_full_or_pf_af(
+                                    fl,
+                                    DeferredFlags::FullZero,
+                                    DeferredFlags::ConstPfAf { pf: true, af: false },
+                                );
+                                if fl_use.need_nzcv() {
+                                    self.code.subs_shifted(wide(bsize), d, XZR, XZR, Shift::Lsl, 0)?;
                                     self.cf_inv = true;
+                                } else {
+                                    self.code.mov_reg(wide(bsize), d, XZR)?;
                                 }
-                                if fl.need_pf_or_af() {
+                                if fl_use.need_pf_or_af() {
                                     self.code.mov_reg(false, PF_REG, XZR)?;
-                                    if fl.need_af() {
+                                    if fl_use.need_af() {
                                         self.code.mov_reg(false, AF_REG, XZR)?;
                                     }
                                 }
+                                self.set_deferred(next_def);
                             } else {
+                                let (fl_use, next_def) = Self::defer_full_or_pf_af(
+                                    fl,
+                                    DeferredFlags::FullTest { reg: i.reg, wide: wide(bsize) },
+                                    DeferredFlags::LogicReg { reg: i.reg },
+                                );
                                 if bsize == 4 {
                                     self.code.mov_reg(false, d, d)?;
                                 }
-                                if fl.need_nzcv() {
+                                if fl_use.need_nzcv() {
                                     self.code.cmp_imm(wide(bsize), d, 0, false)?;
                                     self.cf_inv = true;
                                 }
-                                self.emit_pf_af_logic(fl, d)?;
+                                self.emit_pf_af_logic(fl_use, d)?;
+                                self.set_deferred(next_def);
                             }
                             return Ok(false);
                         } else {
-                            self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?
+                            self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, false)?
                         };
-                        let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
+                        let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, false)?;
                         let direct = alu.writes_dst() && bsize >= 4;
                         let res_out = if direct { gpr(i.reg) } else { SCR_T2 };
-                        self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl)?;
+                        let (fl_use, next_def) = if !is_high8(bsize, i.rex, i.reg) {
+                            if i.mem() {
+                                match alu {
+                                    AluOp::And | AluOp::Or | AluOp::Xor => {
+                                        if bsize >= 4 {
+                                            Self::defer_full_or_pf_af(
+                                                fl,
+                                                DeferredFlags::FullTest { reg: i.reg, wide: wide(bsize) },
+                                                DeferredFlags::LogicReg { reg: i.reg },
+                                            )
+                                        } else {
+                                            Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.reg })
+                                        }
+                                    }
+                                    AluOp::Cmp => {
+                                        Self::defer_af_keep_pf(fl, DeferredFlags::CmpRegMem { lhs: i.reg })
+                                    }
+                                    _ => (fl, DeferredFlags::Live),
+                                }
+                            } else if !is_high8(bsize, i.rex, i.rm) {
+                                match alu {
+                                    AluOp::Add => Self::defer_pf_af(fl, if i.reg == i.rm {
+                                        DeferredFlags::AddSelf { dst: i.reg }
+                                    } else {
+                                        DeferredFlags::AddReg { dst: i.reg, rhs: i.rm }
+                                    }),
+                                    AluOp::Sub => if i.reg == i.rm {
+                                        Self::defer_full_or_pf_af(
+                                            fl,
+                                            DeferredFlags::FullZero,
+                                            DeferredFlags::ConstPfAf { pf: true, af: false },
+                                        )
+                                    } else {
+                                        Self::defer_pf_af(fl, DeferredFlags::SubReg { dst: i.reg, rhs: i.rm })
+                                    },
+                                    AluOp::Cmp => Self::defer_pf_af(fl, DeferredFlags::CmpReg { lhs: i.reg, rhs: i.rm }),
+                                    AluOp::And | AluOp::Or | AluOp::Xor => {
+                                        if bsize >= 4 {
+                                            Self::defer_full_or_pf_af(
+                                                fl,
+                                                DeferredFlags::FullTest { reg: i.reg, wide: wide(bsize) },
+                                                DeferredFlags::LogicReg { reg: i.reg },
+                                            )
+                                        } else {
+                                            Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.reg })
+                                        }
+                                    }
+                                    AluOp::Adc | AluOp::Sbb => (fl, DeferredFlags::Live),
+                                }
+                            } else {
+                                (fl, DeferredFlags::Live)
+                            }
+                        } else {
+                            (fl, DeferredFlags::Live)
+                        };
+                        self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl_use)?;
                         if alu.writes_dst() && !direct {
                             self.write_reg(i.reg, bsize, i.rex, SCR_T2)?;
                         }
+                        self.set_deferred(next_def);
                     }
                     _ => {
                         let imm = i.imm & size_mask(bsize);
@@ -2924,13 +3902,20 @@ impl<'a> Emitter<'a> {
             0x40..=0x4f => {
                 let is_dec = i.op >= 0x48;
                 let r = i.opreg();
-                let old = self.reg_or_tmp(SCR_T1, r, osz, 0, osz < 4)?;
+                let old = gpr(r);
                 let direct = osz >= 4;
-                let res_out = if direct { gpr(r) } else { SCR_T2 };
-                self.emit_inc_dec_flags(is_dec, osz, old, res_out, fl)?;
+                let res_out = if direct { old } else { SCR_T2 };
+                let recipe = if is_dec {
+                    DeferredFlags::SubImm { dst: r, imm8: 1 }
+                } else {
+                    DeferredFlags::AddImm { dst: r, imm8: 1 }
+                };
+                let (fl_use, next_def) = Self::defer_pf_af(fl, recipe);
+                self.emit_inc_dec_flags(is_dec, osz, old, res_out, fl_use)?;
                 if !direct {
                     self.write_reg(r, osz, 0, SCR_T2)?;
                 }
+                self.set_deferred(next_def);
             }
 
             // Group 1: 80 / 81 / 83 (ALU r/m, imm)
@@ -2963,29 +3948,71 @@ impl<'a> Emitter<'a> {
                         seg,
                         NONE32,
                     )?;
-                    let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
-                    self.emit_alu_compute(AluOp::And, bsize, SCR_T1, rhs, SCR_T2, fl)?;
+                    let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, false)?;
+                    let (fl_use, next_def) = Self::defer_af_keep_pf(fl, DeferredFlags::LogicPfReg);
+                    if bsize >= 4 && fl_use.need_nzcv() {
+                        if fl_use.need_pf_or_af() {
+                            self.code.ands_shifted(wide(bsize), PF_REG, SCR_T1, rhs, Shift::Lsl, 0)?;
+                            self.cf_inv = false;
+                            self.emit_pf_af_logic(fl_use, PF_REG)?;
+                        } else {
+                            self.code.tst_shifted(wide(bsize), SCR_T1, rhs, Shift::Lsl, 0)?;
+                            self.cf_inv = false;
+                        }
+                    } else {
+                        let res_out = if fl_use.need_pf_or_af() { PF_REG } else { SCR_T2 };
+                        self.emit_alu_compute(AluOp::And, bsize, SCR_T1, rhs, res_out, fl_use)?;
+                    }
+                    self.set_deferred(next_def);
                 } else if i.rm == i.reg && !(is_high8(bsize, i.rex, i.rm) && !fl.need_nzcv() && !fl.need_pf_or_af()) {
+                    let (fl_use, next_def) = if !is_high8(bsize, i.rex, i.rm) {
+                        if bsize >= 4 {
+                            Self::defer_full_or_pf_af(
+                                fl,
+                                DeferredFlags::FullTest { reg: i.rm, wide: wide(bsize) },
+                                DeferredFlags::LogicReg { reg: i.rm },
+                            )
+                        } else {
+                            Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.rm })
+                        }
+                    } else {
+                        (fl, DeferredFlags::Live)
+                    };
                     if bsize >= 4 {
                         let lhs = gpr(i.rm);
-                        if fl.need_nzcv() {
+                        if fl_use.need_nzcv() {
                             self.code.cmp_imm(wide(bsize), lhs, 0, false)?;
                             self.cf_inv = true;
                         }
-                        self.emit_pf_af_logic(fl, lhs)?;
+                        self.emit_pf_af_logic(fl_use, lhs)?;
                     } else {
-                        let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, true)?;
-                        if fl.need_nzcv() {
+                        let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, false)?;
+                        if fl_use.need_nzcv() {
                             self.code.lsl_imm(false, SCR_T4, lhs, shift_amt(bsize))?;
                             self.code.cmp_imm(false, SCR_T4, 0, false)?;
                             self.cf_inv = true;
                         }
-                        self.emit_pf_af_logic(fl, lhs)?;
+                        self.emit_pf_af_logic(fl_use, lhs)?;
                     }
+                    self.set_deferred(next_def);
                 } else {
-                    let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
-                    let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
-                    self.emit_alu_compute(AluOp::And, bsize, lhs, rhs, SCR_T2, fl)?;
+                    let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, false)?;
+                    let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, false)?;
+                    let (fl_use, next_def) = Self::defer_af_keep_pf(fl, DeferredFlags::LogicPfReg);
+                    if bsize >= 4 && fl_use.need_nzcv() {
+                        if fl_use.need_pf_or_af() {
+                            self.code.ands_shifted(wide(bsize), PF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                            self.cf_inv = false;
+                            self.emit_pf_af_logic(fl_use, PF_REG)?;
+                        } else {
+                            self.code.tst_shifted(wide(bsize), lhs, rhs, Shift::Lsl, 0)?;
+                            self.cf_inv = false;
+                        }
+                    } else {
+                        let res_out = if fl_use.need_pf_or_af() { PF_REG } else { SCR_T2 };
+                        self.emit_alu_compute(AluOp::And, bsize, lhs, rhs, res_out, fl_use)?;
+                    }
+                    self.set_deferred(next_def);
                 }
             }
             0xa8 | 0xa9 => {
@@ -3182,31 +4209,30 @@ impl<'a> Emitter<'a> {
             // MOVSXD / MOV (0x63, 64-bit only)
             0x63 => {
                 let (src_sz, dst_sz, signed) = if i.w() { (4, 8, true) } else { (osz, osz, false) };
-                let src = if i.mem() {
+                if i.mem() {
                     let ea = self.prepare_ea(i, src_sz, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     let seg = self.mem_segment(i);
                     let comp = Self::completion_load(i.len, i.reg, false, dst_sz, src_sz, signed);
-                    self.emit_load_ea(
-                        ea,
-                        SCR_T1,
-                        src_sz,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::LOAD,
-                        crate::code_object::INTENT_READ,
-                        RMW_NONE,
-                        seg,
-                        comp,
-                    )?;
-                    SCR_T1
+                    if signed {
+                        self.emit_load_ea_signed(
+                            ea, gpr(i.reg), src_sz, true, guest_off, insn_nat_off, insn_cf_inv, seg, comp,
+                        )?;
+                    } else if dst_sz >= 4 {
+                        self.emit_load_ea(
+                            ea, gpr(i.reg), src_sz, guest_off, insn_nat_off, insn_cf_inv,
+                            kind::LOAD, INTENT_READ, RMW_NONE, seg, comp,
+                        )?;
+                    } else {
+                        self.emit_load_ea(
+                            ea, SCR_T1, src_sz, guest_off, insn_nat_off, insn_cf_inv,
+                            kind::LOAD, INTENT_READ, RMW_NONE, seg, comp,
+                        )?;
+                        self.write_reg(i.reg, dst_sz, i.rex, SCR_T1)?;
+                    }
+                } else if signed {
+                    self.code.sxtw(gpr(i.reg), gpr(i.rm))?;
                 } else {
-                    gpr(i.rm)
-                };
-                if signed {
-                    self.code.sxtw(gpr(i.reg), src)?;
-                } else {
-                    self.write_reg(i.reg, dst_sz, i.rex, src)?;
+                    self.write_reg(i.reg, dst_sz, i.rex, gpr(i.rm))?;
                 }
             }
 
@@ -3273,9 +4299,9 @@ impl<'a> Emitter<'a> {
                         } else {
                             self.code.tbnz(SCR_T3, 0, 0)?
                         };
-                        self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                        self.push_exit_stub(br, target, DeferredFlags::Live)?;
                     } else {
-                        self.emit_cond_exit(cc, target, ExitFlags::Ready)?;
+                        self.emit_cond_exit(cc, target, self.deferred)?;
                     }
                 } else {
                     if self.pic {
@@ -3658,7 +4684,7 @@ impl<'a> Emitter<'a> {
                 };
                 self.emit_load_ea(
                     ea,
-                    SCR_T1,
+                    0,
                     psize,
                     guest_off,
                     insn_nat_off,
@@ -3670,7 +4696,7 @@ impl<'a> Emitter<'a> {
                     NONE32,
                 )?;
                 if !self.bits32 {
-                    self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
+                    self.emit_canonical_guard(0, guest_off, insn_nat_off, insn_cf_inv)?;
                 }
                 let release = u64::from(psize) + if i.op == 0xc2 { i.imm & 0xffff } else { 0 };
                 if release <= 4095 {
@@ -3680,7 +4706,6 @@ impl<'a> Emitter<'a> {
                     self.code.add_shifted(pw, gpr(4), gpr(4), SCR_T3, Shift::Lsl, 0)?;
                 }
                 self.ensure_cf_inverted(true)?;
-                self.code.mov_reg(pw, 0, SCR_T1)?;
                 self.dispatch_exit = self.code.b(0)?;
                 return Ok(true);
             }
@@ -3763,17 +4788,17 @@ impl<'a> Emitter<'a> {
                     match i.op {
                         0xe3 => {
                             let br = self.code.cbz(pw, rcx, 0)?;
-                            self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                            self.push_exit_stub(br, target, DeferredFlags::Live)?;
                         }
                         0xe2 => {
                             let br = self.code.cbnz(pw, rcx, 0)?;
-                            self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                            self.push_exit_stub(br, target, DeferredFlags::Live)?;
                         }
                         _ => {
                             let skip = self.code.cbz(pw, rcx, 0)?;
                             let cond = if i.op == 0xe1 { Cond::Eq } else { Cond::Ne };
                             let br = self.code.b_cond(cond, 0)?;
-                            self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                            self.push_exit_stub(br, target, DeferredFlags::Live)?;
                             let after = self.code.offset();
                             self.code.patch_branch(skip, after)?;
                         }
@@ -4060,6 +5085,12 @@ impl<'a> Emitter<'a> {
                             self.write_reg(i.reg, osz, i.rex, dst)?;
                         }
                     }
+                } else if i.mem() && osz >= 4 && !(self.bits32 && matches!(i.seg, Seg::Fs | Seg::Gs)) {
+                    let ea = self.prepare_ea(i, ssize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, true);
+                    self.emit_load_ea_signed(
+                        ea, gpr(i.reg), ssize, osz == 8, guest_off, insn_nat_off, insn_cf_inv, seg, comp,
+                    )?;
                 } else {
                     let src = if i.mem() {
                         let ea = self.prepare_ea(i, ssize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
@@ -4233,7 +5264,10 @@ impl<'a> Emitter<'a> {
             NONE32,
         )?;
         if matches!(alu, AluOp::Cmp) && let Some(imm) = imm_opt {
-            return self.emit_alu_imm(alu, size, SCR_T1, SCR_T2, imm, fl);
+            let (fl_use, next_def) = Self::defer_af_keep_pf(fl, DeferredFlags::CmpMemImm { imm8: imm as u8 });
+            self.emit_alu_imm(alu, size, SCR_T1, SCR_T2, imm, fl_use)?;
+            self.set_deferred(next_def);
+            return Ok(());
         }
         let rhs = if rhs_is_reg {
             self.reg_or_tmp(SCR_T3, i.reg, size, i.rex, size < 4)?
@@ -4258,10 +5292,23 @@ impl<'a> Emitter<'a> {
                 false,
             )?;
             if fl.live_out != 0 {
-                self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl)?;
+                if matches!(alu, AluOp::And | AluOp::Or | AluOp::Xor) {
+                    let (fl_use, next_def) = Self::defer_af_keep_pf(fl, DeferredFlags::LogicPfReg);
+                    let res_out = if fl_use.need_pf_or_af() { PF_REG } else { SCR_T2 };
+                    self.emit_alu_compute(alu, size, SCR_T1, rhs, res_out, fl_use)?;
+                    self.set_deferred(next_def);
+                } else {
+                    self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl)?;
+                }
             }
         } else {
-            self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl)?;
+            let (fl_use, next_def) = if rhs_is_reg && !is_high8(size, i.rex, i.reg) {
+                Self::defer_af_keep_pf(fl, DeferredFlags::CmpMemReg { rhs: i.reg })
+            } else {
+                (fl, DeferredFlags::Live)
+            };
+            self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl_use)?;
+            self.set_deferred(next_def);
         }
         Ok(())
     }
@@ -4369,9 +5416,12 @@ impl<'a> Emitter<'a> {
                         NONE32,
                         false,
                     )?;
+                } else if size >= 4 {
+                    let r = gpr(i.rm);
+                    self.code.mvn_reg(wide(size), r, r)?;
                 } else {
                     let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?;
-                    self.code.mvn_reg(wide(size), SCR_T2, src)?;
+                    self.code.mvn_reg(false, SCR_T2, src)?;
                     self.write_reg(i.rm, size, i.rex, SCR_T2)?;
                 }
             }
@@ -4411,13 +5461,19 @@ impl<'a> Emitter<'a> {
                         self.emit_neg_flags(size, SCR_T1, SCR_T2, fl)?;
                     }
                 } else {
-                    let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
+                    let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?;
                     let direct = size >= 4;
                     let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
-                    self.emit_neg_flags(size, src, res_out, fl)?;
+                    let (fl_use, next_def) = if !is_high8(size, i.rex, i.rm) {
+                        Self::defer_pf_af(fl, DeferredFlags::NegReg { dst: i.rm })
+                    } else {
+                        (fl, DeferredFlags::Live)
+                    };
+                    self.emit_neg_flags(size, src, res_out, fl_use)?;
                     if !direct {
                         self.write_reg(i.rm, size, i.rex, SCR_T2)?;
                     }
+                    self.set_deferred(next_def);
                 }
             }
             4 | 5 => {
@@ -4552,23 +5608,38 @@ impl<'a> Emitter<'a> {
                         self.emit_inc_dec_flags(is_dec, size, SCR_T1, SCR_T2, fl)?;
                     }
                 } else {
-                    let old = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
+                    let old = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?;
                     let direct = size >= 4;
                     let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
-                    self.emit_inc_dec_flags(is_dec, size, old, res_out, fl)?;
+                    let (fl_use, next_def) = if !is_high8(size, i.rex, i.rm) {
+                        let recipe = if is_dec {
+                            DeferredFlags::SubImm { dst: i.rm, imm8: 1 }
+                        } else {
+                            DeferredFlags::AddImm { dst: i.rm, imm8: 1 }
+                        };
+                        Self::defer_pf_af(fl, recipe)
+                    } else {
+                        (fl, DeferredFlags::Live)
+                    };
+                    self.emit_inc_dec_flags(is_dec, size, old, res_out, fl_use)?;
                     if !direct {
                         self.write_reg(i.rm, size, i.rex, SCR_T2)?;
                     }
+                    self.set_deferred(next_def);
                 }
                 Ok(false)
             }
             2 | 4 => {
                 // CALL r/m (2) / JMP r/m (4)
+                // Direct `x0` is safe for JMP and for CALL whenever `emit_push_pre` will not emit a
+                // `w0`-clobbering split check (`is_aligned(4) || push_run_ok`, since `emit_stack_check_reg` uses `x1`).
+                let direct_x0 = i.group() == 4 || self.is_aligned(4) || self.push_run_ok;
+                let dst = if direct_x0 { 0 } else { SCR_T1 };
                 if i.mem() {
                     let ea = self.prepare_ea(i, psize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
-                        SCR_T1,
+                        dst,
                         psize,
                         guest_off,
                         insn_nat_off,
@@ -4580,17 +5651,19 @@ impl<'a> Emitter<'a> {
                         NONE32,
                     )?;
                 } else {
-                    self.code.mov_reg(pw, SCR_T1, gpr(i.rm))?;
+                    self.code.mov_reg(pw, dst, gpr(i.rm))?;
                 }
                 if !self.bits32 {
-                    self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
+                    self.emit_canonical_guard(dst, guest_off, insn_nat_off, insn_cf_inv)?;
                 }
                 if i.group() == 2 {
                     self.load_rip_reloc(SCR_T2, next_rip)?;
-                    self.emit_push_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
+                    self.emit_push_pre_scr(SCR_T2, 1, guest_off, insn_nat_off, insn_cf_inv)?;
                 }
                 self.ensure_cf_inverted(true)?;
-                self.code.mov_reg(pw, 0, SCR_T1)?;
+                if !direct_x0 {
+                    self.code.mov_reg(pw, 0, SCR_T1)?;
+                }
                 self.dispatch_exit = self.code.b(0)?;
                 Ok(true)
             }
@@ -4653,9 +5726,9 @@ impl<'a> Emitter<'a> {
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<(), ()> {
-        self.code.sbfx(true, 0, target_reg, 0, 48)?;
-        self.code.eor_shifted(true, 0, 0, target_reg, Shift::Lsl, 0)?;
-        let br = self.code.cbnz(true, 0, 0)?;
+        self.code.sbfx(true, 1, target_reg, 0, 48)?;
+        self.code.eor_shifted(true, 1, 1, target_reg, Shift::Lsl, 0)?;
+        let br = self.code.cbnz(true, 1, 0)?;
         self.push_cold(ColdStub::Guard {
             branch_off: br,
             site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, target_reg),
@@ -4708,8 +5781,9 @@ impl<'a> Emitter<'a> {
         rex: u8,
         fl: FlagInfo,
     ) -> Result<(), ()> {
-        let need_ov = fl.need_cf() || fl.need_of();
-        let need_zf_sf = fl.need_zf_or_sf();
+        let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: dst_reg });
+        let need_ov = fl_use.need_cf() || fl_use.need_of();
+        let need_zf_sf = fl_use.need_zf_or_sf();
         match size {
             2 => {
                 self.code.sxth(true, SCR_T4, lhs)?;
@@ -4730,49 +5804,60 @@ impl<'a> Emitter<'a> {
                 }
             }
             4 => {
+                if !need_ov {
+                    let dst = gpr(dst_reg);
+                    self.code.mul(false, dst, lhs, rhs)?;
+                    if need_zf_sf {
+                        self.code.tst_shifted(false, dst, dst, Shift::Lsl, 0)?;
+                        self.cf_inv = false;
+                    }
+                    self.emit_pf_af_logic(fl_use, dst)?;
+                    self.set_deferred(next_def);
+                    return Ok(());
+                }
                 self.code.sxtw(SCR_T4, lhs)?;
                 self.code.sxtw(SCR_T3, rhs)?;
                 self.code.mul(true, SCR_T2, SCR_T4, SCR_T3)?;
-                if need_ov {
-                    self.code.cmp_ext(true, SCR_T2, SCR_T2, Extend::Sxtw, 0)?;
-                    self.code.cset(false, SCR_T4, Cond::Ne)?;
-                }
-                if need_zf_sf || need_ov {
-                    self.code.tst_shifted(false, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
-                    self.cf_inv = false;
-                    if need_ov {
-                        self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
-                        self.code.rmif(SCR_T4, 0, 3)?;
-                    }
-                }
+                self.code.cmp_ext(true, SCR_T2, SCR_T2, Extend::Sxtw, 0)?;
+                self.code.cset(false, SCR_T4, Cond::Ne)?;
+                self.code.tst_shifted(false, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                self.cf_inv = false;
+                self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
+                self.code.rmif(SCR_T4, 0, 3)?;
             }
             _ => {
+                let dst = gpr(dst_reg);
                 if need_ov {
                     self.code.smulh(SCR_T4, lhs, rhs)?;
-                    self.code.mul(true, SCR_T2, lhs, rhs)?;
-                    self.code.cmp_shifted(true, SCR_T4, SCR_T2, Shift::Asr, 63)?;
+                    self.code.mul(true, dst, lhs, rhs)?;
+                    self.code.cmp_shifted(true, SCR_T4, dst, Shift::Asr, 63)?;
                     self.code.cset(false, SCR_T4, Cond::Ne)?;
-                    self.code.tst_shifted(true, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                    self.code.tst_shifted(true, dst, dst, Shift::Lsl, 0)?;
                     self.cf_inv = false;
                     self.code.orr_shifted(false, SCR_T4, SCR_T4, SCR_T4, Shift::Lsl, 1)?;
                     self.code.rmif(SCR_T4, 0, 3)?;
                 } else {
-                    self.code.mul(true, SCR_T2, lhs, rhs)?;
+                    self.code.mul(true, dst, lhs, rhs)?;
                     if need_zf_sf {
-                        self.code.tst_shifted(true, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                        self.code.tst_shifted(true, dst, dst, Shift::Lsl, 0)?;
                         self.cf_inv = false;
                     }
                 }
+                self.emit_pf_af_logic(fl_use, dst)?;
+                self.set_deferred(next_def);
+                return Ok(());
             }
         }
-        self.emit_pf_af_logic(fl, SCR_T2)?;
+        self.emit_pf_af_logic(fl_use, SCR_T2)?;
         self.write_reg(dst_reg, size, rex, SCR_T2)?;
+        self.set_deferred(next_def);
         Ok(())
     }
 
     fn emit_mul_1op(&mut self, signed: bool, size: u8, src: u8, fl: FlagInfo) -> Result<(), ()> {
-        let need_ov = fl.need_cf() || fl.need_of();
-        let need_zf_sf = fl.need_zf_or_sf();
+        let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: 0 });
+        let need_ov = fl_use.need_cf() || fl_use.need_of();
+        let need_zf_sf = fl_use.need_zf_or_sf();
         let rax = gpr(0);
         let rdx = gpr(2);
         match size {
@@ -4803,7 +5888,7 @@ impl<'a> Emitter<'a> {
                         self.code.rmif(SCR_T4, 0, 3)?;
                     }
                 }
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl_use, SCR_T2)?;
                 self.code.bfi(true, rax, SCR_T2, 0, 16)?;
             }
             2 => {
@@ -4833,7 +5918,7 @@ impl<'a> Emitter<'a> {
                         self.code.rmif(SCR_T4, 0, 3)?;
                     }
                 }
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl_use, SCR_T2)?;
                 self.code.bfi(true, rax, SCR_T2, 0, 16)?;
                 self.code.lsr_imm(false, SCR_T3, SCR_T2, 16)?;
                 self.code.bfi(true, rdx, SCR_T3, 0, 16)?;
@@ -4864,7 +5949,7 @@ impl<'a> Emitter<'a> {
                         self.code.rmif(SCR_T4, 0, 3)?;
                     }
                 }
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl_use, SCR_T2)?;
                 self.code.mov_reg(false, rax, SCR_T2)?;
                 self.code.lsr_imm(true, rdx, SCR_T2, 32)?;
             }
@@ -4891,11 +5976,12 @@ impl<'a> Emitter<'a> {
                         self.code.rmif(SCR_T4, 0, 3)?;
                     }
                 }
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl_use, SCR_T2)?;
                 self.code.mov_reg(true, rax, SCR_T2)?;
                 self.code.mov_reg(true, rdx, SCR_T3)?;
             }
         }
+        self.set_deferred(next_def);
         Ok(())
     }
 
@@ -4909,15 +5995,30 @@ impl<'a> Emitter<'a> {
             // Even a masked zero count clears the high half of a 32-bit destination.
             return self.write_reg(i.rm, size, i.rex, src);
         }
-        // Rotates compute flags from the result alone. Shifts may still need the input.
         let g = i.group();
-        let res = if src == dst && g >= 4 && fl.need_nzcv() { SCR_T2 } else { dst };
+        let w = wide(size);
+        // SHL r32/r64, n (1..bits) with live NZCV: compute both result and flags in 1-2 words via ADDS.
+        if matches!(g, 4 | 6) && fl.need_nzcv() {
+            if count == 1 {
+                self.code.adds_shifted(w, dst, src, src, Shift::Lsl, 0)?;
+            } else {
+                self.code.lsl_imm(w, SCR_T4, src, (count - 1) as u8)?;
+                self.code.adds_shifted(w, dst, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+            }
+            self.cf_inv = false;
+            self.emit_pf_af_logic(fl, dst)?;
+            return Ok(());
+        }
+        // Rotates and dead-CF/OF SHR/SAR compute flags from the result alone without preserving `src`.
+        let need_src_after = fl.need_nzcv()
+            && ((g == 5 && (fl.need_cf() || fl.need_of())) || (g == 7 && fl.need_cf()));
+        let res = if src == dst && need_src_after { SCR_T2 } else { dst };
         self.emit_shift_const_val(g, size, count, src, res)?;
         if fl.live_out != 0 {
             self.emit_shift_const_flags(g, size, count, src, res, fl)?;
         }
         if res != dst {
-            self.code.mov_reg(wide(size), dst, res)?;
+            self.code.mov_reg(w, dst, res)?;
         }
         Ok(())
     }
@@ -4941,6 +6042,13 @@ impl<'a> Emitter<'a> {
         let cmask: u32 = if size == 8 { 63 } else { 31 };
         let by_cl = matches!(i.op, 0xd2 | 0xd3);
         if !by_cl && !i.mem() && size >= 4 {
+            let count = if i.op == 0xd1 { 1 } else { i.imm as u32 & if size == 8 { 63 } else { 31 } };
+            if count != 0 && g >= 4 {
+                let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.rm });
+                self.emit_wide_shift(i, size, gpr(i.rm), fl_use)?;
+                self.set_deferred(next_def);
+                return Ok(());
+            }
             return self.emit_wide_shift(i, size, gpr(i.rm), fl);
         }
         let const_cnt = if by_cl {
@@ -5016,10 +6124,19 @@ impl<'a> Emitter<'a> {
                     self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl)?;
                 }
             } else {
-                if fl.live_out != 0 {
-                    self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl)?;
+                if g >= 4 && !is_high8(size, i.rex, i.rm) {
+                    let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.rm });
+                    if fl_use.live_out != 0 {
+                        self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl_use)?;
+                    }
+                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                    self.set_deferred(next_def);
+                } else {
+                    if fl.live_out != 0 {
+                        self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl)?;
+                    }
+                    self.write_reg(i.rm, size, i.rex, SCR_T2)?;
                 }
-                self.write_reg(i.rm, size, i.rex, SCR_T2)?;
             }
             return Ok(());
         }
@@ -5696,7 +6813,7 @@ impl<'a> Emitter<'a> {
                     SCR_T3,
                     SCR_T1,
                     SCR_T2,
-                    FlagInfo { live_out: fl.live_out | F_ZF },
+                    FlagInfo { live_out: fl.live_out | F_ZF, ..fl },
                 )?;
                 let skip_rax = self.code.b_cond(Cond::Eq, 0)?;
                 self.write_reg(0, size, 1, SCR_T1)?;
@@ -5752,7 +6869,7 @@ impl<'a> Emitter<'a> {
                 SCR_T3,
                 SCR_T1,
                 SCR_T2,
-                FlagInfo { live_out: fl.live_out | F_ZF },
+                FlagInfo { live_out: fl.live_out | F_ZF, ..fl },
             )?;
             let skip_rax = self.code.b_cond(Cond::Eq, 0)?;
             self.write_reg(0, size, 1, SCR_T1)?;
@@ -5770,7 +6887,7 @@ impl<'a> Emitter<'a> {
             SCR_T3,
             SCR_T1,
             SCR_T2,
-            FlagInfo { live_out: fl.live_out | F_ZF },
+            FlagInfo { live_out: fl.live_out | F_ZF, ..fl },
         )?;
         let ne_br = self.code.b_cond(Cond::Ne, 0)?;
         // Read `i.reg` after `emit_alu_compute`: when `size < 4`, `CMP` clobbers `SCR_T4` for shift-up.
@@ -5964,8 +7081,10 @@ impl<'a> Emitter<'a> {
                     self.code.rmif(SCR_T3, 63, 2)?;
                 }
             }
-            self.emit_pf_af_logic(fl, SCR_T2)?;
+            let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.reg });
+            self.emit_pf_af_logic(fl_use, SCR_T2)?;
             self.write_reg(i.reg, size, i.rex, SCR_T2)?;
+            self.set_deferred(next_def);
             return Ok(());
         }
 
@@ -6898,8 +8017,13 @@ impl<'a> Emitter<'a> {
                     kind::STORE, RMW_STORE, seg, NONE32, false,
                 )?;
             }
-            if fl.live_out != 0 {
-                if fl.need_nzcv() {
+            let (fl_use, next_def) = if mem_ea.is_none() {
+                Self::defer_pf_af(fl, DeferredFlags::LogicReg { reg: i.rm })
+            } else {
+                (fl, DeferredFlags::Live)
+            };
+            if fl_use.live_out != 0 {
+                if fl_use.need_nzcv() {
                     if size == 2 {
                         self.code.lsl_imm(false, 2, SCR_T2, sh)?;
                         self.code.tst_shifted(false, 2, 2, Shift::Lsl, 0)?;
@@ -6907,18 +8031,19 @@ impl<'a> Emitter<'a> {
                         self.code.tst_shifted(w, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
                     }
                     self.cf_inv = false;
-                    if fl.need_cf() {
+                    if fl_use.need_cf() {
                         self.code.rmif(SCR_T4, 63, 2)?;
                     }
-                    if fl.need_of() {
+                    if fl_use.need_of() {
                         self.code.eor_shifted(w, 2, SCR_T2, SCR_T1, Shift::Lsl, 0)?;
                         self.code.rmif(2, (bits - 1) as u8, 1)?;
                     }
                 }
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl_use, SCR_T2)?;
             }
             if mem_ea.is_none() {
                 self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+                self.set_deferred(next_def);
             }
             return Ok(());
         }
@@ -7043,18 +8168,20 @@ impl<'a> Emitter<'a> {
         self.code.addv_8b(0, 0)?;
         self.code.umov_b0(SCR_T2, 0)?;
         // ZF = (result == 0); CF = OF = SF = AF = PF = 0.
-        if fl.need_nzcv() {
+        let (fl_use, next_def) = Self::defer_pf_af(fl, DeferredFlags::ConstPfAf { pf: false, af: false });
+        if fl_use.need_nzcv() {
             self.code.cmp_imm(false, SCR_T2, 0, false)?;
             self.cf_inv = true; // C = 1 from `subs wzr, wT2, #0` -> CF = !C = 0.
         }
-        if fl.need_pf_or_af() {
+        if fl_use.need_pf_or_af() {
             // PF = 0 requires odd parity (PF_REG = 1); AF = 0 requires bit4(AF_REG ^ PF_REG) == 0 (AF_REG = 1).
             self.code.movz(false, PF_REG, 1, 0)?;
-            if fl.need_af() {
+            if fl_use.need_af() {
                 self.code.movz(false, AF_REG, 1, 0)?;
             }
         }
         self.write_reg(i.reg, size, i.rex, SCR_T2)?;
+        self.set_deferred(next_def);
         Ok(())
     }
 

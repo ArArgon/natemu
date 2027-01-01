@@ -890,7 +890,7 @@ fn first_test_fires(block: &Block) -> bool {
     } else {
         0
     };
-    let word = |o: u32| unsafe { ((cache::block_code_va(code) + u64::from(o)) as *const u32).read() };
+    let word = |o: u32| cache::logical_word(code, u64::from(o));
     cache::sites(code).iter().filter(|x| x.guest_offset == entry_goff).any(|x| match x.kind {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the byte lies inside it.
         object::kind::DENORM => unsafe { (FRAME_VA as *const u8).add(frame::DE_PENDING as usize).read_volatile() != 0 },
@@ -4979,11 +4979,7 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     }
     let same = match reply {
         Reply::Block(h) => {
-            let code = |k: u64| unsafe {
-                ((cache::code_write_va() + u64::from(t.code) + 4 * k)
-                    as *const u32)
-                    .read_volatile()
-            };
+            let code = |k: u64| cache::logical_word(t, 4 * k);
             let staged = |k: u64| staged_word(&h, 4 * k);
             let sites = cache::sites(t);
             // The computed exit's word is `b` to its context's dispatcher slot from the copy's place (perf chunk 12), in the
@@ -5078,8 +5074,9 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
             }
             let code_same = if pic {
                 // (The translation's code as its link points were admitted: links may have patched it since.)
-                let at = cache::code_write_va() + u64::from(t.code);
-                let and = unsafe { ((at - 4) as *const u32).read_volatile() };
+                let and = unsafe {
+                    ((cache::code_write_va() + t.full_entry_at(0)) as *const u32).read_volatile()
+                };
                 and == natemu_abi::pic::AND_PAGE
                     && cache::placed_size(&h) == t.code_size
                     && natemu_abi::pic::proved(
@@ -5100,7 +5097,9 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
                     (t.dispatch_exit != 0 && 4 * k == u64::from(t.dispatch_exit))
                         || code(k) == staged(k)
                         // (a probing split stub's branch, pointed at its shared probe: admitted as the placeholder)
-                        || (staged(k) == DISPATCH_PLACEHOLDER && cache::probe_branch(u64::from(t.code) + 4 * k))
+                        || (staged(k) == DISPATCH_PLACEHOLDER
+                            && 4 * k >= u64::from(t.hot_size)
+                            && cache::probe_branch(u64::from(t.code) + 4 * k))
                         || run.is_some_and(|(o, admitted, split)| 4 * k == o && staged(k) == admitted && Some(code(k)) == split)
                         // (split-check plan step A: a probing stub's `adr` re-pointed at the hot copy, as the word it stands for)
                         || cache::admitted_adr(t, 4 * k) == Some(staged(k))
@@ -8237,7 +8236,7 @@ fn rep_exited(s: &mut State, b: &Block) {
 /// The link point whose `svc #LINK` is at native `svc` in `b`: the last one before the `svc` (each
 /// is a move of its target into x0 followed by its `svc`, admission).
 fn link_point_before(b: &Block, svc: u64) -> Option<&LinkPoint> {
-    let at = svc.wrapping_sub(cache::block_code_va(b));
+    let at = cache::native_offset(b, svc);
     b.links
         .iter()
         .rev() // max_by_key takes the last equal item. Keep the first match in record order.
@@ -8293,6 +8292,7 @@ struct BankSite {
     rip: u64,
     saved_nzcv: bool,
     cf_inverted: bool,
+    deferred_flags: u16,
     x87: Option<object::X87Map>,
     avx_high: Option<object::AvxHighMap>,
     integer_reg: Option<u8>,
@@ -8318,6 +8318,11 @@ impl BankSite {
             rip: guest_rip_at(b, site.guest_offset),
             saved_nzcv: site.nzcv == object::NZCV_SAVED,
             cf_inverted: site.cf_inverted != 0,
+            deferred_flags: if b.flags & cache::TIER0 != 0 {
+                u16::from(site.flags_written_before) | (u16::from(site.completed_effects) << 8)
+            } else {
+                0
+            },
             x87,
             avx_high,
             integer_reg: store.filter(|a| a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
@@ -8328,6 +8333,10 @@ impl BankSite {
     fn bank(self, s: &mut State, f: &NativeFrame) {
         let nzcv = if self.saved_nzcv { f.x[PRE_NZCV_REG as usize] & 0xf000_0000 } else { f.nzcv };
         bank(&mut s.cpu, f, nzcv, self.cf_inverted, s.fp_trap_flags != 0);
+        if self.deferred_flags != 0 {
+            let d = natemu_abi::tier0::flags::DeferredFlags::decode(self.deferred_flags);
+            s.cpu.rflags = d.apply(s.cpu.rflags, &s.cpu.gpr, f.x[SRA[16] as usize]);
+        }
         s.cpu.rip = self.rip;
         if let Some(map) = self.x87 {
             x87::rebuild(&map, f);
@@ -8931,7 +8940,7 @@ unsafe fn ldmxcsr_fast(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) {
     }
     unsafe {
         apply_mxcsr_in_frame(frame_ptr, s, val);
-        resume(s, frame_ptr, cache::block_code_va(b) + site.imm as u64, spsr)
+        resume(s, frame_ptr, cache::resume_va(b, site.imm as u64), spsr)
     }
 }
 
@@ -9168,7 +9177,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                 let frame = &raw mut (*shared()).captured;
                 (*frame).x[1] = u64::from(s.cpu.seg[usize::from(site.segment)].base as u32);
                 write_record(record(), &s);
-                resume(&s, frame, cache::block_code_va(b) + site.imm as u64, spsr)
+                resume(&s, frame, cache::resume_va(b, site.imm as u64), spsr)
             }
             // A branch target checked non-canonical: #GP(0) at the branch.
             object::kind::GUARD => guest_fault(s, f, b, &site, noncanonical(&site)),
@@ -9198,7 +9207,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
             // (Resumed, when a walk was contended, at the `brk` that came here or at the stub's first word, never at the
             // second probe: the first page's shadow may be gone by then, and the store after two probes must not fault.)
             object::kind::SPLIT => {
-                let again = if esr >> 26 == 0x3c && thunk.is_none() { elr } else { cache::block_code_va(b) + u64::from(site.native_offset) };
+                let again = if esr >> 26 == 0x3c && thunk.is_none() { elr } else { cache::resume_va(b, u64::from(site.native_offset)) };
                 split(s, f, b, all, &site, again, spsr)
             }
             // An 8-byte push found its stack pointer misaligned (`imm == 0`, fexc --push-run), or a coalesced
@@ -9242,7 +9251,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                     let frame = &raw mut (*shared()).captured;
                     apply_mxcsr_in_frame(frame, &mut s, val);
                     write_record(record(), &s);
-                    resume(&s, frame, cache::block_code_va(b) + site.imm as u64, spsr)
+                    resume(&s, frame, cache::resume_va(b, site.imm as u64), spsr)
                 }
                 s.cpu.mxcsr = old_mxcsr;
                 bank_at(&mut s, f, b, &site);
@@ -9332,7 +9341,7 @@ fn fp_exception(mut s: State, f: &NativeFrame, b: &Block, site: &Site, spsr: u64
                 unsafe {
                     let frame = &raw mut (*shared()).captured;
                     (*frame).x[0] = word;
-                    resume(&s, frame, cache::block_code_va(b) + u64::from(site.guest_offset2), spsr)
+                    resume(&s, frame, cache::resume_va(b, u64::from(site.guest_offset2)), spsr)
                 }
             }
         }
@@ -9961,8 +9970,7 @@ unsafe fn split(
         self::resume(
             &s,
             resume,
-            cache::hot_at(b, next)
-                .map_or(cache::block_code_va(b) + next, |at| cache::exec_code_va() + at),
+            cache::resume_va(b, next),
             spsr,
         )
     }

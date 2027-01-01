@@ -899,6 +899,7 @@ mod arm64_exec {
     impl JitState {
         fn read_a64_reg(&self, reg: u8) -> u64 {
             match reg {
+                0 => self.exit_rip,
                 4 => self.gpr[0],
                 7 => self.gpr[1],
                 5 => self.gpr[2],
@@ -1423,6 +1424,18 @@ mod arm64_exec {
         }
         fn write_u64(&mut self, off: usize, v: u64) {
             unsafe { core::ptr::write_unaligned(self.base.add(off).cast::<u64>(), v) }
+        }
+        fn read_u32(&self, off: usize) -> u32 {
+            unsafe { core::ptr::read_unaligned(self.base.add(off).cast::<u32>()) }
+        }
+        fn write_u32(&mut self, off: usize, v: u32) {
+            unsafe { core::ptr::write_unaligned(self.base.add(off).cast::<u32>(), v) }
+        }
+        fn read_u8(&self, off: usize) -> u8 {
+            unsafe { *self.base.add(off) }
+        }
+        fn write_u8(&mut self, off: usize, v: u8) {
+            unsafe { *self.base.add(off) = v }
         }
         fn read_bytes(&self, off: usize, len: usize) -> Vec<u8> {
             let mut out = vec![0u8; len];
@@ -2382,6 +2395,378 @@ mod arm64_exec {
     }
 
     #[test]
+    fn exec_deferred_pf_af_site_recovery_and_jcc_exits() {
+        use crate::code_object::kind;
+        use crate::tier0::flags::{ARITHMETIC, DeferredFlags, arithmetic, lazy, op, szp};
+
+        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let page_end = (ram.va(0x1000) + 0xfff) & !0xfff;
+        let split_va = page_end + 0xffc; // 8-byte store crosses page boundary -> kind::SPLIT trap!
+        let safe_va = ram.va(0x200);
+        let cfg = EmitConfig::default();
+
+        // Helper: bank flags exactly as `BankSite::bank` does in `crates/runtime/src/execution.rs`.
+        let bank_site_flags = |st: &JitState, site: &Site| -> u64 {
+            let rf = guest_flags(2, st.nzcv, st.pf, st.af, site.cf_inverted != 0);
+            let d = DeferredFlags::from_site(site);
+            d.apply(rf, &st.gpr, st.pf) & ARITHMETIC
+        };
+
+        // Each case:
+        // - executes a flag-setting producer (with optional Jcc),
+        // - hits a page-crossing store `mov [rdi], r8` (which traps at `kind::SPLIT`),
+        // - followed by `xor edx, edx` (killing all 6 flags on the normal path so PF/AF & FullTest defer!).
+        // We assert BOTH:
+        // 1. `DeferredFlags::from_site(&site)` is non-Live (proving deferral actually fired!), AND
+        // 2. `bank_site_flags(&st, &site)` matches exact x86 architectural `RFLAGS`!
+        let mut arena = ExecArena::new(128 * 1024);
+
+        // 1. `test rax, rax; je +0x20; mov [rdi], r8; xor edx, edx` -> FullTest (cbz fusion across Site!)
+        let b_test_cbz = arena.stage(CODE, &[
+            0x48, 0x85, 0xc0,       // test rax, rax
+            0x74, 0x20,             // je +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 2. `cmp eax, 0; je +0x20; mov [rdi], r8; xor edx, edx` -> FullTest32 (cbz fusion on CMP r, 0!)
+        let b_cmp0_cbz = arena.stage(CODE + 0x100, &[
+            0x83, 0xf8, 0x00,       // cmp eax, 0
+            0x74, 0x20,             // je +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 3. `xor eax, eax; mov eax, 7; mov [rdi], r8; xor edx, edx` -> FullZero (survives EAX overwrite!)
+        let b_xor_zero = arena.stage(CODE + 0x200, &[
+            0x31, 0xc0,                   // xor eax, eax
+            0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7 (clobbers EAX, FullZero has 0 GPR deps!)
+            0x4c, 0x89, 0x07,             // mov [rdi], r8
+            0x31, 0xd2,                   // xor edx, edx
+        ], &cfg);
+        // 4. `add eax, ebx; mov [rdi], r8; xor edx, edx` -> AddReg
+        let b_add_reg = arena.stage(CODE + 0x300, &[
+            0x01, 0xd8,             // add eax, ebx
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 5. `add eax, eax; mov [rdi], r8; xor edx, edx` -> AddSelf
+        let b_add_self = arena.stage(CODE + 0x400, &[
+            0x01, 0xc0,             // add eax, eax
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 6. `sub eax, ebx; mov [rdi], r8; xor edx, edx` -> SubReg
+        let b_sub_reg = arena.stage(CODE + 0x500, &[
+            0x29, 0xd8,             // sub eax, ebx
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 7. `add eax, 0x17; mov [rdi], r8; xor edx, edx` -> AddImm
+        let b_add_imm = arena.stage(CODE + 0x600, &[
+            0x83, 0xc0, 0x17,       // add eax, 0x17
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 8. `sub eax, 0x17; je +0x20; mov [rdi], r8; xor edx, edx` -> SubImm across BOTH Jcc and Site!
+        let b_sub_imm_jcc = arena.stage(CODE + 0x700, &[
+            0x83, 0xe8, 0x17,       // sub eax, 0x17
+            0x74, 0x20,             // je +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 9. `neg eax; mov [rdi], r8; xor edx, edx` -> NegReg
+        let b_neg = arena.stage(CODE + 0x800, &[
+            0xf7, 0xd8,             // neg eax
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 10. `cmp [rsi], 0x15; je +0x20; mov [rdi], r8; xor edx, edx` -> CmpMemImm
+        let b_cmp_mem_imm = arena.stage(CODE + 0x900, &[
+            0x83, 0x3e, 0x15,       // cmp dword [rsi], 0x15
+            0x74, 0x20,             // je +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 11. `cmp [rsi], ebx; jl +0x20; mov [rdi], r8; xor edx, edx` -> CmpMemReg
+        let b_cmp_mem_reg = arena.stage(CODE + 0xa00, &[
+            0x39, 0x1e,             // cmp dword [rsi], ebx
+            0x7c, 0x20,             // jl +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 12. `cmp ebx, [rsi]; jg +0x20; mov [rdi], r8; xor edx, edx` -> CmpRegMem
+        let b_cmp_reg_mem = arena.stage(CODE + 0xb00, &[
+            0x3b, 0x1e,             // cmp ebx, dword [rsi]
+            0x7f, 0x20,             // jg +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 13. `test [rsi], ebx; je +0x20; mov [rdi], r8; xor edx, edx` -> LogicPfReg
+        let b_test_mem = arena.stage(CODE + 0xc00, &[
+            0x85, 0x1e,             // test dword [rsi], ebx
+            0x74, 0x20,             // je +0x20
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 14. `and eax, ebx; mov [rdi], r8; xor edx, edx` -> FullTest32 on 32-bit logic op!
+        let b_and_full = arena.stage(CODE + 0xd00, &[
+            0x21, 0xd8,             // and eax, ebx
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 15. Clobber-before-site: `test rax, rax; je +0x20; mov rax, [rsi]; mov [rdi], r8; xor edx, edx`
+        //     RAX is overwritten by `mov rax, [rsi]` before `mov [rdi], r8`, so `mov [rdi], r8` MUST still
+        //     recover exact pre-load RAX TEST flags (not the overwritten RAX!).
+        let b_clobber_site = arena.stage(CODE + 0xe00, &[
+            0x48, 0x85, 0xc0,       // test rax, rax
+            0x74, 0x20,             // je +0x20
+            0x48, 0x8b, 0x06,       // mov rax, [rsi]
+            0x4c, 0x89, 0x07,       // mov [rdi], r8
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        // 16. `add eax, ebx; div ecx; xor edx, edx` -> `#DE` DIVIDE trap with deferred AddReg!
+        let b_div_de = arena.stage(CODE + 0xf00, &[
+            0x01, 0xd8,             // add eax, ebx
+            0xf7, 0xf1,             // div ecx
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+
+        // 1. TEST rax, rax + JE (taken AND fallthrough SPLIT fault!)
+        for &val in &[0u64, 1, 3, 0x10, 0x8000_0000_0000_0003, u64::MAX] {
+            let want = szp(val, 8);
+            let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+            st.gpr[0] = val;
+            st.gpr[7] = split_va;
+            arena.run(&b_test_cbz, &mut st);
+            if val == 0 {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(st.exit_rip, CODE + 5 + 0x20);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want);
+            } else {
+                assert!(st.exit_tag >= TAG_SITE_BASE);
+                let site = b_test_cbz.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(site.kind, kind::SPLIT);
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::FullTest { reg: 0, wide: true });
+                assert_eq!(bank_site_flags(&st, &site), want, "test_cbz val={val:#x}");
+            }
+        }
+
+        // 2. CMP eax, 0 + JE (taken AND fallthrough SPLIT fault!)
+        for &val in &[0u64, 1, 3, 0x8000_0000, 0xffff_ffff_0000_0000] {
+            let want = szp(val, 4);
+            let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+            st.gpr[0] = val;
+            st.gpr[7] = split_va;
+            arena.run(&b_cmp0_cbz, &mut st);
+            if (val as u32) == 0 {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(st.exit_rip, CODE + 0x100 + 5 + 0x20);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want);
+            } else {
+                let site = b_cmp0_cbz.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::FullTest { reg: 0, wide: false });
+                assert_eq!(bank_site_flags(&st, &site), want, "cmp0_cbz val={val:#x}");
+            }
+        }
+
+        // 3. XOR eax, eax -> FullZero survives `mov eax, 7`!
+        {
+            let mut st = init_state_with_flags(2 | CF | OF | SF | AF, &mut fb);
+            st.gpr[0] = 0x1234_5678;
+            st.gpr[7] = split_va;
+            arena.run(&b_xor_zero, &mut st);
+            let site = b_xor_zero.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::FullZero);
+            assert_eq!(st.gpr[0], 7);
+            assert_eq!(bank_site_flags(&st, &site), ZF | PF);
+        }
+
+        // 4-9. ADD/SUB/NEG arithmetic deferred PF/AF at SPLIT fault + SubImm taken Jcc!
+        let pairs = [(0x0fu32, 0x01u32), (0x10, 0x01), (0x7fff_ffff, 1), (0x8000_0008, 0x8000_0009), (0x17, 0x17), (0, 0)];
+        for &(a, b) in &pairs {
+            // AddReg
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[3] = u64::from(b);
+            st.gpr[7] = split_va;
+            arena.run(&b_add_reg, &mut st);
+            let site = b_add_reg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::AddReg { dst: 0, rhs: 3 });
+            let want_add = arithmetic(&lazy(op::ADD, 4, u64::from(a), u64::from(b), u64::from(a.wrapping_add(b)), false));
+            assert_eq!(bank_site_flags(&st, &site), want_add, "add_reg {a:#x}+{b:#x}");
+
+            // AddSelf
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[7] = split_va;
+            arena.run(&b_add_self, &mut st);
+            let site = b_add_self.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::AddSelf { dst: 0 });
+            let want_self = arithmetic(&lazy(op::ADD, 4, u64::from(a), u64::from(a), u64::from(a.wrapping_add(a)), false));
+            assert_eq!(bank_site_flags(&st, &site), want_self, "add_self {a:#x}");
+
+            // SubReg
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[3] = u64::from(b);
+            st.gpr[7] = split_va;
+            arena.run(&b_sub_reg, &mut st);
+            let site = b_sub_reg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::SubReg { dst: 0, rhs: 3 });
+            let want_sub = arithmetic(&lazy(op::SUB, 4, u64::from(a), u64::from(b), u64::from(a.wrapping_sub(b)), false));
+            assert_eq!(bank_site_flags(&st, &site), want_sub, "sub_reg {a:#x}-{b:#x}");
+
+            // AddImm(0x17)
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[7] = split_va;
+            arena.run(&b_add_imm, &mut st);
+            let site = b_add_imm.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::AddImm { dst: 0, imm8: 0x17 });
+            let want_addi = arithmetic(&lazy(op::ADD, 4, u64::from(a), 0x17, u64::from(a.wrapping_add(0x17)), false));
+            assert_eq!(bank_site_flags(&st, &site), want_addi, "add_imm {a:#x}");
+
+            // SubImm(0x17) + JE
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[7] = split_va;
+            arena.run(&b_sub_imm_jcc, &mut st);
+            let want_subi = arithmetic(&lazy(op::SUB, 4, u64::from(a), 0x17, u64::from(a.wrapping_sub(0x17)), false));
+            if a == 0x17 {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want_subi);
+            } else {
+                let site = b_sub_imm_jcc.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::SubImm { dst: 0, imm8: 0x17 });
+                assert_eq!(bank_site_flags(&st, &site), want_subi, "sub_imm {a:#x}");
+            }
+
+            // NegReg
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[7] = split_va;
+            arena.run(&b_neg, &mut st);
+            let site = b_neg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::NegReg { dst: 0 });
+            let want_neg = arithmetic(&lazy(op::SUB, 4, 0, u64::from(a), u64::from(0u32.wrapping_sub(a)), false));
+            assert_eq!(bank_site_flags(&st, &site), want_neg, "neg {a:#x}");
+
+            // And -> FullTest32
+            let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[3] = u64::from(b);
+            st.gpr[7] = split_va;
+            arena.run(&b_and_full, &mut st);
+            let site = b_and_full.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::FullTest { reg: 0, wide: false });
+            assert_eq!(bank_site_flags(&st, &site), szp(u64::from(a & b), 4), "and_full {a:#x}&{b:#x}");
+        }
+
+        // 10-13. CmpMemImm, CmpMemReg, CmpRegMem, LogicPfReg (both taken Jcc AND fallthrough SPLIT fault!)
+        for &(m, b) in &[(0x15u32, 0x05u32), (0x10, 0x01), (0x04, 0x15), (0x8000_0000, 1)] {
+            ram.write_u64(0x200, u64::from(m));
+
+            // CmpMemImm(0x15) + JE
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[6] = safe_va;
+            st.gpr[7] = split_va;
+            arena.run(&b_cmp_mem_imm, &mut st);
+            let want = arithmetic(&lazy(op::SUB, 4, u64::from(m), 0x15, u64::from(m.wrapping_sub(0x15)), false));
+            if m == 0x15 {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want);
+            } else {
+                let site = b_cmp_mem_imm.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::CmpMemImm { imm8: 0x15 });
+                assert_eq!(bank_site_flags(&st, &site), want, "cmp_mem_imm m={m:#x}");
+            }
+
+            // CmpMemReg + JL
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[6] = safe_va;
+            st.gpr[3] = u64::from(b);
+            st.gpr[7] = split_va;
+            arena.run(&b_cmp_mem_reg, &mut st);
+            let want = arithmetic(&lazy(op::SUB, 4, u64::from(m), u64::from(b), u64::from(m.wrapping_sub(b)), false));
+            if (m as i32) < (b as i32) {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want);
+            } else {
+                let site = b_cmp_mem_reg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::CmpMemReg { rhs: 3 });
+                assert_eq!(bank_site_flags(&st, &site), want, "cmp_mem_reg {m:#x}-{b:#x}");
+            }
+
+            // CmpRegMem + JG
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[6] = safe_va;
+            st.gpr[3] = u64::from(b);
+            st.gpr[7] = split_va;
+            arena.run(&b_cmp_reg_mem, &mut st);
+            let want = arithmetic(&lazy(op::SUB, 4, u64::from(b), u64::from(m), u64::from(b.wrapping_sub(m)), false));
+            if (b as i32) > (m as i32) {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want);
+            } else {
+                let site = b_cmp_reg_mem.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::CmpRegMem { lhs: 3 });
+                assert_eq!(bank_site_flags(&st, &site), want, "cmp_reg_mem {b:#x}-{m:#x}");
+            }
+
+            // TestMem + JE -> LogicPfReg
+            let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+            st.gpr[6] = safe_va;
+            st.gpr[3] = u64::from(b);
+            st.gpr[7] = split_va;
+            arena.run(&b_test_mem, &mut st);
+            let want = szp(u64::from(m & b), 4);
+            if (m & b) == 0 {
+                assert!(st.exit_tag < TAG_SITE_BASE);
+                assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, want);
+            } else {
+                let site = b_test_mem.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::LogicPfReg);
+                assert_eq!(bank_site_flags(&st, &site), want, "test_mem {m:#x}&{b:#x}");
+            }
+        }
+
+        // 15. Clobber-before-site: `mov rax, [rsi]` overwrites RAX with 0 before `mov [rdi], r8` traps!
+        //     Flags at `mov [rdi], r8` MUST still reflect original RAX = 0x8000_0000_0000_0001 (SF=1, ZF=0, PF=0), NOT 0!
+        {
+            ram.write_u64(0x200, 0);
+            let orig = 0x8000_0000_0000_0001u64;
+            let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+            st.gpr[0] = orig;
+            st.gpr[6] = safe_va;
+            st.gpr[7] = split_va;
+            arena.run(&b_clobber_site, &mut st);
+            assert!(st.exit_tag >= TAG_SITE_BASE);
+            let site = b_clobber_site.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(site.kind, kind::SPLIT);
+            assert_eq!(st.gpr[0], 0);
+            assert_eq!(bank_site_flags(&st, &site), szp(orig, 8), "clobber-before-site must preserve pre-clobber flags");
+        }
+
+        // 16. `#DE` DIVIDE trap after `add eax, ebx`: exact PF/AF recovered from `AddReg`!
+        {
+            let (a, b) = (0x0fu32, 0x01u32);
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = u64::from(a);
+            st.gpr[3] = u64::from(b);
+            st.gpr[1] = 0; // divisor = 0 -> #DE!
+            arena.run(&b_div_de, &mut st);
+            assert!(st.exit_tag >= TAG_SITE_BASE);
+            let site = b_div_de.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!(site.kind, kind::DIVIDE);
+            assert_eq!(DeferredFlags::from_site(&site), DeferredFlags::AddReg { dst: 0, rhs: 3 });
+            let want = arithmetic(&lazy(op::ADD, 4, u64::from(a), u64::from(b), u64::from(a.wrapping_add(b)), false));
+            assert_eq!(bank_site_flags(&st, &site), want);
+        }
+    }
+
+    #[test]
     fn exec_sse_f6_f7_group1_and_batch2b_fast_paths() {
         let mut arena = ExecArena::new(64 * 1024);
         let cfg = EmitConfig::default();
@@ -2651,6 +3036,263 @@ mod arm64_exec {
                 assert_eq!(ram.read_u64(start + 8 * j), val);
             }
         }
+    }
+
+    #[test]
+    fn exec_density_opt_contracts() {
+        use crate::tier0::flags::{ARITHMETIC, DeferredFlags, arithmetic, lazy, op, szp};
+
+        let mut ram = HostRam::new(DATA, 24 * 1024);
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::default();
+
+        let bank_site_flags = |st: &JitState, site: &Site| -> u64 {
+            let rf = guest_flags(2, st.nzcv, st.pf, st.af, site.cf_inverted != 0);
+            DeferredFlags::from_site(site).apply(rf, &st.gpr, st.pf) & ARITHMETIC
+        };
+
+        // 1. Mixed-width StoreRun (8B + 1B + 4B + nonzero imm 4B) preceded by deferred `add eax, edx`
+        //    across EVERY alignment around a 4 KiB page boundary, verifying BOTH store values AND
+        //    that deferred `AddReg` flags are stamped on every hot/cold/split site!
+        let b_mixed_run = arena.stage(CODE, &[
+            0x01, 0xd0,                               // add eax, edx (defers PF/AF!)
+            0x48, 0x89, 0x03,                         // [rbx+0]  = rax (8B)
+            0xc6, 0x43, 0x08, 0x5a,                   // [rbx+8]  = 0x5a (1B nonzero)
+            0x89, 0x4b, 0x0c,                         // [rbx+12] = ecx (4B, width < max_size!)
+            0xc7, 0x43, 0x10, 0x78, 0x56, 0x34, 0x12, // [rbx+16] = 0x12345678 (4B nonzero, last!)
+            0x31, 0xf6,                               // xor esi, esi (kills flags so AddReg defers!)
+        ], &cfg);
+
+        // 2. Large-disp (>4096) ColdStub::Split (`mov [rbx + 0x1008], rax`).
+        let b_large_split = arena.stage(CODE, &[
+            0x48, 0x89, 0x83, 0x08, 0x10, 0x00, 0x00, // mov [rbx + 0x1008], rax
+        ], &cfg);
+
+        // 3. `TEST r/m, (1 << bit)` + `JE/JNE` must NEVER emit `tbz`/`tbnz` targeting cold ExitStubs
+        //    (±32 KiB reach is unsafe for hot/cold chunks), while preserving exact taken flags!
+        let b_test_b7 = arena.stage(CODE, &[
+            0xa8, 0x80,             // test al, 0x80 (sign bit of byte -> SF=1, PF=0 on JNE taken!)
+            0x75, 0x10,             // jne +0x10
+            0x31, 0xc0,             // xor eax, eax
+        ], &cfg);
+        let b_test_b8 = arena.stage(CODE, &[
+            0xf7, 0xc3, 0x00, 0x01, 0x00, 0x00, // test ebx, 0x100 (bit 8 -> SF=0, PF=1 on JNE taken!)
+            0x75, 0x10,             // jne +0x10
+            0x31, 0xc0,             // xor eax, eax
+        ], &cfg);
+        let b_test_je = arena.stage(CODE, &[
+            0xf6, 0xc4, 0x04,       // test ah, 4 (high8 bit 2)
+            0x74, 0x10,             // je +0x10 (ZF=1, SF=0, PF=1, AF=0, CF=0, OF=0 on taken!)
+            0x31, 0xc0,             // xor eax, eax
+        ], &cfg);
+
+        // 4. CMP [mem], 0 + JE (byte) with dead fallthrough flags -> cbz + FullZero.
+        let b_cmp_m8_0 = arena.stage(CODE, &[
+            0x80, 0x3b, 0x00,       // cmp byte ptr [rbx], 0
+            0x74, 0x10,             // je +0x10
+            0x31, 0xc0,             // xor eax, eax
+        ], &cfg);
+
+        // 5. Folded `[base + index*4 + disp]` load, `ldrsb`/`ldrsh`/`ldrsw` MOVSX/MOVSXD,
+        //    `SHL r, 1`/`SHL r, 5`, `SETcc + MOVZX`, `MOV + NEG/NOT/BSWAP/INC/IMUL`, `fs:[0x28]`.
+        let b_idioms = arena.stage(CODE, &[
+            0x48, 0x63, 0x44, 0x8b, 0x10, // movsxd rax, dword ptr [rbx + rcx*4 + 0x10]
+            0x48, 0x0f, 0xbe, 0x53, 0x04, // movsx rdx, byte ptr [rbx + 4]
+            0x48, 0xd1, 0xe0,             // shl rax, 1
+            0x48, 0xc1, 0xe0, 0x05,       // shl rax, 5
+            0x48, 0x85, 0xc0,             // test rax, rax
+            0x0f, 0x98, 0xc6,             // sets sil
+            0x0f, 0xb6, 0xf6,             // movzx esi, sil (folded SETcc+MOVZX!)
+            0x89, 0xfa,                   // mov edx, edi
+            0xf7, 0xd2,                   // not edx (folded MOV+NOT!)
+            0x64, 0x48, 0x8b, 0x2c, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rbp, qword ptr fs:[0x28]
+        ], &cfg);
+
+        // 6. Composition audit: `SETcc + MOVZX` after `FullTest` AND `SETP + MOVZX` after `AddReg`
+        //    AND `MOV + INC` preserving CF after `FullTest` AND `MOV + NOT` clobbering deferred GPR!
+        let b_setcc_deferred = arena.stage(CODE, &[
+            0x48, 0x85, 0xc0,       // test rax, rax
+            0x74, 0x20,             // je +0x20 (cbz + FullTest!)
+            0x0f, 0x98, 0xc1,       // sets cl
+            0x0f, 0xb6, 0xc9,       // movzx ecx, cl (reads SF from FullTest!)
+            0x01, 0xd0,             // add eax, edx (defers PF/AF!)
+            0x0f, 0x9a, 0xc6,       // setp sil
+            0x0f, 0xb6, 0xf6,       // movzx esi, sil (reads PF from AddReg!)
+        ], &cfg);
+        let b_mov_not_clobber = arena.stage(CODE, &[
+            0x48, 0x85, 0xc0,       // test rax, rax
+            0x74, 0x20,             // je +0x20 (FullTest on rax!)
+            0x48, 0x89, 0xd8,       // mov rax, rbx
+            0x48, 0xf7, 0xd0,       // not rax (folded MOV+NOT clobbers rax!)
+            0x4c, 0x89, 0x07,       // mov [rdi], r8 (SPLIT site must still see pre-clobber TEST flags!)
+            0x31, 0xd2,             // xor edx, edx
+        ], &cfg);
+        let b_mov_inc_cf = arena.stage(CODE, &[
+            0x48, 0x85, 0xc0,       // test rax, rax (clears CF!)
+            0x74, 0x20,             // je +0x20 (FullTest!)
+            0x89, 0xd8,             // mov eax, ebx
+            0xff, 0xc0,             // inc eax (folded MOV+INC must preserve CF=0 from TEST!)
+            0x0f, 0x92, 0xc1,       // setb cl (reads CF!)
+            0x0f, 0xb6, 0xc9,       // movzx ecx, cl
+        ], &cfg);
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+
+        // Verify NO `tbz`/`tbnz` emitted in hot body of TEST + Jcc cases!
+        for (name, x86) in [
+            ("test_b7", &[0xa8u8, 0x80, 0x75, 0x10, 0x31, 0xc0][..]),
+            ("test_b8", &[0xf7, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x75, 0x10, 0x31, 0xc0][..]),
+            ("test_je", &[0xf6, 0xc4, 0x04, 0x74, 0x10, 0x31, 0xc0][..]),
+        ] {
+            let mut cbuf = [0u8; 256];
+            let mut sbuf = [unsafe { core::mem::zeroed() }; 16];
+            let mut lbuf = [LinkPoint::NONE; MAX_LINK_POINTS];
+            let em = compile_block(CODE, x86, &cfg, &mut cbuf, &mut sbuf, &mut lbuf).unwrap();
+            for off in (4..em.hot_body_end as usize).step_by(4) {
+                let w = u32::from_le_bytes(cbuf[off..off + 4].try_into().unwrap());
+                assert_ne!(w & 0x7e00_0000, 0x3600_0000, "{name}: hot tbz/tbnz at {off:#x} is forbidden");
+            }
+        }
+
+        // Verify mixed-width StoreRun across every byte offset around page boundary + deferred AddReg!
+        let page = (((ram.va(0x1000) + 4095) & !4095) - ram.va(0)) as usize;
+        for start in (page - 24)..=(page + 8) {
+            let mut st = init_state_with_flags(2 | CF | OF, &mut fb);
+            st.gpr[0] = 0x1122_3344_5566_770f;
+            st.gpr[2] = 0x0000_0000_0000_0001; // 0x5566770f + 1 = 0x55667710 (AF=1!)
+            st.gpr[1] = 0xdead_beef;
+            st.gpr[3] = ram.va(start);
+            let want_rax = u64::from(0x5566_770fu32.wrapping_add(1));
+            let want_add_flags = arithmetic(&lazy(op::ADD, 4, 0x5566_770f, 1, want_rax, false));
+            for off in 0..24 {
+                ram.write_u8(start + off, 0xcc);
+            }
+            arena.run(&b_mixed_run, &mut st);
+            let splits = [
+                (0usize, 8usize, 2u32),
+                (12, 4, 9),
+                (16, 4, 12),
+            ];
+            if let Some(&(off, w, go)) = splits.iter().find(|&&(o, w, _)| ((ram.va(start + o) as usize) & 4095) > 4096 - w) {
+                assert!(st.exit_tag >= TAG_SITE_BASE, "expected split at start={start:#x} off={off}");
+                let sp = b_mixed_run.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!((sp.kind, sp.guest_offset, sp.width as usize), (kind::SPLIT, go, w));
+                assert_eq!(DeferredFlags::from_site(&sp), DeferredFlags::AddReg { dst: 0, rhs: 2 });
+                assert_eq!(bank_site_flags(&st, &sp), want_add_flags, "deferred flags at StoreRun split");
+                let v = st.read_a64_reg(sp.data_reg[0]);
+                for b in 0..w {
+                    ram.write_u8(start + off + b, (v >> (8 * b)) as u8);
+                }
+                let mut tail = b_mixed_run.clone();
+                tail.entry_off += sp.guest_offset2 as usize;
+                arena.run(&tail, &mut st);
+            }
+            assert_eq!(st.exit_tag, 0, "start={start:#x}");
+            assert_eq!(ram.read_u64(start), want_rax);
+            assert_eq!(ram.read_u8(start + 8), 0x5a);
+            assert_eq!(ram.read_u32(start + 12), 0xdead_beef);
+            assert_eq!(ram.read_u32(start + 16), 0x1234_5678);
+        }
+
+        // Verify large-disp (>4096) ColdStub::Split exactness.
+        let page2 = page + 0x1000;
+        for delta in 0..16usize {
+            let base_off = page2 - 0x10 - 0x1000 + delta; // EA = page2 - 8 + delta
+            let ea_off = base_off + 0x1008;
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = 0xfeed_face_cafe_babe;
+            st.gpr[3] = ram.va(base_off);
+            ram.write_u64(ea_off, 0);
+            arena.run(&b_large_split, &mut st);
+            let should_split = (ram.va(ea_off) & 4095) > 4088;
+            if should_split {
+                assert!(st.exit_tag >= TAG_SITE_BASE);
+                let sp = b_large_split.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!((sp.kind, sp.imm), (kind::SPLIT, 0x1008));
+                assert_eq!(ram.read_u64(ea_off), 0);
+            } else {
+                assert_eq!(st.exit_tag, 0);
+                assert_eq!(ram.read_u64(ea_off), 0xfeed_face_cafe_babe);
+            }
+        }
+
+        // Verify TEST + Jcc taken flags exactness (without tbz/tbnz).
+        let mut st = init_state_with_flags(2 | CF | OF | AF | ZF | PF, &mut fb);
+        st.gpr[0] = 0x80;
+        arena.run(&b_test_b7, &mut st);
+        assert_eq!(st.exit_tag, 1);
+        assert_eq!(st.exit_rip, CODE + 4 + 0x10);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, SF);
+
+        let mut st = init_state_with_flags(2 | CF | OF | AF | ZF | SF, &mut fb);
+        st.gpr[3] = 0x100;
+        arena.run(&b_test_b8, &mut st);
+        assert_eq!(st.exit_rip, CODE + 8 + 0x10);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, PF);
+
+        let mut st = init_state_with_flags(2 | CF | OF | AF | SF, &mut fb);
+        st.gpr[0] = 0x0000; // AH bit 2 is 0 -> JE taken
+        arena.run(&b_test_je, &mut st);
+        assert_eq!(st.exit_rip, CODE + 5 + 0x10);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ZF | PF);
+
+        // Verify CMP [rbx], 0 + JE taken flags exactness (cbz + FullZero).
+        ram.write_u8(0x200, 0);
+        let mut st = init_state_with_flags(2 | CF | OF | AF | SF, &mut fb);
+        st.gpr[3] = ram.va(0x200);
+        arena.run(&b_cmp_m8_0, &mut st);
+        assert_eq!(st.exit_rip, CODE + 5 + 0x10);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ZF | PF);
+
+        // Verify idioms block (SIB+disp, ldrsw/ldrsb, shl adds, SETcc+MOVZX, MOV+NOT, fs:[0x28]).
+        ram.write_u32(0x300 + 8 + 0x10, 0xffff_fffe); // -2i32
+        ram.write_u8(0x300 + 4, 0xfe); // -2i8
+        ram.write_u64(0x400 + 0x28, 0x1357_9bdf_2468_ace0);
+        let mut st = init_state_with_flags(2, &mut fb);
+        fb[crate::execution::frame::FS_BASE as usize..crate::execution::frame::FS_BASE as usize + 8]
+            .copy_from_slice(&ram.va(0x400).to_le_bytes());
+        st.gpr[1] = 2; // rcx = 2 -> rcx*4 = 8
+        st.gpr[3] = ram.va(0x300);
+        st.gpr[6] = 0xffff_ffff_ffff_ff00; // rsi upper bits must be cleared by SETcc+MOVZX!
+        st.gpr[7] = 0x0f0f_0f0f; // edi
+        arena.run(&b_idioms, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(st.gpr[0], (-2i64 as u64).wrapping_shl(6));
+        assert_eq!(st.gpr[2], !0x0f0f_0f0fu32 as u64); // 32-bit NOT zero-extends!
+        assert_eq!(st.gpr[6], 1); // SF=1 -> sets sil; movzx esi, sil -> 1
+        assert_eq!(st.gpr[5], 0x1357_9bdf_2468_ace0); // fs:[0x28]
+
+        // Verify SETcc+MOVZX after FullTest and AddReg!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[0] = 0x8000_0000_0000_0002; // SF=1; + 1 = 0x03 (even parity -> PF=1!)
+        st.gpr[2] = 1;
+        arena.run(&b_setcc_deferred, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(st.gpr[1], 1, "sets+movzx must see SF=1 from FullTest");
+        assert_eq!(st.gpr[6], 1, "setp+movzx must see PF=1 from AddReg");
+
+        // Verify MOV+NOT clobbering deferred FullTest GPR flushes BEFORE clobbering!
+        let split_va = ram.va(page - 4);
+        let orig = 0x8000_0000_0000_0001u64;
+        let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+        st.gpr[0] = orig;
+        st.gpr[3] = 0; // not rbx -> !0
+        st.gpr[7] = split_va;
+        arena.run(&b_mov_not_clobber, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let sp = b_mov_not_clobber.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!(st.gpr[0], !0u64);
+        assert_eq!(bank_site_flags(&st, &sp), szp(orig, 8), "MOV+NOT must flush deferred FullTest before clobbering RAX");
+
+        // Verify MOV+INC preserves CF=0 from deferred FullTest (even when entry CF=1)!
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[0] = 5;
+        st.gpr[3] = 0xffff_ffff; // inc wraps to 0 (would set C if not preserving CF=0!)
+        arena.run(&b_mov_inc_cf, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(st.gpr[0], 0);
+        assert_eq!(st.gpr[1], 0, "MOV+INC must preserve CF=0 from FullTest");
     }
 
     #[test]
@@ -3681,12 +4323,20 @@ fn mov_store_run_eligibility() {
         &[0x89, 0x0c, 0x03],        // index
         &[0x64, 0x89, 0x0b],        // FS
         &[0x65, 0x89, 0x0b],        // GS
-        &[0x48, 0x89, 0x0b],        // mixed width
-        &[0xc7, 0x03, 1, 0, 0, 0],  // nonzero immediate
     ] {
         let seq = [&pair[..2], second].concat();
         let e = check_emitted_invariants(CODE, &seq, &cfg);
         assert_eq!((e.guest_insns, e.sites_len), (2, 4));
+    }
+    // Mixed width and nonzero immediate now coalesce into one StoreRun (5 sites: 2 hot + 1 cold + 2 split).
+    for second in [
+        &[0x48, 0x89, 0x4b, 0x08][..], // mixed width (4B + 8B)
+        &[0xc7, 0x43, 0x04, 1, 0, 0, 0], // nonzero immediate
+        &[0xf3, 0x0f, 0x11, 0x43, 0x04], // unaligned SSE store (movss)
+    ] {
+        let seq = [&pair[..2], second].concat();
+        let e = check_emitted_invariants(CODE, &seq, &cfg);
+        assert_eq!((e.guest_insns, e.sites_len), (2, 5));
     }
 }
 
@@ -4101,7 +4751,7 @@ fn hot_body_end_and_cold_return_invariants() {
                 "{name}: unmovable hot word at {o:#x}"
             );
         }
-        // Every cold SPLIT site preceded by a cold-to-hot return branch (`b` or `cbnz`) must target
+        // Every cold SPLIT site preceded by a cold-to-hot return branch (`b`, `cbz`, or `cbnz`) must target
         // an offset in [ENTRY_OFFSET..=h] (and == h only when exit_at_h), and round-trip cleanly through
         // `tier0_cold_returns` (rewrite to hot) -> `admitted_tier0_return` (restore for `cache::copy` / `share`).
         for s in &sites[..e.sites_len] {
@@ -4111,7 +4761,7 @@ fn hot_body_end_and_cold_return_invariants() {
                 let target = if w & 0xfc00_0000 == 0x1400_0000 {
                     let imm = ((w << 6) as i32 >> 6) as i64;
                     Some((i64::from(ret_off) + imm * 4) as u32)
-                } else if w & 0x7f00_0000 == 0x3500_0000 {
+                } else if w & 0x7e00_0000 == 0x3400_0000 {
                     let imm = (((w >> 5) & 0x7_ffff) << 13) as i32 >> 13;
                     Some((i64::from(ret_off) + i64::from(imm) * 4) as u32)
                 } else {
@@ -4432,4 +5082,93 @@ fn same_page_flag_lookahead() {
     );
     // Unused imports guard check for flag constants:
     assert_eq!(F_CF | F_PF | F_ZF | F_SF | F_OF | liveness::F_AF, F_ALL);
+}
+
+#[test]
+fn deferred_flags_encode_decode_and_algebraic_exactness() {
+    use super::flags::{AF, ARITHMETIC, DeferredFlags, PF, ZF, arithmetic, lazy, op, szp};
+
+    // 1. Round-trip encode/decode for every variant and boundary field value.
+    let samples = [
+        DeferredFlags::Live,
+        DeferredFlags::ConstPfAf { pf: false, af: false },
+        DeferredFlags::ConstPfAf { pf: true, af: false },
+        DeferredFlags::ConstPfAf { pf: false, af: true },
+        DeferredFlags::ConstPfAf { pf: true, af: true },
+        DeferredFlags::FullZero,
+        DeferredFlags::LogicReg { reg: 0 },
+        DeferredFlags::LogicReg { reg: 15 },
+        DeferredFlags::LogicPfReg,
+        DeferredFlags::AddReg { dst: 3, rhs: 14 },
+        DeferredFlags::AddImm { dst: 7, imm8: 0xff },
+        DeferredFlags::AddSelf { dst: 12 },
+        DeferredFlags::SubReg { dst: 15, rhs: 0 },
+        DeferredFlags::SubImm { dst: 4, imm8: 0x10 },
+        DeferredFlags::NegReg { dst: 9 },
+        DeferredFlags::CmpReg { lhs: 2, rhs: 11 },
+        DeferredFlags::CmpImm { lhs: 6, imm8: 0x80 },
+        DeferredFlags::CmpMemImm { imm8: 0xab },
+        DeferredFlags::CmpMemReg { rhs: 13 },
+        DeferredFlags::CmpRegMem { lhs: 5 },
+        DeferredFlags::FullTest { reg: 0, wide: false },
+        DeferredFlags::FullTest { reg: 15, wide: true },
+    ];
+    assert_eq!(DeferredFlags::Live.encode(), 0);
+    for &d in &samples {
+        let raw = d.encode();
+        assert_eq!(DeferredFlags::decode(raw), d, "round-trip failed for {d:?} ({raw:#06x})");
+    }
+
+    // 2. Exhaustive 256 x 256 byte-pair algebraic proof for all ADD/SUB/CMP/NEG/LOGIC modes!
+    let mut gpr = [0u64; 16];
+    for a in 0u8..=255 {
+        // AddSelf: a + a
+        let res_self = a.wrapping_add(a);
+        gpr[2] = u64::from(res_self) | 0xdead_beef_1234_5600;
+        let want_self = arithmetic(&lazy(op::ADD, 1, u64::from(a), u64::from(a), u64::from(res_self), false)) & (PF | AF);
+        assert_eq!(DeferredFlags::AddSelf { dst: 2 }.apply(0, &gpr, 0) & (PF | AF), want_self);
+
+        // NegReg: 0 - a
+        let res_neg = 0u8.wrapping_sub(a);
+        gpr[3] = u64::from(res_neg) | 0xfeed_face_cafe_ba00;
+        let want_neg = arithmetic(&lazy(op::SUB, 1, 0, u64::from(a), u64::from(res_neg), false)) & (PF | AF);
+        assert_eq!(DeferredFlags::NegReg { dst: 3 }.apply(0, &gpr, 0) & (PF | AF), want_neg);
+
+        // LogicReg / LogicPfReg
+        gpr[4] = u64::from(a) | 0x1111_2222_3333_4400;
+        let want_log = szp(u64::from(a), 1) & (PF | AF);
+        assert_eq!(DeferredFlags::LogicReg { reg: 4 }.apply(PF | AF, &gpr, 0) & (PF | AF), want_log);
+        assert_eq!(DeferredFlags::LogicPfReg.apply(PF | AF, &gpr, u64::from(a)) & (PF | AF), want_log);
+
+        for b in 0u8..=255 {
+            let sum = a.wrapping_add(b);
+            let diff = a.wrapping_sub(b);
+            let want_add = arithmetic(&lazy(op::ADD, 1, u64::from(a), u64::from(b), u64::from(sum), false)) & (PF | AF);
+            let want_sub = arithmetic(&lazy(op::SUB, 1, u64::from(a), u64::from(b), u64::from(diff), false)) & (PF | AF);
+
+            gpr[0] = u64::from(sum);
+            gpr[1] = u64::from(b);
+            assert_eq!(DeferredFlags::AddReg { dst: 0, rhs: 1 }.apply(0, &gpr, 0) & (PF | AF), want_add);
+            assert_eq!(DeferredFlags::AddImm { dst: 0, imm8: b }.apply(0, &gpr, 0) & (PF | AF), want_add);
+
+            gpr[0] = u64::from(diff);
+            assert_eq!(DeferredFlags::SubReg { dst: 0, rhs: 1 }.apply(0, &gpr, 0) & (PF | AF), want_sub);
+            assert_eq!(DeferredFlags::SubImm { dst: 0, imm8: b }.apply(0, &gpr, 0) & (PF | AF), want_sub);
+
+            gpr[0] = u64::from(a);
+            assert_eq!(DeferredFlags::CmpReg { lhs: 0, rhs: 1 }.apply(0, &gpr, 0) & (PF | AF), want_sub);
+            assert_eq!(DeferredFlags::CmpImm { lhs: 0, imm8: b }.apply(0, &gpr, 0) & (PF | AF), want_sub);
+            assert_eq!(DeferredFlags::CmpMemImm { imm8: b }.apply(0, &gpr, u64::from(diff)) & (PF | AF), want_sub);
+            assert_eq!(DeferredFlags::CmpMemReg { rhs: 1 }.apply(0, &gpr, u64::from(diff)) & (PF | AF), want_sub);
+            assert_eq!(DeferredFlags::CmpRegMem { lhs: 0 }.apply(0, &gpr, u64::from(diff)) & (PF | AF), want_sub);
+        }
+    }
+
+    // 3. FullZero & FullTest
+    assert_eq!(DeferredFlags::FullZero.apply(ARITHMETIC, &gpr, 0) & ARITHMETIC, ZF | PF);
+    for &v in &[0u64, 1, 3, 0x8000_0000, 0x8000_0000_0000_0000, 0xffff_ffff_0000_0000, u64::MAX] {
+        gpr[5] = v;
+        assert_eq!(DeferredFlags::FullTest { reg: 5, wide: false }.apply(ARITHMETIC, &gpr, 0) & ARITHMETIC, szp(v, 4));
+        assert_eq!(DeferredFlags::FullTest { reg: 5, wide: true }.apply(ARITHMETIC, &gpr, 0) & ARITHMETIC, szp(v, 8));
+    }
 }

@@ -69,10 +69,6 @@ pub fn pack_placed(r: &Reloc, size: u32) -> Option<Option<u32>> {
 /// Hot/cold layout: a block's words up to its first exit are copied, their branches out
 /// re-encoded, into a dense hot stream where it is entered; its whole code (`Block::code`) stays below in its segment and
 /// is what every exit, link, stop, site and resume names ([`split`]).
-/// Hot/cold: where block's hot copy ends ([`natemu_abi::execution::body_end`]: its body's end, its exit words and check
-/// stubs' first words being where it stops; `word` reads its code as admitted, `stub` says whether a word is a check stub's
-/// first) and the bytes it takes in the hot zone past its first word (which is the block before's last): the trampolines of
-/// the exits after its body, its words from its entry to that end, and an exit's trampoline right after it. (0, 0): not split.
 /// First native code offset belonging to stub site `s`: for a fexc range-check `STACK` stub
 /// (`imm > 0`), the 2-word EL0 alignment filter (`and x0, xR, #7|#3; cbz x0, resume`) immediately
 /// precedes `brk #10` at `s.native_offset`.
@@ -84,69 +80,71 @@ fn stub_entry(s: &Site) -> u64 {
         u64::from(s.native_offset)
     }
 }
+/// Hot/cold: where block's hot copy ends ([`natemu_abi::execution::body_end`]: its body's end, its exit words and check
+/// stubs' first words being where it stops; `word` reads its code as admitted, `stub` says whether a word is a check stub's
+/// first), the bitmask of exits `> h` directly targeted by a branch in `[ENTRY_OFFSET, h)`, and the bytes it takes in the
+/// hot zone past its first word (`(0, 0, 0)`: not split).
 fn split_point(
     word: impl Fn(u64) -> u32,
     links: &[LinkPoint; MAX_LINK_POINTS],
     dispatch_exit: u32,
     size: u32,
+    is_pic: bool,
     stub: impl Fn(u64) -> bool,
-) -> (u32, u64) {
+) -> (u32, u16, u64) {
     let (e, n) = natemu_abi::execution::exit_offsets(links, dispatch_exit);
     if n == 0 {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let exit = |o: u64| e[..n].contains(&(o as u32));
     // M2 task 4: the run's end a block's top test for an open x87 run branches to ([`run_tested`]) stands behind the body's
     // exits and is no site: cold, as the check stubs (it runs when x87 code jumped to SSE code, and then goes on in the
     // block's code below).
-    let run_end = natemu_abi::execution::run_test_info(&word, u64::from(size)).map(|(e, _)| e);
+    let run_info = natemu_abi::execution::run_test_info(&word, u64::from(size));
+    let run_end = run_info.map(|(e, _)| e);
     let stub = |o: u64| stub(o) || run_end == Some(o);
-    let Some(h) = natemu_abi::execution::body_end(word, u64::from(size), |o| exit(o) || stub(o)) else {
-        return (0, 0);
+    let Some(h) = natemu_abi::execution::body_end(&word, u64::from(size), |o| exit(o) || stub(o)) else {
+        return (0, 0, 0);
     };
-    if h >= u64::from(size) {
-        return (0, 0);
-    }
-    let after = e[..n].iter().filter(|&&x| u64::from(x) > h).count() as u64;
-    // +4 bytes headroom for 8-byte alignment of `hot_body + ENTRY_OFFSET` in `hot_body_for()`.
-    (h as u32, 4 * after + h + 4)
+    let Some((mask, want)) = natemu_abi::execution::plan_split(
+        word,
+        h as u32,
+        size,
+        links,
+        dispatch_exit,
+        is_pic,
+        run_info,
+    ) else {
+        return (0, 0, 0);
+    };
+    (h as u32, mask, want)
 }
-/// Hot/cold: makes the hot copy of the block `b` (its record as it will be filed: `code`, `hot`, `hot_size`, links and
-/// computed exit; its code placed and relocated), each branch going where its target is now (a word of its body or its first
-/// exit: the hot copy's; another exit: that exit's trampoline; anything else: its code), and synchronizes it. False (nothing
-/// entered: the words written are above the hot fill point) when a word has no moved form. `sites` are the block's (the
-/// record is not filed yet): its probing split stubs' returns are re-pointed at the hot copy ([`probe_returns`]).
-fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
-    b.hot_body = b.hot_body_for();
+/// Hot/cold deduplicated split: `b`'s hot body `[ENTRY_OFFSET, hot_size)` is already copied (un-moved) at
+/// `b.hot_body() + [ENTRY_OFFSET, hot_size)` and its cold tail `[hot_size, code_size)` is already placed at
+/// `b.cold_start() == b.code + b.hot_size`. Re-encodes hot-body branches in place, writes PIC prologue / alignment NOP /
+/// hot-referenced trampolines, synchronizes the hot copy, and re-points cold-to-hot returns (`RUN_END`, Tier-0 cold
+/// returns, FEX probing split stubs).
+fn split_in_place(b: &mut Block, sites: impl Iterator<Item = Site>) {
     let (code, h, body) = (u64::from(b.code), u64::from(b.hot_size), b.hot_body());
-    // (Word `h` of the body is written only by an exit's trampoline: a branch to a non-exit word there has no moved form.)
-    let (lost, exit_at_h) = (core::cell::Cell::new(false), b.trampolines().any(|(e, _)| e == code + h));
+    let run_ret = natemu_abi::execution::run_test_info(
+        |o| if o < h { word(body + o) } else { word(code + o) },
+        u64::from(b.code_size),
+    );
     let map = |t: u64| {
         if t >= code + 4 && t <= code + h {
-            lost.set(lost.get() || (t == code + h && !exit_at_h));
             return body + (t - code);
         }
         b.trampolines().find(|&(e, _)| e == t).map_or(t, |(_, at)| at)
     };
-    // (The word before `h` falling through into a word that is no exit would run what the hot zone held before: a stub's first
-    // word reached by falling through is a malformed block, so it is placed whole and its code stays as admitted.)
-    // (An empty body — no word copied, no exit at its end — has nothing to enter: placed whole as well.)
-    if !exit_at_h && (h == u64::from(natemu_abi::execution::ENTRY_OFFSET) || natemu_abi::execution::falls_through(word(code + h - 4))) {
-        return false;
-    }
     for o in (u64::from(natemu_abi::execution::ENTRY_OFFSET)..h).step_by(4) {
-        let Some(w) = natemu_abi::execution::moved_word(word(code + o), code + o, body + o, map) else {
-            return false;
-        };
+        let w = natemu_abi::execution::moved_word(word(body + o), code + o, body + o, map)
+            .expect("plan_split verified hot body is movable within one segment");
         unsafe { ((code_write_va() + body + o) as *mut u32).write_volatile(w) };
     }
-    if lost.get() {
-        return false;
-    }
-    let (e, n) = b.exits();
     let is_pic = b.flags & PIC != 0;
     let pic_pad = if is_pic { 8 } else { 0 };
-    let base = u64::from(b.hot) + 4 * e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64 + pic_pad;
+    let pre = u64::from(b.tramp_mask.count_ones());
+    let base = u64::from(b.hot) + 4 * pre + pic_pad;
     if is_pic {
         if body != base {
             unsafe { ((code_write_va() + body - 8) as *mut u32).write_volatile(natemu_abi::execution::NOP) };
@@ -158,20 +156,19 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
     }
     let mut patch = [0; MAX_LINK_POINTS];
     for (e, at) in b.trampolines() {
-        unsafe { ((code_write_va() + at) as *mut u32).write_volatile(natemu_abi::execution::trampoline_word(word(e), e, at)) };
+        unsafe {
+            ((code_write_va() + at) as *mut u32)
+                .write_volatile(natemu_abi::execution::trampoline_word(word(e), e, at));
+        }
         if let Some(k) = b.links.iter().position(|p| p.offset != 0 && code + u64::from(p.offset) == e) {
             patch[k] = at as u32;
         }
     }
     b.patch = patch;
     let from = u64::from(b.hot) + 4;
-    synchronize_code(code_write_va() + from, exec_code_va() + from, (body + h + 4 - from) as usize);
-    // M2 task 4: the run's end of a top x87 run test is cold; its return goes to the hot copy's third word, not the cold
-    // code's (whose exits no link patches: each arrival with a run open, x87 code jumping or returning to SSE code,
-    // would leave through the linker). The one word of a block's code the resident changes besides its link points
-    // ([`run_return`]: a copy restores it, the reuse check knows it).
-    if let Some((_, ret)) = natemu_abi::execution::run_test_info(|o| word(code + o), u64::from(b.code_size)) {
-        // (Only the word fexc emits there: any other stays, and the block is then no source of a copy, [`copy`].)
+    synchronize_code(code_write_va() + from, exec_code_va() + from, (b.hot_end() + 4 - from) as usize);
+    // M2 task 4: the run's end of a top x87 run test is cold; its return goes to the hot copy's third word.
+    if let Some((_, ret)) = run_ret {
         if word(code + ret) == natemu_abi::execution::run_return_word_at(ret) {
             rewrite(code + ret, branch(code + ret, body + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
         }
@@ -181,7 +178,14 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
     } else {
         probe_returns(b, sites);
     }
-    true
+}
+/// Logical code word at native offset `o` of `b` (reconstructing hot-body words from the hot copy when split).
+pub fn logical_word(b: &Block, o: u64) -> u32 {
+    b.logical_word(o, word)
+}
+/// Executable VA where generated code should resume for logical native offset `o` of `b`.
+pub fn resume_va(b: &Block, o: u64) -> u64 {
+    exec_code_va() + b.resume_offset(o)
 }
 /// Split-check plan step A: the hot copy's word for code offset `o` of split block `b` (a code-area offset): its body's
 /// copy for ENTRY_OFFSET <= o < `hot_size`, or at `hot_size` the first exit's trampoline when it stands there in place (a
@@ -256,8 +260,8 @@ pub fn admitted_adr(b: &Block, o: u64) -> Option<u32> {
     sites(b).iter().any(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == o).then(|| ())?;
     probe::adr_x0(at, admitted)
 }
-/// Target code-area offset of a cold-to-hot return branch (`b` from `ColdStub::Split` /
-/// `ColdStub::PushRun`, `cbnz` from the last store of `ColdStub::StoreRun`,
+/// Target code-area offset of a cold-to-hot return branch (`b`, `cbz`, or `cbnz` from
+/// `ColdStub::Split` / `ColdStub::PushRun` / last store of `ColdStub::StoreRun`,
 /// or `cbz x0` from a fexc range-check cold alignment filter) at `at`.
 fn tier0_return_target(w: u32, at: u64) -> Option<u64> {
     if w & 0xfc00_0000 == 0x1400_0000 {
@@ -350,17 +354,21 @@ pub fn cold_exit(b: &Block, offset: u64) -> bool {
 /// (`b` to its hot copy's third word).
 pub fn run_return(b: &Block) -> Option<(u64, u32, Option<u32>)> {
     let code = u64::from(b.code);
-    let (_, ret) = natemu_abi::execution::run_test_info(|o| word(code + o), u64::from(b.code_size))?;
+    let (_, ret) = natemu_abi::execution::run_test_info(|o| logical_word(b, o), u64::from(b.code_size))?;
     let at = code + ret;
     let hot = (b.hot_size != 0).then(|| branch(at, b.hot_body() + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
     Some((ret, natemu_abi::execution::run_return_word_at(ret), hot))
 }
 /// The native offset in `b` (its code's) of `pc`, a PC [`block_at`] found in it: in its hot copy (a trampoline stands for
-/// its exit word) or its code.
+/// its exit word), its guard stub/PIC lead (wrapping >= `code_size`), or its cold code.
 pub fn native_offset(b: &Block, pc: u64) -> u64 {
     let x = pc.wrapping_sub(exec_code_va());
     if !in_hot(b, x) {
-        return pc.wrapping_sub(block_code_va(b));
+        let cold = u64::from(b.cold_start());
+        if x < cold {
+            return x.wrapping_sub(cold);
+        }
+        return x.wrapping_sub(u64::from(b.code));
     }
     match b.trampolines().find(|&(_, t)| t == x) {
         Some((e, _)) => e - u64::from(b.code),
@@ -369,7 +377,7 @@ pub fn native_offset(b: &Block, pc: u64) -> u64 {
 }
 /// Code-area offset `x` is in `b`'s hot copy (its trampolines and body words).
 fn in_hot(b: &Block, x: u64) -> bool {
-    b.hot_size != 0 && u64::from(b.hot) + 4 <= x && x < b.hot_body() + u64::from(b.hot_size) + 4
+    b.in_hot(x)
 }
 
 /// A placed block's access sites (they follow its record), sorted by native offset (checked by the host).
@@ -2591,6 +2599,7 @@ fn sys_l2_insert(b: &Block) {
 #[derive(Clone, Copy)]
 struct StoreCodeClaim {
     start: u64,
+    cold_start: u64,
     code: u64,
     code_end: u64,
     hot: u64,
@@ -2695,8 +2704,51 @@ fn claim_sys_record_chunk() -> Option<(u64, u64)> {
     c.store_sys_rec_end = end;
     Some((start, end))
 }
-fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim> {
-    let total = size + u64::from(lead);
+fn make_claim(
+    start: u64,
+    hot: u64,
+    whole_total: u64,
+    whole_lead: u32,
+    cold_total: u64,
+    cold_lead: u32,
+    h_at: u32,
+    next_seg: area::SegFill,
+    chunk_idx: usize,
+) -> StoreCodeClaim {
+    if hot != u64::MAX {
+        let cold_start = start + u64::from(cold_lead);
+        StoreCodeClaim {
+            start,
+            cold_start,
+            code: cold_start - u64::from(h_at),
+            code_end: start + cold_total,
+            hot,
+            next_seg,
+            chunk_idx,
+        }
+    } else {
+        let cold_start = start + u64::from(whole_lead);
+        StoreCodeClaim {
+            start,
+            cold_start,
+            code: cold_start,
+            code_end: start + whole_total,
+            hot,
+            next_seg,
+            chunk_idx,
+        }
+    }
+}
+fn reserve_store_code_split(
+    whole_size: u64,
+    whole_lead: u32,
+    cold_size: u64,
+    cold_lead: u32,
+    h_at: u32,
+    want: u64,
+) -> Option<StoreCodeClaim> {
+    let whole_total = whole_size + u64::from(whole_lead);
+    let cold_total = cold_size + u64::from(cold_lead);
     let c = control();
     if c.store_code_chunk != u64::MAX {
         let idx = c.store_code_chunk as usize;
@@ -2706,16 +2758,9 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
             let mut seg = c.store_seg;
             let mut used = c.store_code_used;
             if let Some((start, hot)) =
-                seg.reserve(&mut used, c.store_code_end, 0, total, want)
+                seg.reserve_split(&mut used, c.store_code_end, 0, whole_total, cold_total, want)
             {
-                return Some(StoreCodeClaim {
-                    start,
-                    code: start + u64::from(lead),
-                    code_end: start + total,
-                    hot,
-                    next_seg: seg,
-                    chunk_idx: idx,
-                });
+                return Some(make_claim(start, hot, whole_total, whole_lead, cold_total, cold_lead, h_at, seg, idx));
             }
         }
     }
@@ -2730,20 +2775,16 @@ fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim>
     let c = control();
     let mut seg = c.store_seg;
     let mut used = c.store_code_used;
-    let Some((start, hot)) = seg.reserve(&mut used, end, 0, total, want)
+    let Some((start, hot)) = seg.reserve_split(&mut used, end, 0, whole_total, cold_total, want)
     else {
         c.full[0] += 1;
         c.reset_cause = 1;
         return None;
     };
-    Some(StoreCodeClaim {
-        start,
-        code: start + u64::from(lead),
-        code_end: start + total,
-        hot,
-        next_seg: seg,
-        chunk_idx: idx,
-    })
+    Some(make_claim(start, hot, whole_total, whole_lead, cold_total, cold_lead, h_at, seg, idx))
+}
+fn reserve_store_code(size: u64, lead: u32, want: u64) -> Option<StoreCodeClaim> {
+    reserve_store_code_split(size, lead, size, lead, 0, want)
 }
 pub(crate) fn fits_empty_store_code(size: u64, lead: u32, rec_need: u64) -> bool {
     let h = unsafe { &*store_header() };
@@ -2981,13 +3022,12 @@ pub fn place(
         false
     };
     // Stage 2 (B4): skip hot/cold split on `REGION` (`hot_size = 0`).
-    let (h_at, want) = if is_region {
-        (0, 0)
+    let (h_at, tramp_mask, want) = if is_region {
+        (0, 0, 0)
     } else {
-        let (ha, w) = split_point(staged, &links, dispatch_exit as u32, size, |o| {
+        split_point(staged, &links, dispatch_exit as u32, size, direct_pic, |o| {
             staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(s) == o)
-        });
-        (ha, if direct_pic && ha != 0 { w + 8 } else { w })
+        })
     };
     // Frame-keyed plan 8.2: a guarded block's stub before its code (separate `guard_flags` from `lead != 0` because
     // an unguarded `PIC` block still carries `PIC_LEAD = 16`).
@@ -3004,6 +3044,8 @@ pub fn place(
         let (l, gf) = guard_lead(h.guest_rip, h.guest_bytes, is_region, context, source_gpa, walked);
         (gf, l)
     };
+    let cold_lead = if guard_flags != 0 { GUARD_LEAD } else { 0 };
+    let cold_size = if h_at != 0 { size - h_at } else { size };
     let stops_bytes = size_of::<RegionStop>() * stops_count;
     let relocs_bytes = 4 * count as usize;
     let extra = stops_bytes + relocs_bytes;
@@ -3013,7 +3055,7 @@ pub fn place(
     if !fits_empty_store_code(u64::from(size), lead, rec_need) {
         return PlaceOutcome::TooBig;
     }
-    let Some(claim) = reserve_store_code(u64::from(size), lead, want) else {
+    let Some(claim) = reserve_store_code_split(u64::from(size), lead, u64::from(cold_size), cold_lead, h_at, want) else {
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
@@ -3023,7 +3065,8 @@ pub fn place(
         region_stops: if is_region { h.stops_count as u16 } else { 0 },
         stamp: 0,
         adopters: 0,
-        _pad_adopters: 0,
+        tramp_mask: 0,
+        _pad_tramp: [0; 6],
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -3056,49 +3099,122 @@ pub fn place(
     };
     let (id, rec_end, hot_end) = unsafe {
         let write_base = code_write_va();
-        // Copied above the fill point first: nothing refers to it until the record is filed.
-        copy_record(
-            (write_base + code) as *mut u8,
-            object.add(h.code_offset as usize),
-            size as usize,
-        );
-        if direct_pic {
-            let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size as usize);
-            if pic::rewrite(at, &packed_buf[..count as usize], &mut links, h.guest_rip, false).is_err() {
-                counted(count::UNPROVED);
-                return PlaceOutcome::Stale;
-            }
-            ((write_base + code - 16) as *mut [u32; 4]).write_volatile([0, 0, 0, pic::AND_PAGE]);
-            relocate(code, dispatch_exit, dispatcher_for(context));
-            let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
-            if !pic::proved(
-                |o| staged(o as u64),
-                rewritten,
-                size as usize,
-                &packed_buf[..count as usize],
-                &links,
-                h.guest_rip,
-                dispatch_exit as u32,
-                false,
-            ) {
-                counted(count::UNPROVED);
-                return PlaceOutcome::Stale;
-            }
-            record.links = links;
-            point_probes(code, staged_sites.iter().copied(), context);
-        } else {
-            relocate(code, dispatch_exit, dispatcher_for(context));
-            point_probes(code, staged_sites.iter().copied(), context);
-        }
         if hot != u64::MAX {
-            (record.hot, record.hot_size) = (hot as u32, h_at);
-            if !split(&mut record, staged_sites.iter().copied()) {
-                (record.hot, record.hot_size, record.hot_body, record.patch) =
-                    (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+            (record.hot, record.hot_size, record.tramp_mask) = (hot as u32, h_at, tramp_mask);
+            record.hot_body = record.hot_body_for();
+            let body = record.hot_body();
+            let entry = natemu_abi::execution::ENTRY_OFFSET as usize;
+            let h_usize = h_at as usize;
+            copy_record(
+                (write_base + body + entry as u64) as *mut u8,
+                object.add(h.code_offset as usize + entry),
+                h_usize - entry,
+            );
+            copy_record(
+                (write_base + claim.cold_start) as *mut u8,
+                object.add(h.code_offset as usize + h_usize),
+                size as usize - h_usize,
+            );
+            if direct_pic {
+                let word0 = core::cell::Cell::new(staged(0));
+                let read_w = |o: usize| -> u32 {
+                    if o == 0 {
+                        word0.get()
+                    } else if o < h_usize {
+                        ((write_base + body + o as u64) as *const u32).read_volatile()
+                    } else {
+                        ((write_base + code + o as u64) as *const u32).read_volatile()
+                    }
+                };
+                if pic::rewrite_words(
+                    size as usize,
+                    read_w,
+                    |o, w| {
+                        if o == 0 {
+                            word0.set(w);
+                            ((write_base + body) as *mut u32).write_volatile(w);
+                        } else if o < h_usize {
+                            ((write_base + body + o as u64) as *mut u32).write_volatile(w);
+                        } else {
+                            ((write_base + code + o as u64) as *mut u32).write_volatile(w);
+                        }
+                    },
+                    &packed_buf[..count as usize],
+                    &mut links,
+                    h.guest_rip,
+                    false,
+                )
+                .is_err()
+                {
+                    counted(count::UNPROVED);
+                    return PlaceOutcome::Stale;
+                }
+                relocate(code, dispatch_exit, dispatcher_for(context));
+                let rewritten = |o: usize| -> u32 {
+                    if o == 0 {
+                        word0.get()
+                    } else if o < h_usize {
+                        ((write_base + body + o as u64) as *const u32).read_volatile()
+                    } else {
+                        ((write_base + code + o as u64) as *const u32).read_volatile()
+                    }
+                };
+                if !pic::proved(
+                    |o| staged(o as u64),
+                    rewritten,
+                    size as usize,
+                    &packed_buf[..count as usize],
+                    &links,
+                    h.guest_rip,
+                    dispatch_exit as u32,
+                    false,
+                ) {
+                    counted(count::UNPROVED);
+                    return PlaceOutcome::Stale;
+                }
+                record.links = links;
+            } else {
+                relocate(code, dispatch_exit, dispatcher_for(context));
             }
+            point_probes(code, staged_sites.iter().copied(), context);
+            split_in_place(&mut record, staged_sites.iter().copied());
+        } else {
+            // Unsplit placement: copied above the fill point first, nothing refers to it until filed.
+            copy_record(
+                (write_base + code) as *mut u8,
+                object.add(h.code_offset as usize),
+                size as usize,
+            );
+            if direct_pic {
+                let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size as usize);
+                if pic::rewrite(at, &packed_buf[..count as usize], &mut links, h.guest_rip, false).is_err() {
+                    counted(count::UNPROVED);
+                    return PlaceOutcome::Stale;
+                }
+                ((write_base + code - 16) as *mut [u32; 4]).write_volatile([0, 0, 0, pic::AND_PAGE]);
+                relocate(code, dispatch_exit, dispatcher_for(context));
+                let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
+                if !pic::proved(
+                    |o| staged(o as u64),
+                    rewritten,
+                    size as usize,
+                    &packed_buf[..count as usize],
+                    &links,
+                    h.guest_rip,
+                    dispatch_exit as u32,
+                    false,
+                ) {
+                    counted(count::UNPROVED);
+                    return PlaceOutcome::Stale;
+                }
+                record.links = links;
+            } else {
+                relocate(code, dispatch_exit, dispatcher_for(context));
+            }
+            point_probes(code, staged_sites.iter().copied(), context);
         }
         write_guard(&record);
-        synchronize_code(write_base + start, exec_code_va() + start, (size + lead) as usize);
+        synchronize_code(write_base + start, exec_code_va() + start, (claim.code_end - start) as usize);
         let tail_bytes = size_of::<Site>() * h.sites_count as usize;
         let Some((id, rec_end)) = file_unready_code(
             record,
@@ -3125,7 +3241,7 @@ pub fn place(
                 table.add(i).write(r);
             }
         }
-        let hot_end = (placed.hot_size != 0).then(|| placed.hot_body() + u64::from(placed.hot_size));
+        let hot_end = (placed.hot_size != 0).then(|| placed.hot_end());
         (id, rec_end, hot_end)
     };
     publish_and_prelink(id, placed_epoch, missed, StoreCommit::Code { claim, hot_end, rec_end }, host)
@@ -3177,19 +3293,27 @@ pub fn place_tier0(
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
     links[..links_slice.len()].copy_from_slice(links_slice);
     let is_pic = emitted.pic;
-    let (h_at, want) = if emitted.hot_body_end >= natemu_abi::execution::ENTRY_OFFSET
+    let (h_at, tramp_mask, want) = if emitted.hot_body_end >= natemu_abi::execution::ENTRY_OFFSET
         && emitted.hot_body_end < size
     {
-        let (e, n) = natemu_abi::execution::exit_offsets(&links, emitted.dispatch_exit);
-        if n > 0 {
-            let after = e[..n].iter().filter(|&&x| x > emitted.hot_body_end).count() as u64;
-            let pic_pad = if is_pic { 8 } else { 0 };
-            (emitted.hot_body_end, 4 * after + pic_pad + u64::from(emitted.hot_body_end) + 4)
-        } else {
-            (0, 0)
+        let src = |o: u64| {
+            let i = o as usize;
+            u32::from_le_bytes([code_bytes[i], code_bytes[i + 1], code_bytes[i + 2], code_bytes[i + 3]])
+        };
+        match natemu_abi::execution::plan_split(
+            src,
+            emitted.hot_body_end,
+            size,
+            &links,
+            emitted.dispatch_exit,
+            is_pic,
+            None,
+        ) {
+            Some((mask, w)) => (emitted.hot_body_end, mask, w),
+            None => (0, 0, 0),
         }
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
     // Separate `guard_flags` from `lead != 0` because an unguarded `PIC` block still carries `PIC_LEAD = 16`.
     let (guard_flags, lead) = if is_pic {
@@ -3205,6 +3329,8 @@ pub fn place_tier0(
         let (l, gf) = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
         (gf, l)
     };
+    let cold_lead = if guard_flags != 0 { GUARD_LEAD } else { 0 };
+    let cold_size = if h_at != 0 { size - h_at } else { size };
     let relocatable = !is_pic && emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
     let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
     let sites_bytes = core::mem::size_of_val(sites_slice);
@@ -3213,7 +3339,14 @@ pub fn place_tier0(
     if !fits_empty_store_code(u64::from(size), lead, rec_need) {
         return PlaceOutcome::TooBig;
     }
-    let Some(claim) = reserve_store_code(u64::from(size), lead, want) else {
+    let Some(claim) = reserve_store_code_split(
+        u64::from(size),
+        lead,
+        u64::from(cold_size),
+        cold_lead,
+        h_at,
+        want,
+    ) else {
         return PlaceOutcome::Full;
     };
     let mut record = Block {
@@ -3221,7 +3354,8 @@ pub fn place_tier0(
         span_lo: 0, region_stops: 0,
         stamp: 0,
         adopters: 0,
-        _pad_adopters: 0,
+        tramp_mask: 0,
+        _pad_tramp: [0; 6],
         rip,
         context,
         source_gpa,
@@ -3252,35 +3386,51 @@ pub fn place_tier0(
             if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
         ],
     };
-    unsafe {
-        if is_pic {
-            ((code_write_va() + claim.code - 16) as *mut [u32; 4]).write_volatile([
-                0,
-                0,
-                0,
-                pic::AND_PAGE,
-            ]);
+    let t_ic0 = if claim.hot != u64::MAX {
+        (record.hot, record.hot_size, record.tramp_mask) = (claim.hot as u32, h_at, tramp_mask);
+        record.hot_body = record.hot_body_for();
+        let entry = natemu_abi::execution::ENTRY_OFFSET as usize;
+        let h_usize = h_at as usize;
+        unsafe {
+            copy_record(
+                (code_write_va() + record.hot_body() + entry as u64) as *mut u8,
+                code_bytes.as_ptr().add(entry),
+                h_usize - entry,
+            );
+            copy_record(
+                (code_write_va() + claim.cold_start) as *mut u8,
+                code_bytes.as_ptr().add(h_usize),
+                size as usize - h_usize,
+            );
         }
-        copy_record(
-            (code_write_va() + claim.code) as *mut u8,
-            code_bytes.as_ptr(),
-            size as usize,
-        );
-    }
-    relocate(claim.code, u64::from(emitted.dispatch_exit), dispatcher_for(context));
-    let t_ic0 = tier0_tick();
-    if claim.hot != u64::MAX {
-        (record.hot, record.hot_size) = (claim.hot as u32, h_at);
-        if !split(&mut record, sites_slice.iter().copied()) {
-            (record.hot, record.hot_size, record.hot_body, record.patch) =
-                (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+        relocate(claim.code, u64::from(emitted.dispatch_exit), dispatcher_for(context));
+        let t = tier0_tick();
+        split_in_place(&mut record, sites_slice.iter().copied());
+        t
+    } else {
+        unsafe {
+            if is_pic {
+                ((code_write_va() + claim.code - 16) as *mut [u32; 4]).write_volatile([
+                    0,
+                    0,
+                    0,
+                    pic::AND_PAGE,
+                ]);
+            }
+            copy_record(
+                (code_write_va() + claim.code) as *mut u8,
+                code_bytes.as_ptr(),
+                size as usize,
+            );
         }
-    }
+        relocate(claim.code, u64::from(emitted.dispatch_exit), dispatcher_for(context));
+        tier0_tick()
+    };
     write_guard(&record);
     synchronize_code(
         code_write_va() + claim.start,
         exec_code_va() + claim.start,
-        (size + lead) as usize,
+        (claim.code_end - claim.start) as usize,
     );
     *icache_ticks = tier0_tick().wrapping_sub(t_ic0);
     let Some((id, rec_end)) = (unsafe {
@@ -3301,7 +3451,7 @@ pub fn place_tier0(
     }
     let hot_end = {
         let placed = block_by_id(id);
-        (placed.hot_size != 0).then(|| placed.hot_body() + u64::from(placed.hot_size))
+        (placed.hot_size != 0).then(|| placed.hot_end())
     };
     let t_pub0 = tier0_tick();
     let out = publish_and_prelink(
@@ -3409,27 +3559,39 @@ pub fn share(
             admitted[2 * k] = (u64::from(p.offset), p.word);
             admitted[2 * k + 1] = (svc_slot(t, p), pic::SVC_LINK);
         }
-        let probe_branch = |o: u64| probe_branch(from + o);
+        let probe_branch = |o: u64| o >= u64::from(t.hot_size) && probe_branch(from + o);
         let original = |o: usize| {
-            if probe_branch(o as u64) {
+            let o64 = o as u64;
+            if t.hot_size != 0 && o64 < u64::from(t.hot_size) {
+                return logical_word(t, o64);
+            }
+            if probe_branch(o64) {
                 return natemu_abi::execution::DISPATCH_PLACEHOLDER;
             }
-            if let Some(w) = admitted_adr(t, o as u64) {
+            if let Some(w) = admitted_adr(t, o64) {
                 return w;
             }
-            if let Some(w) = admitted_tier0_return(t, o as u64) {
+            if let Some(w) = admitted_tier0_return(t, o64) {
                 return w;
             }
             admitted
                 .iter()
-                .find(|&&(at, _)| at == o as u64)
-                .map_or_else(|| word(from + o as u64), |&(_, w)| w)
+                .find(|&&(at, _)| at == o64)
+                .map_or_else(|| word(from + o64), |&(_, w)| w)
         };
         let mut links = t.links;
         unsafe {
             let write_base = code_write_va();
             let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size);
-            copy_record(at.as_mut_ptr(), (write_base + from) as *const u8, size);
+            if t.hot_size != 0 {
+                let h = t.hot_size as usize;
+                for o in (0..h).step_by(4) {
+                    at[o..o + 4].copy_from_slice(&logical_word(t, o as u64).to_le_bytes());
+                }
+                copy_record(at.as_mut_ptr().add(h), (write_base + u64::from(t.cold_start())) as *const u8, size - h);
+            } else {
+                copy_record(at.as_mut_ptr(), (write_base + from) as *const u8, size);
+            }
             for &(o, w) in admitted.iter().filter(|(o, _)| *o != u64::MAX) {
                 at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -3514,6 +3676,8 @@ pub fn share(
                     state: area::BLOCK_UNREADY,
                     stamp: 0,
                     adopters: 0,
+                    tramp_mask: 0,
+                    _pad_tramp: [0; 6],
                     page_generations: [
                         gens[0],
                         if t.source_gpa[1] == u64::MAX { 0 } else { gens[1] },
@@ -3616,6 +3780,8 @@ pub fn virtual_instance(t: &Block, rip: u64, source_gpa: [u64; 2], _walked: u32)
         hot_body: 0,
         patch: [0; MAX_LINK_POINTS],
         state: area::BLOCK_READY,
+        tramp_mask: 0,
+        _pad_tramp: [0; 6],
         ..*t
     }
 }
@@ -3972,7 +4138,7 @@ pub fn guard_missed(x1: u64) -> Option<&'static Block> {
     if is_dead(b) {
         c.unified.guard_miss_dead += 1;
         // U6: remembered until the miss finds the page's live block ([`ctlb_fill`], [`forward`]).
-        c.guard_dead_stub = u64::from(b.code) - u64::from(b.guard_lead());
+        c.guard_dead_stub = b.guard_entry_at(0);
         return None;
     }
     Some(b)
@@ -3988,7 +4154,7 @@ pub fn dead_stub_is_pic() -> bool {
         return false;
     };
     dead.flags & (GUARDED | TAIL_FLAG | PIC) == GUARDED | PIC
-        && stub == u64::from(dead.code).wrapping_sub(u64::from(dead.guard_lead()))
+        && stub == dead.guard_entry_at(0)
         && state_acquire(dead) & BLOCK_READY != 0
         && !gens_live(dead)
 }
@@ -4131,7 +4297,7 @@ pub fn check_live_stub(b: &Block) {
     let Some((m, shift)) = code_page(gpa0) else {
         return;
     };
-    let stub = u64::from(code_blk.code).wrapping_sub(u64::from(code_blk.guard_lead()));
+    let stub = code_blk.guard_entry_at(0);
     let state_atom = unsafe { AtomicU32::from_ptr(&raw mut (*block_ptr_by_id(id_of(code_blk))).state) };
     if state_atom.fetch_or(BLOCK_GUARD_CHECKED, SeqCst) & BLOCK_GUARD_CHECKED != 0 {
         return;
@@ -4335,7 +4501,7 @@ fn write_guard(b: &Block) {
         return;
     }
     // (U6: a position-independent translation's stub is [`area::guard_words_pic`]'s, before its own lead.)
-    let at = u64::from(b.code) - u64::from(b.guard_lead());
+    let at = b.guard_entry_at(0);
     let words = b.guard_stub(control().guest_state_va);
     let base = code_write_va();
     for (k, w) in words.into_iter().enumerate() {
@@ -4413,6 +4579,9 @@ fn l1_filter_clear_all() {
 /// for every link point, `svc #LINK` after the move): what its static proof reads ([`pic::proved`]) while links patch it.
 pub fn unlinked_word(t: &Block, o: usize) -> u32 {
     let o = o as u64;
+    if t.hot_size != 0 && o < u64::from(t.hot_size) {
+        return logical_word(t, o);
+    }
     for p in t.links.iter().filter(|p| p.offset != 0) {
         if o == u64::from(p.offset) {
             return p.word;
@@ -4598,22 +4767,37 @@ pub fn copy(
         return Err(natemu_abi::execution::refusal::PLACE);
     }
     let is_region = b.flags & REGION != 0;
-    let (h_at, want) = if is_region {
-        (0, 0)
+    let (h_at, tramp_mask, want) = if is_region {
+        (0, 0, 0)
     } else if b.flags & TIER0 != 0 {
         if b.hot_size != 0 {
-            let (e, n) = natemu_abi::execution::exit_offsets(&b.links, b.dispatch_exit);
-            let after = e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64;
-            (b.hot_size, 4 * after + u64::from(b.hot_size) + 4)
+            match natemu_abi::execution::plan_split(
+                |o| logical_word(b, o),
+                b.hot_size,
+                b.code_size,
+                &b.links,
+                b.dispatch_exit,
+                false,
+                None,
+            ) {
+                Some((mask, w)) => (b.hot_size, mask, w),
+                None => (0, 0, 0),
+            }
         } else {
-            (0, 0)
+            (0, 0, 0)
         }
     } else {
-        split_point(|o| word(u64::from(b.code) + o), &b.links, b.dispatch_exit, b.code_size, |o| {
-            sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(s) == o)
-        })
+        split_point(
+            |o| logical_word(b, o),
+            &b.links,
+            b.dispatch_exit,
+            b.code_size,
+            false,
+            |o| sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(s) == o),
+        )
     };
     let (lead, guard_flags) = guard_lead(rip, b.guest_bytes, is_region, b.context, source_gpa, walked);
+    let cold_size = if h_at != 0 { b.code_size - h_at } else { b.code_size };
     let stops_bytes = if is_region {
         size_of::<RegionStop>() * b.region_stops as usize
     } else {
@@ -4624,7 +4808,7 @@ pub fn copy(
     if !fits_empty_store_code(u64::from(b.code_size), lead, rec_need) {
         return Ok(PlaceOutcome::TooBig);
     }
-    let Some(claim) = reserve_store_code(u64::from(b.code_size), lead, want) else {
+    let Some(claim) = reserve_store_code_split(u64::from(b.code_size), lead, u64::from(cold_size), lead, h_at, want) else {
         return Ok(PlaceOutcome::Full);
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
@@ -4632,44 +4816,6 @@ pub fn copy(
     let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE | TIER0 | REGION))
         | if state_acquire(b) & BLOCK_UNSHAREABLE != 0 { UNSHAREABLE } else { 0 }
         | guard_flags;
-    unsafe {
-        let write_base = code_write_va();
-        copy_record(
-            (write_base + code) as *mut u8,
-            (write_base + u64::from(b.code)) as *const u8,
-            b.code_size as usize,
-        );
-        let at = core::slice::from_raw_parts_mut(
-            (write_base + code) as *mut u8,
-            b.code_size as usize,
-        );
-        for p in b.links.iter().filter(|p| p.offset != 0) {
-            let o = svc_slot(b, p) as usize;
-            at[o..o + 4].copy_from_slice(&pic::SVC_LINK.to_le_bytes());
-        }
-        if let Some((o, admitted, _)) = run {
-            at[o as usize..o as usize + 4].copy_from_slice(&admitted.to_le_bytes());
-        }
-        for o in sites(b)
-            .iter()
-            .filter(|s| tier0_cold_return_site(s))
-            .map(|s| u64::from(s.native_offset))
-        {
-            if let Some(w) = admitted_adr(b, o) {
-                at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            if o >= 4
-                && let Some(w) = admitted_tier0_return(b, o - 4)
-            {
-                let p = (o - 4) as usize;
-                at[p..p + 4].copy_from_slice(&w.to_le_bytes());
-            }
-        }
-        let bits32 = natemu_abi::execution::context_bits32(b.context);
-        natemu_abi::execution::relocate_code_span(at, relocs(b), &mut links, b.rip, rip, b.guest_bytes, b.span_lo, is_region, bits32)?;
-        relocate(code, u64::from(b.dispatch_exit), dispatcher_for(b.context));
-        point_probes(code, sites(b).iter().copied(), b.context);
-    }
     let mut record = Block {
         rip,
         source_gpa,
@@ -4685,34 +4831,158 @@ pub fn copy(
         state: area::BLOCK_UNREADY,
         stamp: 0,
         adopters: 0,
+        tramp_mask: 0,
+        _pad_tramp: [0; 6],
         page_generations: [
             fetch_gen[0],
             if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
         ],
         ..*b
     };
-    if hot != u64::MAX {
-        (record.hot, record.hot_size) = (hot as u32, h_at);
-        if !split(&mut record, sites(b).iter().copied()) {
-            (record.hot, record.hot_size, record.hot_body, record.patch) =
-                (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+    unsafe {
+        let write_base = code_write_va();
+        let bits32 = natemu_abi::execution::context_bits32(b.context);
+        let size_usize = b.code_size as usize;
+        if hot != u64::MAX {
+            (record.hot, record.hot_size, record.tramp_mask) = (hot as u32, h_at, tramp_mask);
+            record.hot_body = record.hot_body_for();
+            let body = record.hot_body();
+            let h_usize = h_at as usize;
+            let entry = natemu_abi::execution::ENTRY_OFFSET as usize;
+            let word0 = core::cell::Cell::new(logical_word(b, 0));
+            for o in (entry..h_usize).step_by(4) {
+                ((write_base + body + o as u64) as *mut u32).write_volatile(logical_word(b, o as u64));
+            }
+            let src_cold = b.hot_size as usize;
+            if h_usize >= src_cold {
+                copy_record(
+                    (write_base + claim.cold_start) as *mut u8,
+                    (write_base + u64::from(b.code) + h_usize as u64) as *const u8,
+                    size_usize - h_usize,
+                );
+            } else {
+                for o in (h_usize..src_cold).step_by(4) {
+                    ((write_base + code + o as u64) as *mut u32).write_volatile(logical_word(b, o as u64));
+                }
+                copy_record(
+                    (write_base + code + src_cold as u64) as *mut u8,
+                    (write_base + u64::from(b.cold_start())) as *const u8,
+                    size_usize - src_cold,
+                );
+            }
+            for p in b.links.iter().filter(|p| p.offset != 0) {
+                let o = svc_slot(b, p);
+                ((write_base + code + o) as *mut u32).write_volatile(pic::SVC_LINK);
+            }
+            if let Some((o, admitted, _)) = run {
+                ((write_base + code + o) as *mut u32).write_volatile(admitted);
+            }
+            for o in sites(b)
+                .iter()
+                .filter(|s| tier0_cold_return_site(s))
+                .map(|s| u64::from(s.native_offset))
+            {
+                if let Some(w) = admitted_adr(b, o) {
+                    ((write_base + code + o) as *mut u32).write_volatile(w);
+                }
+                if o >= 4
+                    && let Some(w) = admitted_tier0_return(b, o - 4)
+                {
+                    ((write_base + code + o - 4) as *mut u32).write_volatile(w);
+                }
+            }
+            natemu_abi::execution::relocate_code_span_words(
+                size_usize,
+                |o| {
+                    if o == 0 {
+                        word0.get()
+                    } else if o < h_usize {
+                        ((write_base + body + o as u64) as *const u32).read_volatile()
+                    } else {
+                        ((write_base + code + o as u64) as *const u32).read_volatile()
+                    }
+                },
+                |o, w| {
+                    if o == 0 {
+                        word0.set(w);
+                    } else if o < h_usize {
+                        ((write_base + body + o as u64) as *mut u32).write_volatile(w);
+                    } else {
+                        ((write_base + code + o as u64) as *mut u32).write_volatile(w);
+                    }
+                },
+                relocs(b),
+                &mut links,
+                b.rip,
+                rip,
+                b.guest_bytes,
+                b.span_lo,
+                is_region,
+                bits32,
+            )?;
+            record.links = links;
+            relocate(code, u64::from(b.dispatch_exit), dispatcher_for(b.context));
+            point_probes(code, sites(b).iter().copied(), b.context);
+            split_in_place(&mut record, sites(b).iter().copied());
+        } else {
+            let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size_usize);
+            if b.hot_size != 0 {
+                let h = b.hot_size as usize;
+                for o in (0..h).step_by(4) {
+                    at[o..o + 4].copy_from_slice(&logical_word(b, o as u64).to_le_bytes());
+                }
+                copy_record(
+                    at.as_mut_ptr().add(h),
+                    (write_base + u64::from(b.cold_start())) as *const u8,
+                    size_usize - h,
+                );
+            } else {
+                copy_record(
+                    at.as_mut_ptr(),
+                    (write_base + u64::from(b.code)) as *const u8,
+                    size_usize,
+                );
+            }
+            for p in b.links.iter().filter(|p| p.offset != 0) {
+                let o = svc_slot(b, p) as usize;
+                at[o..o + 4].copy_from_slice(&pic::SVC_LINK.to_le_bytes());
+            }
+            if let Some((o, admitted, _)) = run {
+                at[o as usize..o as usize + 4].copy_from_slice(&admitted.to_le_bytes());
+            }
+            for o in sites(b)
+                .iter()
+                .filter(|s| tier0_cold_return_site(s))
+                .map(|s| u64::from(s.native_offset))
+            {
+                if let Some(w) = admitted_adr(b, o) {
+                    at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                if o >= 4
+                    && let Some(w) = admitted_tier0_return(b, o - 4)
+                {
+                    let p = (o - 4) as usize;
+                    at[p..p + 4].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            natemu_abi::execution::relocate_code_span(at, relocs(b), &mut links, b.rip, rip, b.guest_bytes, b.span_lo, is_region, bits32)?;
+            record.links = links;
+            relocate(code, u64::from(b.dispatch_exit), dispatcher_for(b.context));
+            point_probes(code, sites(b).iter().copied(), b.context);
         }
     }
+    write_guard(&record);
     synchronize_code(
-        code_write_va() + code,
-        exec_code_va() + code,
-        b.code_size as usize,
+        code_write_va() + start,
+        exec_code_va() + start,
+        (claim.code_end - start) as usize,
     );
-    if lead != 0 {
-        write_guard(&record);
-        synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
-    }
     let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, sites(b).as_ptr().cast(), tail, 0) }) else {
         return Ok(PlaceOutcome::Full);
     };
     let placed_hot_end = {
         let p = block_by_id(new_id);
-        (p.hot_size != 0).then(|| p.hot_body() + u64::from(p.hot_size))
+        (p.hot_size != 0).then(|| p.hot_end())
     };
     let out = publish_and_prelink(
         new_id,
@@ -4746,20 +5016,22 @@ pub fn copy_pooled(
         e.code.len()
     };
     let code_size = len as u64;
-    let (h_at, want) = split_point(
+    let (h_at, tramp_mask, want) = split_point(
         |o| e.code.get(o as usize..o as usize + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
         &e.links,
         e.dispatch_exit,
         len as u32,
+        false,
         |o| (0..e.sites_count()).any(|i| { let s = e.site(i); natemu_abi::code_object::kind::is_stub_kind(s.kind) && stub_entry(&s) == o }),
     );
     let (lead, guard_flags) = guard_lead(rip, e.guest_bytes, false, context, source_gpa, walked);
+    let cold_size = if h_at != 0 { code_size - u64::from(h_at) } else { code_size };
     let tables = e.tables();
     let rec_need = (size_of::<Block>() + tables.len()) as u64;
     if !fits_empty_store_code(code_size, lead, rec_need) {
         return Ok(PlaceOutcome::TooBig);
     }
-    let Some(claim) = reserve_store_code(code_size, lead, want) else {
+    let Some(claim) = reserve_store_code_split(code_size, lead, cold_size, lead, h_at, want) else {
         return Ok(PlaceOutcome::Full);
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
@@ -4779,20 +5051,7 @@ pub fn copy_pooled(
         | (count as u32) << RELOCS_SHIFT
         | if e.sti_first { STI_FIRST } else { 0 }
         | guard_flags;
-    unsafe {
-        let write_base = code_write_va();
-        copy_record(
-            (write_base + code) as *mut u8,
-            e.code.as_ptr(),
-            len,
-        );
-        let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, len);
-        let bits32 = natemu_abi::execution::context_bits32(context);
-        natemu_abi::execution::relocate_code_mode(at, &relocs[..count], &mut links, e.rip, rip, e.guest_bytes, bits32)?;
-        relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
-        point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
-    }
-    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, tramp_mask: 0, _pad_tramp: [0; 6],
         rip,
         context,
         source_gpa,
@@ -4816,24 +5075,84 @@ pub fn copy_pooled(
             if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
         ],
     };
-    if hot != u64::MAX {
-        (record.hot, record.hot_size) = (hot as u32, h_at);
-        if !split(&mut record, (0..e.sites_count()).map(|i| e.site(i))) {
-            (record.hot, record.hot_size, record.hot_body, record.patch) =
-                (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+    unsafe {
+        let write_base = code_write_va();
+        let bits32 = natemu_abi::execution::context_bits32(context);
+        if hot != u64::MAX {
+            (record.hot, record.hot_size, record.tramp_mask) = (hot as u32, h_at, tramp_mask);
+            record.hot_body = record.hot_body_for();
+            let body = record.hot_body();
+            let h_usize = h_at as usize;
+            let entry = natemu_abi::execution::ENTRY_OFFSET as usize;
+            let word0 = core::cell::Cell::new(u32::from_le_bytes([e.code[0], e.code[1], e.code[2], e.code[3]]));
+            copy_record(
+                (write_base + body + entry as u64) as *mut u8,
+                e.code.as_ptr().add(entry),
+                h_usize - entry,
+            );
+            copy_record(
+                (write_base + claim.cold_start) as *mut u8,
+                e.code.as_ptr().add(h_usize),
+                len - h_usize,
+            );
+            natemu_abi::execution::relocate_code_span_words(
+                len,
+                |o| {
+                    if o == 0 {
+                        word0.get()
+                    } else if o < h_usize {
+                        ((write_base + body + o as u64) as *const u32).read_volatile()
+                    } else {
+                        ((write_base + code + o as u64) as *const u32).read_volatile()
+                    }
+                },
+                |o, w| {
+                    if o == 0 {
+                        word0.set(w);
+                    } else if o < h_usize {
+                        ((write_base + body + o as u64) as *mut u32).write_volatile(w);
+                    } else {
+                        ((write_base + code + o as u64) as *mut u32).write_volatile(w);
+                    }
+                },
+                &relocs[..count],
+                &mut links,
+                e.rip,
+                rip,
+                e.guest_bytes,
+                0,
+                false,
+                bits32,
+            )?;
+            record.links = links;
+            relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
+            point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
+            split_in_place(&mut record, (0..e.sites_count()).map(|i| e.site(i)));
+        } else {
+            copy_record(
+                (write_base + code) as *mut u8,
+                e.code.as_ptr(),
+                len,
+            );
+            let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, len);
+            natemu_abi::execution::relocate_code_mode(at, &relocs[..count], &mut links, e.rip, rip, e.guest_bytes, bits32)?;
+            record.links = links;
+            relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
+            point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
         }
     }
-    synchronize_code(code_write_va() + code, exec_code_va() + code, len);
-    if lead != 0 {
-        write_guard(&record);
-        synchronize_code(code_write_va() + start, exec_code_va() + start, lead as usize);
-    }
+    write_guard(&record);
+    synchronize_code(
+        code_write_va() + start,
+        exec_code_va() + start,
+        (claim.code_end - start) as usize,
+    );
     let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tables.as_ptr(), tables.len(), 0) }) else {
         return Ok(PlaceOutcome::Full);
     };
     let placed_hot_end = {
         let p = block_by_id(new_id);
-        (p.hot_size != 0).then(|| p.hot_body() + u64::from(p.hot_size))
+        (p.hot_size != 0).then(|| p.hot_end())
     };
     Ok(publish_and_prelink(
         new_id,
@@ -4865,7 +5184,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, tramp_mask: 0, _pad_tramp: [0; 6],
         rip,
         context,
         source_gpa,
@@ -4914,7 +5233,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().reset_cause = 3;
         return None;
     }
-    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, tramp_mask: 0, _pad_tramp: [0; 6],
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -5077,7 +5396,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, tramp_mask: 0, _pad_tramp: [0; 6],
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -5143,7 +5462,8 @@ pub fn place_step_tier0(
         region_stops: 0,
         stamp: 0,
         adopters: 0,
-        _pad_adopters: 0,
+        tramp_mask: 0,
+        _pad_tramp: [0; 6],
         rip,
         context,
         source_gpa,
@@ -5616,19 +5936,33 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
                     stops.binary_search_by_key(&off, |s| s.native_offset).is_ok()
                 }))
     };
-    // (A word of the hot copy: the code word it stands for, a trampoline its exit word.)
+    // (A word of the hot copy: the code word it stands for, a trampoline its exit word. Check `in_hot` before
+    // `[cold_start, code + size)` so virtual `code` never aliases the hot zone.)
+    let cold_start = u64::from(b.cold_start());
     let map = |t: u64| {
-        if t >= code && t < code + size {
-            to + (t - code)
-        } else if in_hot(b, t) {
+        if in_hot(b, t) {
             to + native_offset(b, exec_code_va() + t)
+        } else if t >= cold_start && t < code + size {
+            to + (t - code)
         } else {
             t
         }
     };
+    let h = u64::from(b.hot_size);
+    let body = b.hot_body();
     for o in (0..size).step_by(4) {
         let w = if stop(o) {
             STOP_WORD
+        } else if h != 0 && o == 0 {
+            logical_word(b, 0)
+        } else if h != 0 && o < h {
+            match natemu_abi::execution::tail_word(word(body + o), body + o, to + o, map, || false) {
+                Some(w) => w,
+                None => {
+                    control().tails[count::REFUSED] += 1;
+                    return None;
+                }
+            }
         } else {
             match natemu_abi::execution::tail_word(word(code + o), code + o, to + o, map, || {
                 o + 8 <= size && stub_return(b, o + 4).is_some()
@@ -5644,7 +5978,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     }
     synchronize_code(area::TAIL_WRITE_VA, exec_code_va() + to, size as usize);
     let mut r = *b;
-    (r.code, r.hot, r.hot_size, r.hot_body, r.patch) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS]);
+    (r.code, r.hot, r.hot_size, r.hot_body, r.patch, r.tramp_mask) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS], 0);
     r.flags = b.flags & !(RELOCATABLE | GUARDED | GUARDED_GLOBAL | (MAX_RELOCS << RELOCS_SHIFT)) | TAIL_FLAG;
     let run = run_tested(b);
     let split = sites(b).iter().any(|s| {
@@ -6234,7 +6568,7 @@ pub fn drain_links(generation: u64) -> u64 {
 pub fn check_entry(code: &Block) {
     let mut bad = state_acquire(code) & BLOCK_READY == 0;
     if code.flags & (GUARDED | TAIL_FLAG) == GUARDED {
-        let at = u64::from(code.code) - u64::from(code.guard_lead());
+        let at = code.guard_entry_at(0);
         let want = code.guard_stub(control().guest_state_va);
         // (Word 0 is the forwarding slot: a `nop`, or once forwarded a `b`.)
         bad |= (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k]);
@@ -6282,7 +6616,7 @@ pub fn sample_transfer(b: &Block, offset: u64) {
         (w >> 26 == 5).then(|| {
             let to = at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
             let stub = block_at(exec_code_va() + to)
-                .is_some_and(|t| t.flags & GUARDED != 0 && to == u64::from(t.code) - u64::from(t.guard_lead()));
+                .is_some_and(|t| t.flags & GUARDED != 0 && to == t.guard_entry_at(0));
             (area::store::in_region(to) < area::REGION_HEAD, stub)
         })
     };
@@ -6364,7 +6698,7 @@ fn check_patch(
                     && armed_count().load(SeqCst) == 0
                     && core::ptr::eq(effective_code, code)
                     && (in_hot(code, dest)
-                        || (dest >= u64::from(code.code)
+                        || (dest >= u64::from(code.cold_start())
                             && dest < u64::from(code.code) + u64::from(code.code_size)))
                     && source.source_gpa.contains(&code.source_gpa[0])
             }
@@ -6374,14 +6708,14 @@ fn check_patch(
                     && armed_count().load(SeqCst) == 0
                     && code.flags & (GUARDED | PIC) == GUARDED
                     && source.flags & (PIC | TRANSLATION | INSTANCE) == 0
-                    && dest == u64::from(code.code) - u64::from(GUARD_LEAD)
+                    && dest == code.guard_entry_at(0)
             }
             Form::GuardedPic => {
                 core::ptr::eq(effective_code, code)
                     && behind(code.stamp) == 0
                     && armed_count().load(SeqCst) == 0
                     && code.flags & (GUARDED | PIC) == GUARDED | PIC
-                    && dest == u64::from(code.code) - u64::from(code.guard_lead())
+                    && dest == code.guard_entry_at(0)
             }
             Form::Checked => {
                 let k = vm_slot(source.context);
@@ -6404,7 +6738,7 @@ fn check_patch(
 fn run_tested(code: &Block) -> bool {
     code.code_size != 0
         && code.flags & (SYSTEM | STEP) == 0
-        && natemu_abi::execution::run_test_info(|o| word(u64::from(code.code) + o), u64::from(code.code_size)).is_some()
+        && natemu_abi::execution::run_test_info(|o| logical_word(code, o), u64::from(code.code_size)).is_some()
 }
 /// S4a `STOP_TEST_FLUSH` handoff: record retired `origin` before `finish_invalidations` / `flush`.
 pub(crate) fn publish_test_retired_origin(origin: &Block) {
@@ -6913,7 +7247,7 @@ fn seed_pc_hints(b: &Block) {
     let id = id_of(b);
     seed_pc_hints_range(u64::from(b.start()), u64::from(b.code) + u64::from(b.code_size), id);
     if b.hot_size != 0 {
-        seed_pc_hints_range(u64::from(b.hot) + 4, b.hot_body() + u64::from(b.hot_size) + 4, id);
+        seed_pc_hints_range(u64::from(b.hot) + 4, b.hot_end() + 4, id);
     }
     control().pc_hints[0] = 1;
 }
