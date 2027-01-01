@@ -785,12 +785,19 @@ fn page_gens() -> &'static [AtomicU32] {
 /// stopped barrier (`reclaim_store_stopped`). Zero `MODE` / `Control` / `Block` ABI change.
 const MULTI_VA_OFFSET: u64 = 0x10_0000;
 const MULTI_VA_WORDS: usize = 2048; // 16 KiB = 131,072 bits (fits in L1D)
+/// Lock-free 16 KiB (`131,072`-bit) per-frame `has_translation` bitset right after `MULTI_VA` inside the
+/// unused upper half of the shared 2 MiB store header block (`[LOOKUP_VA + 0x10_4000 .. +0x10_8000)`).
+/// Set with `Release` BEFORE a `TRANSLATION` is published into `shared_table` and cleared inside the
+/// stopped barrier (`reclaim_store_stopped`), so `!has_translation(gpa0)` proves zero `TRANSLATION`s exist
+/// on frame `gpa0` and skips wasted `shared_fast` / `find_translation` L2 probes.
+const HAS_TRANSLATION_OFFSET: u64 = MULTI_VA_OFFSET + (MULTI_VA_WORDS * 8) as u64;
+const HAS_TRANSLATION_WORDS: usize = 2048; // 16 KiB = 131,072 bits
 const _: () = assert!(
     area::store::PROMOTION_OFFSET as usize + core::mem::size_of::<area::store::PromotionStore>()
         <= MULTI_VA_OFFSET as usize
 );
 const _: () = assert!(
-    MULTI_VA_OFFSET as usize + MULTI_VA_WORDS * 8 <= area::BLOCK
+    HAS_TRANSLATION_OFFSET as usize + HAS_TRANSLATION_WORDS * 8 <= area::BLOCK
 );
 
 fn multi_va_words() -> &'static [AtomicU64] {
@@ -798,6 +805,15 @@ fn multi_va_words() -> &'static [AtomicU64] {
         core::slice::from_raw_parts(
             (area::store::LOOKUP_VA + MULTI_VA_OFFSET) as *const AtomicU64,
             MULTI_VA_WORDS,
+        )
+    }
+}
+
+fn has_translation_words() -> &'static [AtomicU64] {
+    unsafe {
+        core::slice::from_raw_parts(
+            (area::store::LOOKUP_VA + HAS_TRANSLATION_OFFSET) as *const AtomicU64,
+            HAS_TRANSLATION_WORDS,
         )
     }
 }
@@ -828,6 +844,30 @@ pub fn mark_multi_va(gpa0: u64) {
 
 fn clear_multi_va() {
     for w in multi_va_words() {
+        w.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether at least one `TRANSLATION` block has been published for physical frame `gpa0` in this store epoch.
+#[inline(always)]
+pub fn has_translation(gpa0: u64) -> bool {
+    let (word, mask) = multi_va_pos(gpa0);
+    (has_translation_words()[word].load(Acquire) & mask) != 0
+}
+
+/// Marks physical frame `gpa0` as having a published `TRANSLATION` in this store epoch (ordered `Release`
+/// before `shared::Table::publish`).
+#[inline(always)]
+pub fn mark_has_translation(gpa0: u64) {
+    let (word, mask) = multi_va_pos(gpa0);
+    let slot = &has_translation_words()[word];
+    if (slot.load(core::sync::atomic::Ordering::Relaxed) & mask) == 0 {
+        slot.fetch_or(mask, Release);
+    }
+}
+
+fn clear_has_translation() {
+    for w in has_translation_words() {
         w.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -2876,7 +2916,12 @@ fn publish(
                 c.store_sys_rec_used = rec_end;
             }
         },
-        |_| {},
+        |ready_id| {
+            let b = block_by_id(ready_id);
+            if b.flags & TRANSLATION != 0 {
+                mark_has_translation(b.source_gpa[0]);
+            }
+        },
         |loser_id| unsafe { crate::cache_s1::mark_block_dead(block_ptr_by_id(loser_id)) },
     );
     l2_probed(area::unified::L2_PUBLISH, read.get());
@@ -2887,6 +2932,9 @@ fn publish(
                 control().unified.lost_cases += 1;
             }
             let winner = block_by_id(winner_id);
+            if winner.flags & TRANSLATION != 0 {
+                mark_has_translation(winner.source_gpa[0]);
+            }
             if winner_id == new_id && winner.code_size != 0 {
                 seed_pc_hints(winner);
             }
@@ -4675,22 +4723,20 @@ fn l2_probed(k: usize, read: u64) {
     u.l2_finds[k] += 1;
     u.l2_read[k] += read;
 }
-/// Unified `shared::Table` template/translation lookup with explicit `allow_tier0` filtering for slow-path reuse.
-pub fn template_filtered(
+/// Fast `TRANSLATION`-only lookup under [`natemu_abi::fkeys::hash_translation`] for `shared_fast` and
+/// `prelink_placed`: skips `hint` lookup, `best_abs` tracking, and L2 entirely when `!has_translation(gpa0)`.
+pub fn translation_filtered(
     rip: u64,
     gpa0: u64,
     context: u64,
     allow_tier0: bool,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Option<&'static Block>, bool) {
-    // U7: the frame's probe chain holds one absolute template a key (every other alias is filed under its own
-    // address alone). Where that one does not serve (its second page is another frame here, no slot was made), the
-    // one this vCPU last published or adopted for the frame key, from its hint table, which a reset empties, so an
-    // entry names a record of this epoch.
-    let hint = Some(unsafe { hint(gpa0, rip, context).read() })
-        .filter(|&id| id != 0 && (u64::from(id) << 4) < active_record_limit());
+    if !has_translation(gpa0) || !shares(context) {
+        return (None, false);
+    }
     let (read, last) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u32));
-    let (id, saw_wrong_page1) = crate::cache_s1::find_template(
+    let (id, saw_wrong_page1) = crate::cache_s1::find_translation(
         &shared_table(),
         |id| {
             if last.replace(id) != id {
@@ -4705,9 +4751,67 @@ pub fn template_filtered(
         page_gens(),
         &gen_wrapped,
         &mut page1,
+        allow_tier0,
+    );
+    l2_probed(area::unified::L2_TEMPLATE, read.get());
+    (id.map(block_by_id), saw_wrong_page1)
+}
+/// Unified `shared::Table` template/translation lookup with explicit `allow_tier0` filtering for slow-path reuse:
+/// probes `find_translation` first when `has_translation(gpa0)` is set, then falls back to `find_abs_template`
+/// (under `fkeys::hash` + per-vCPU `hint`).
+pub fn template_filtered(
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    allow_tier0: bool,
+    mut page1: impl FnMut(u64) -> MappedPage,
+) -> (Option<&'static Block>, bool) {
+    let table = shared_table();
+    let pic_mode = control().pic;
+    let gens = page_gens();
+    let (read, last) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u32));
+    let block_counted = |id: u32| {
+        if last.replace(id) != id {
+            read.set(read.get() + 1);
+        }
+        block_by_id(id)
+    };
+    let mut saw_wrong_page1 = false;
+    if has_translation(gpa0) && shares(context) {
+        let (tid, wrong_t) = crate::cache_s1::find_translation(
+            &table,
+            block_counted,
+            rip,
+            gpa0,
+            context,
+            pic_mode,
+            gens,
+            &gen_wrapped,
+            &mut page1,
+            allow_tier0,
+        );
+        saw_wrong_page1 |= wrong_t;
+        if let Some(id) = tid {
+            l2_probed(area::unified::L2_TEMPLATE, read.get());
+            return (Some(block_by_id(id)), saw_wrong_page1);
+        }
+    }
+    let hint = Some(unsafe { hint(gpa0, rip, context).read() })
+        .filter(|&id| id != 0 && (u64::from(id) << 4) < active_record_limit());
+    let (id, wrong_a) = crate::cache_s1::find_abs_template(
+        &table,
+        block_counted,
+        rip,
+        gpa0,
+        context,
+        pic_mode,
+        gens,
+        &gen_wrapped,
+        &mut page1,
         hint,
         allow_tier0,
     );
+    saw_wrong_page1 |= wrong_a;
     l2_probed(area::unified::L2_TEMPLATE, read.get());
     (id.map(block_by_id), saw_wrong_page1)
 }
@@ -6365,7 +6469,7 @@ fn prelink_placed(source: &Block, pge: bool, mut page_answer: impl FnMut(u64) ->
                 };
                 if region_mode != HotPageRegionMode::Claimed {
                     let allow_t0 = region_mode == HotPageRegionMode::None;
-                    if let (Some(t), _) = template_filtered(to, gpa0, source.context, allow_t0, |va| {
+                    if let (Some(t), _) = translation_filtered(to, gpa0, source.context, allow_t0, |va| {
                         let vp = va >> 12;
                         if vp == sp && source.flags & PIC != 0 {
                             MappedPage::Ok(source.source_gpa[0], 0)
@@ -6375,9 +6479,7 @@ fn prelink_placed(source: &Block, pge: bool, mut page_answer: impl FnMut(u64) ->
                             MappedPage::Unknown
                         }
                     }) {
-                        if t.flags & TRANSLATION != 0
-                            && crate::cache_s1::shared_at_ok(t, to, flags0)
-                        {
+                        if crate::cache_s1::shared_at_ok(t, to, flags0) {
                             found_pic = Some(t);
                         }
                     }
@@ -6780,6 +6882,7 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
         clear_multi_va();
+        clear_has_translation();
         crate::cache_s1::reclaim_promo_store_in(
             promo_hot_page_set_locks_slice(),
             promo_hot_pages_slice(),

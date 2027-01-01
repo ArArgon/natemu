@@ -18,6 +18,15 @@ pub const fn hash(gpa: u64, rip: u64, context: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
+/// The hash of a shared `TRANSLATION` record's key in the shared L2: [`hash`]'s frame/offset/half/context key mixed
+/// with a distinct domain constant so `TRANSLATION` records never share a home slot or probe chain with absolute
+/// `RELOCATABLE` templates filed under [`hash`].
+pub const fn hash_translation(gpa: u64, rip: u64, context: u64) -> u64 {
+    let mut z = hash(gpa, rip, context) ^ 0x5452_414e_534c_4154u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 /// The hash of an executable record's key in the shared L2 (frame `gpa`, the whole `rip`, `context`): [`hash`]'s key
 /// with the RIP's page mixed in. A record that runs at one address only (every record but a shared translation) is
 /// filed under this, so the aliases of one frame (the same code mapped at another address by each process that
@@ -169,6 +178,17 @@ mod tests {
         assert_ne!(base, hash(0x1234_6000, 0xabc, 0x1234));
         assert_ne!(base, hash(0x1234_5000, 0xabd, 0x1234));
         assert_ne!(base, hash(0x1234_5000, 0xabc, 0x1235));
+        let tbase = hash_translation(0x1234_5000, 0x0000_7f00_0000_0abc, 0x1234);
+        assert_ne!(tbase, base);
+        assert_ne!(tbase, hash_at(0x1234_5000, 0x0000_7f00_0000_0abc, 0x1234));
+        for mid in [0x1000u64, 0xdead_beef_0000, 0x7fff_ffff_f000] {
+            assert_eq!(hash_translation(0x1234_5000, mid | 0xabc, 0x1234), tbase);
+            assert_eq!(
+                hash_translation(0x1234_5000, (1 << 63) | mid | 0xabc, 0x1234),
+                hash_translation(0x1234_5000, (1 << 63) | 0xabc, 0x1234),
+            );
+        }
+        assert_ne!(tbase, hash_translation(0x1234_5000, (1 << 63) | 0xabc, 0x1234));
     }
 
     #[test]

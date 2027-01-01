@@ -425,7 +425,7 @@ pub fn plan_guard_forward_in(
     }
 }
 
-/// Converts a dead guard stub's final `b GUARD_MISS` word (at `stub + 52` for PIC, `stub + 56` for non-PIC)
+/// Converts a dead guard stub's final `b GUARD_MISS` word (at `stub + 56` for both PIC and non-PIC)
 /// into `b` the dispatcher slot of `dead.context` in the stub's own region head.
 /// Returns `true` iff the patch succeeded (caller increments `guard_checked`).
 #[allow(dead_code)]
@@ -436,11 +436,12 @@ pub fn check_stub_in(
     word_at: impl Fn(u64) -> u32,
     mut patch_word: impl FnMut(u64, u32, u32) -> bool,
 ) -> bool {
-    use natemu_abi::execution::cache::{DISPATCH, DISPATCH_SLOT_BYTES, GUARD_MISS, PIC, store::head_at};
+    use natemu_abi::execution::cache::{DISPATCH, DISPATCH_SLOT_BYTES, GUARD_MISS, store::head_at};
     if vm_slot == 0 {
         return false;
     }
-    let at = stub + if dead.flags & PIC != 0 { 52 } else { 56 };
+    let _ = dead;
+    let at = stub + 56;
     let slot_off = (DISPATCH + vm_slot * DISPATCH_SLOT_BYTES) as u64;
     let Some(miss) = branch_in_reach(at, head_at(at, GUARD_MISS as u64)) else {
         return false;
@@ -894,14 +895,121 @@ pub fn template_match<'a>(
     }
 }
 
-/// Queries `table` for a `TRANSLATION` or the frame key's `RELOCATABLE` template at `(rip, gpa0, context)` (under
-/// the frame's key, [`fkeys::hash`]: a translation, and the one absolute record a key that
-/// [`publish_record_capped`] gives a slot there), then asks whether `hint` is a template of the key (U7: an absolute
-/// record is filed under its own address, [`fkeys::hash_at`]; when the shared slot was not made or its record does
-/// not fit this address, the caller's own last one, `cache::hint`). Returns the winning `record_id` after re-verifying any fallback
-/// `best_abs` post-probe. `hint` is any record of the table's epoch (or `None`): every field is checked here.
+/// Probe predicate for `find_translation`: matches only a live `TRANSLATION` record at `(rip, gpa0, context)`
+/// filed under [`fkeys::hash_translation`], skipping `hint` lookup and `best_abs` tracking so hits read 1 record.
 #[allow(clippy::too_many_arguments)]
-pub fn find_template<'a>(
+pub fn translation_match<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
+    id: u32,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+    saw_wrong_page1: &mut bool,
+    allow_tier0: bool,
+) -> Probe {
+    let src_gpa1 = {
+        let b = block_by_id(id);
+        let st = state_acquire(b);
+        if st & BLOCK_DEAD != 0 {
+            return Probe::Dead;
+        }
+        if st & BLOCK_READY == 0 {
+            return Probe::Other;
+        }
+        if b.flags & TRANSLATION == 0
+            || b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
+            || (!allow_tier0 && b.flags & TIER0 != 0)
+        {
+            return Probe::Other;
+        }
+        if (gpa0 & !0xfff) != b.source_gpa[0]
+            || b.context != context
+            || ((b.rip ^ rip) & ((1 << 63) | 0xfff)) != 0
+        {
+            return Probe::Other;
+        }
+        if !natemu_abi::execution::canonical(rip)
+            || (natemu_abi::execution::context_bits32(context) && (rip >> 32) != 0)
+            || !shares(pic_mode, context)
+        {
+            return Probe::Other;
+        }
+        if !gens_live_in(gens, b, gen_wrapped()) {
+            return Probe::Dead;
+        }
+        if b.flags & DEAD != 0 {
+            return Probe::Other;
+        }
+        b.source_gpa[1]
+    };
+    if src_gpa1 != u64::MAX {
+        match page1((rip & !0xfff).wrapping_add(4096)) {
+            MappedPage::Unknown | MappedPage::No => return Probe::Other,
+            MappedPage::Ok(gpa1, _) => {
+                if gpa1 != src_gpa1 {
+                    *saw_wrong_page1 = true;
+                    return Probe::Other;
+                }
+            }
+        }
+    }
+    let b = block_by_id(id);
+    let st_after = state_acquire(b);
+    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
+        return Probe::Dead;
+    }
+    if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
+        return Probe::Other;
+    }
+    Probe::Match
+}
+
+/// Queries `table` strictly for a live `TRANSLATION` at `(rip, gpa0, context)` under [`fkeys::hash_translation`].
+/// Never collides with absolute `RELOCATABLE` templates in slot 0 and skips `hint` / `best_abs` work.
+#[allow(clippy::too_many_arguments)]
+pub fn find_translation<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+    allow_tier0: bool,
+) -> (Option<u32>, bool) {
+    if !shares(pic_mode, context) {
+        return (None, false);
+    }
+    let mut saw_wrong_page1 = false;
+    let found = table.find(fkeys::hash_translation(gpa0, rip, context), |cand_id| {
+        translation_match(
+            &block_by_id,
+            cand_id,
+            rip,
+            gpa0,
+            context,
+            pic_mode,
+            gens,
+            gen_wrapped,
+            &mut page1,
+            &mut saw_wrong_page1,
+            allow_tier0,
+        )
+    });
+    (found, saw_wrong_page1)
+}
+
+/// Queries `table` for the frame key's absolute `RELOCATABLE` template at `(rip, gpa0, context)` under [`fkeys::hash`]
+/// (and `hint` when the shared slot was not made or did not fit), returning the winning `record_id` after post-probe
+/// liveness re-verification.
+#[allow(clippy::too_many_arguments)]
+pub fn find_abs_template<'a>(
     table: &Table<'_>,
     block_by_id: impl Fn(u32) -> &'a Block,
     rip: u64,
@@ -965,6 +1073,53 @@ pub fn find_template<'a>(
         }
     }
     (None, saw_wrong_page1)
+}
+
+/// Queries `table` for a `TRANSLATION` (under [`fkeys::hash_translation`]) first, then falls back to the frame key's
+/// `RELOCATABLE` absolute template at `(rip, gpa0, context)` (under [`fkeys::hash`] + `hint`).
+#[allow(clippy::too_many_arguments)]
+pub fn find_template<'a>(
+    table: &Table<'_>,
+    block_by_id: impl Fn(u32) -> &'a Block,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    mut page1: impl FnMut(u64) -> MappedPage,
+    hint: Option<u32>,
+    allow_tier0: bool,
+) -> (Option<u32>, bool) {
+    let (trans, wrong_t) = find_translation(
+        table,
+        &block_by_id,
+        rip,
+        gpa0,
+        context,
+        pic_mode,
+        gens,
+        gen_wrapped,
+        &mut page1,
+        allow_tier0,
+    );
+    if trans.is_some() {
+        return (trans, wrong_t);
+    }
+    let (abs, wrong_a) = find_abs_template(
+        table,
+        &block_by_id,
+        rip,
+        gpa0,
+        context,
+        pic_mode,
+        gens,
+        gen_wrapped,
+        &mut page1,
+        hint,
+        allow_tier0,
+    );
+    (abs, wrong_t || wrong_a)
 }
 
 /// Queries `table` via `execute_match`, returning `Ok((Some((id, walked)), remapped))` on hit,
@@ -1115,14 +1270,13 @@ pub const fn share_target_global_eligible(target_global: bool) -> bool {
     !target_global
 }
 
-/// The shared L2 key a record is filed under (U7): a translation runs at any address of its frames and is found by
-/// the frame's key ([`fkeys::hash`]); every other record runs at its own address only and is filed under that
-/// ([`fkeys::hash_at`]), so that the aliases of a frame are not one probe chain. Every probe checks the record it
-/// reads in full, so the key decides only where a record is looked for: [`find_executable`] and the peeks under
-/// `hash_at`, [`find_template`] under `hash`.
+/// The shared L2 key a record is filed under: a shared `TRANSLATION` runs at any address of its frames and is filed
+/// under its own salted domain key ([`fkeys::hash_translation`]) so it never collides in slot 0 with absolute
+/// `RELOCATABLE` templates under [`fkeys::hash`]; every other record runs at its own address only and is filed under
+/// [`fkeys::hash_at`].
 pub fn record_key(b: &Block) -> u64 {
     if b.flags & TRANSLATION != 0 {
-        fkeys::hash(b.source_gpa[0], b.rip, b.context)
+        fkeys::hash_translation(b.source_gpa[0], b.rip, b.context)
     } else {
         fkeys::hash_at(b.source_gpa[0], b.rip, b.context)
     }

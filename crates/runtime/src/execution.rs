@@ -3041,7 +3041,9 @@ fn lookup_with_page_record(
     let va1_ok = natemu_abi::execution::canonical(va1) && !(cache::bits32(context) && va1 >> 32 != 0);
     let mut second: Option<(u64, u32, bool)> = None;
     let mut used_hits = u64::from(hit0);
-    let shared_first = cache::control().reuse == area::REUSE_ON
+    let has_trans = cache::has_translation(gpa0);
+    let shared_first = has_trans
+        && cache::control().reuse == area::REUSE_ON
         && cache::shares(context)
         && cache::user(context)
         && !cache::bits32(context)
@@ -3106,6 +3108,7 @@ fn lookup_with_page_record(
             }
             None
         }
+        Ok(None) if !has_trans => None,
         Ok(None) => {
             let res = shared_fast(
                 s,
@@ -3621,6 +3624,9 @@ fn shared_fast(
             },
         },
     };
+    if !cache::has_translation(page) {
+        return None;
+    }
     if cache::entered_moved(rip, page, None, false, false) {
         *unknown = true;
         return None;
@@ -3667,11 +3673,10 @@ fn shared_fast(
             }
         }
     };
-    let t = cache::template_filtered(rip, page, context, allow_tier0, |va| {
+    let t = cache::translation_filtered(rip, page, context, allow_tier0, |va| {
         resolve_second(va, &mut walks, unknown)
     })
-    .0
-    .filter(|t| t.flags & cache::TRANSLATION != 0);
+    .0;
     let Some(t) = t else {
         if let Some(slot) = pre_second.as_deref_mut() {
             *slot = local_second;

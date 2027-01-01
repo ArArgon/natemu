@@ -3097,7 +3097,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         // (U6: the miss's last word, `b GUARD_MISS`, may be a `b` to a dispatcher slot of the stub's own region: a dead
         // stub whose successor was out of reach, made checked. Only a stub dead by generation, and only to its own
         // context's slot, the store header's `slot_contexts`.)
-        let miss = if t.flags & cache::PIC != 0 { 13 } else { 14 };
+        let miss = 14;
         let checked = |k: usize| {
             let (from, w) = (at + 4 * k as u64, word(at + 4 * k as u64));
             let to = from.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
@@ -9884,7 +9884,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 82);
+        assert_eq!(exec::MODE, 83);
+        assert!(!exec::mode_accepted(82));
         assert!(!exec::mode_accepted(81));
         assert!(!exec::mode_accepted(80));
         assert!(!exec::mode_accepted(79));
@@ -10279,7 +10280,7 @@ mod tests {
         );
         assert_eq!(
             table.publish(
-                natemu_abi::fkeys::hash(unready_trans_gpa0, unready_trans_rip, context),
+                natemu_abi::fkeys::hash_translation(unready_trans_gpa0, unready_trans_rip, context),
                 unready_trans_id,
                 |_| Probe::Other,
             ),
@@ -16293,7 +16294,7 @@ mod tests {
             }
             let gen1 = hdr_off + store.generations_offset() as usize + 4;
             mem.write_record(gen1, 1u32);
-            let miss = if pic { 13 } else { 14 };
+            let miss = 14;
             let b = |k: usize, slot: usize| {
                 let from = stub + 4 * k as u64;
                 let to = cache::store::head_at(from, (cache::DISPATCH + slot * cache::DISPATCH_SLOT_BYTES) as u64);
@@ -16771,9 +16772,14 @@ mod tests {
             (Some(2), false)
         );
 
-        // Add TIER0 | TRANSLATION (id 3) ahead of fexc abs (id 2): allow_tier0 = false skips id 3 and still finds id 2.
-        let i2 = (i0 + 2) & 63;
-        slots[i2].store(natemu_abi::shared::slot(3, 1, tag), SeqCst);
+        // Add TIER0 | TRANSLATION (id 3) under `hash_translation`: allow_tier0 = false skips id 3 and still finds id 2.
+        let ht = natemu_abi::fkeys::hash_translation(gpa0, rip_query, context);
+        let tag_t = natemu_abi::shared::tag_of(ht);
+        let mut ti0 = (ht as usize) & 63;
+        while slots[ti0].load(SeqCst) != 0 {
+            ti0 = (ti0 + 1) & 63;
+        }
+        slots[ti0].store(natemu_abi::shared::slot(3, 1, tag_t), SeqCst);
         assert_eq!(
             find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, true),
             (Some(3), false)
@@ -16783,11 +16789,52 @@ mod tests {
             (Some(2), false)
         );
 
-        // Add fexc TRANSLATION (id 4): allow_tier0 = false matches fexc TRANSLATION id 4.
-        let i3 = (i0 + 3) & 63;
-        slots[i3].store(natemu_abi::shared::slot(4, 1, tag), SeqCst);
+        // Add fexc TRANSLATION (id 4) under `hash_translation`: allow_tier0 = false matches fexc TRANSLATION id 4.
+        let mut ti1 = (ti0 + 1) & 63;
+        while slots[ti1].load(SeqCst) != 0 {
+            ti1 = (ti1 + 1) & 63;
+        }
+        slots[ti1].store(natemu_abi::shared::slot(4, 1, tag_t), SeqCst);
         assert_eq!(
             find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, false),
+            (Some(4), false)
+        );
+        // Dedicated `find_translation` hits id 3 (allow_tier0=true) and id 4 (allow_tier0=false) directly without
+        // ever reading absolute templates id 1 or id 2.
+        assert_eq!(
+            super::runtime_cache_s1::find_translation(
+                &table,
+                |id| {
+                    assert!(id != 1 && id != 2, "find_translation must not read abs template id {id}");
+                    block_by_id(id)
+                },
+                rip_query,
+                gpa0,
+                context,
+                cache::PIC_USER,
+                &gens,
+                &|| 0,
+                |_| MappedPage::No,
+                true,
+            ),
+            (Some(3), false)
+        );
+        assert_eq!(
+            super::runtime_cache_s1::find_translation(
+                &table,
+                |id| {
+                    assert!(id != 1 && id != 2, "find_translation must not read abs template id {id}");
+                    block_by_id(id)
+                },
+                rip_query,
+                gpa0,
+                context,
+                cache::PIC_USER,
+                &gens,
+                &|| 0,
+                |_| MappedPage::No,
+                false,
+            ),
             (Some(4), false)
         );
 
@@ -17534,11 +17581,11 @@ mod tests {
             ForwardPlan::CheckNotSuccessor
         );
 
-        // 8) Verify `check_stub_in` patches `b GUARD_MISS` at `stub + 52` (PIC) and `stub + 56` (ABS) to `b slot_at(k)`,
+        // 8) Verify `check_stub_in` patches `b GUARD_MISS` at `stub + 56` (both PIC and ABS) to `b slot_at(k)`,
         //    and is idempotent on repeat calls.
         let k = 2usize;
         let slot_off = (cache::DISPATCH + k * cache::DISPATCH_SLOT_BYTES) as u64;
-        for (blk, stub, miss_off) in [(&dead_pic, dead_pic_stub, 52u64), (&dead_abs, dead_abs_stub, 56u64)] {
+        for (blk, stub, miss_off) in [(&dead_pic, dead_pic_stub, 56u64), (&dead_abs, dead_abs_stub, 56u64)] {
             let at = stub + miss_off;
             let miss_word =
                 branch_in_reach(at, cache::store::head_at(at, cache::GUARD_MISS as u64)).unwrap();
