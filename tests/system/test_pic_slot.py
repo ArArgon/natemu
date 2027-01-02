@@ -25,17 +25,22 @@ class SlotWriters(unittest.TestCase):
         self.assertEqual(
             users,
             {
+                'crates/abi/src/execution.rs',  # Block::logical_word (read-only reconstruction of deduplicated split PIC word 0)
                 'crates/abi/src/pic.rs',
                 'crates/abi/src/tier0/emit.rs',
                 'crates/abi/src/tier0/tests.rs',
                 'crates/runtime/src/cache.rs',
             },
         )
+        exec_rs = code(ROOT / 'crates/abi/src/execution.rs')
+        exec_uses = [m.start() for m in re.finditer(r'STORE_BASE', exec_rs)]
+        exec_fns = {re.findall(r'\n\s*(?:pub )?fn (\w+)', exec_rs[:u])[-1] for u in exec_uses}
+        self.assertEqual(exec_fns, {'logical_word'})
         pic = code(ROOT / 'crates/abi/src/pic.rs')
-        body = pic[:pic.index('#[cfg(test)]')]
+        body = pic[:pic.index('#[cfg(test)]\nmod tests')]
         uses = [m.start() for m in re.finditer(r'STORE_BASE', body)]
         fns = {re.findall(r'\npub (?:const )?fn (\w+)|\npub const (\w+)', body[:u + 10])[-1] for u in uses}
-        self.assertEqual({''.join(f) for f in fns}, {'STORE_BASE', 'rewrite', 'proved'})
+        self.assertEqual({''.join(f) for f in fns}, {'STORE_BASE', 'rewrite_words', 'proved'})
         emit_rs = code(ROOT / 'crates/abi/src/tier0/emit.rs')
         emit_uses = [m.start() for m in re.finditer(r'STORE_BASE', emit_rs)]
         emit_fns = {re.findall(r'\n    fn (\w+)', emit_rs[:u])[-1] for u in emit_uses}
@@ -43,7 +48,7 @@ class SlotWriters(unittest.TestCase):
         cache_rs = code(ROOT / 'crates/runtime/src/cache.rs')
         cache_uses = [m.start() for m in re.finditer(r'STORE_BASE', cache_rs)]
         cache_fns = {re.findall(r'\n(?:pub )?fn (\w+)', cache_rs[:u])[-1] for u in cache_uses}
-        self.assertEqual(cache_fns, {'split'})
+        self.assertEqual(cache_fns, {'split_in_place'})
 
 
 if __name__ == '__main__':

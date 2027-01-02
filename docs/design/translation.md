@@ -1,6 +1,7 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 23, 2026 (`MODE = 72`, FEX `3a371bb`). Written from the code; where an
+Status: current as of January 2, 2027 (`MODE = 83`, FEX `3a371bb`; `82`: hot/cold dedup and `Block::tramp_mask: u16`,
+`83`: XOR-hashed CTLB, `GUARD_MISS_ADR_PIC = 52`, and `fkeys::hash_translation`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -99,7 +100,11 @@ Placement (`cache::place`) fills 256 KiB chunks claimed atomically; each code ch
 (`ChunkTable`), backed by an O(1) 512 KiB 4-way set-associative `cache::PC_HINTS_TABLE` (kept in the existing alignment
 gap ahead of `DL1`, preserving `LOOKUP_BYTES = 78 MiB`) and a narrowed hot-zone `ChunkTable` scan used by `block_at`,
 the host's audits and symbolization. The L2's key includes the RIP's page: a record that runs at one address is filed under
-it; one shared absolute template per frame key, with a per-vCPU hint.
+it; shared `TRANSLATION` records use a distinct salted key (`fkeys::hash_translation`) so they do not collide behind
+absolute `RELOCATABLE` templates in slot 0 of `fkeys::hash`, queried via the dedicated `cache_s1::find_translation` /
+`cache::translation_filtered` path and gated by a lock-free 16 KiB per-frame `has_translation` bitset in
+`[LOOKUP_VA + 0x10_4000 .. +0x10_8000)` (set `Release` before L2 publish and cleared at `reclaim_store_stopped`) to skip
+L2 probes on frames with no published translation; one shared absolute template per frame key, with a per-vCPU hint.
 
 ## Dispatch and links
 
@@ -188,8 +193,10 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Link forms** (`cache::link`, `link_fast` sharing L1/L2 lookup through `SysFastOutcome`, decided by
   `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target
   covers occurs in the source; **guarded**, a direct `b` into the target's guard stub, which checks the target's page,
-  frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`, `guard_missed`; `guard_words_pic` runs 12
-  instructions / 1 pass-path branch with `GUARD_MISS_ADR_PIC = 48` and miss branch at `+52`; global upper-half
+  frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`, `guard_missed`; `CTLB` indexes slots via the
+  bijective XOR hash `ctlb_slot(va) = ((va >> 12) ^ (va >> 27)) & 0x7fff`; `guard_words_pic` folds `va[41:27]` into
+  `va[26:12]` via an `eor` at `+4` inside the 64-byte `GUARD_LEAD`, with `GUARD_MISS_ADR_PIC = 52` and `b GUARD_MISS`
+  at `+56` for both PIC and non-PIC; global upper-half
   supervisor one-page targets (`GUARDED | GUARDED_GLOBAL`) through `GTLB` (`gtlb_*`), and non-global upper-half
   supervisor one-page targets (`GUARDED` without `GUARDED_GLOBAL`) through per-slot `CTLB` with bit 26 set so their
   `DL1` guard-stub entries survive CR3 switches); **checked**, through the dispatcher slot; **computed**, the block's one indirect exit.
@@ -214,10 +221,13 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 
 - **Units.** `--ext-conds 4` continues a conditional branch's fall-through, up to 4 conditional exits; single entry,
   forward only.
-- **Hot/cold layout** (`cache::split`, `SegFill::zone`): the words up to a block's first exit are copied into a dense
-  hot zone at the start of a 32 KiB segment and entered there; `Block::hot_body_for()` pads by 0 or 4 bytes (`NOP`) so
-  the hot entry PC (`hot_body + ENTRY_OFFSET`) is 8-byte aligned; exits, metadata and the rest stay in the cold copy,
-  which every exit, link, stop and site names.
+- **Hot/cold layout** (`plan_split`, `cache::split_in_place`, `Block::logical_word`, `SegFill::zone`): split blocks
+  deduplicate the hot body `[ENTRY_OFFSET, hot_size)` out of the cold region (`Block::code = cold_start - hot_size`
+  virtual origin; cold allocation stores only `[hot_size, code_size)`), copying the hot words into a dense hot zone at
+  the start of a 32 KiB segment (`area::SEG_BYTES <= 32 KiB`, padded by 0 or 4 bytes so the hot entry PC is 8-byte
+  aligned). `Block::tramp_mask` records only cold exits actually targeted from the hot body so dead pre-body
+  trampolines are omitted; `Block::logical_word` reconstructs logical code words across hot and cold regions for
+  relocation, tailing, sharing, and diagnostics, while exits, metadata and cold stubs stay in the cold region.
 - **Stack checks.** `--push-run` checks page crossing once per run of stack stores on a base known aligned; when it
   fires the instruction runs alone in a step block, and after 16 firings the vCPU's code context changes to code with
   one check per store.
@@ -351,22 +361,28 @@ blocks.
   unsupported first instruction, truncated bytes, a full emission buffer. `stop_index` counts the instruction each of
   those stopped at, and also the one that ended a block Tier-0 compiled.
 - **Local instruction selection and fusion.** The emitter uses the existing flag liveness results to choose the
-  destination of a compare or test and to avoid copies on constant shifts and rotates. A 32- or 64-bit register
-  `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites
-  the copied register. Both instructions must be free of fault sites and exits. The emitter substitutes both reads
-  when the second instruction reads its destination twice. These choices add no block pass or allocation.
-- **Flags on conditional exits and cross-block lookahead (`debug.translation.flag_lookahead`, default `true`).** Both
-  Tier-0 (`crates/abi/src/tier0/liveness.rs`) and `fexc` (`LookaheadExitFlags` in `tools/fexc/fexc.cpp`, gated by
+  destination of a compare or test, fold `ands`/`tst`/`subs`/`adds`/`IMUL`/`NOT` and narrow ALU sequences, and avoid
+  copies on constant shifts and rotates. A 32- or 64-bit register `MOV` can supply the source of the next same-width
+  register shift, rotate, or simple ALU operation if it overwrites the copied register (substituting both reads when the
+  second instruction reads its destination twice), and `try_emit_mov_pair` pairs adjacent compatible loads/stores.
+  Additional density peepholes emit `ldrsb`/`ldrsh`/`ldrsw` sign-extending loads directly, fuse `SIB+disp` addressing,
+  fold flat `fs`/`gs:[const]` bases, elide redundant RIP `lo` moves in direct-PIC mode, fuse `SETcc+MOVZX`, emit
+  direct-`x0` `RET`/`CALL`/`JMP` exits, and shrink `ColdStub::Split` stubs to 3–4 words with `cbz` returns. These
+  choices add no extra block pass or allocation.
+- **Lazy `PF`/`AF`, conditional exits, and cross-block lookahead (`debug.translation.flag_lookahead`, default `true`).**
+  Both Tier-0 (`crates/abi/src/tier0/liveness.rs`) and `fexc` (`LookaheadExitFlags` in `tools/fexc/fexc.cpp`, gated by
   `--no-flag-lookahead`) look up to 16 instructions ahead on the same 4 KiB page across non-step, unfenced block exits
   (stopping conservatively with all 6 arithmetic flags live before any faulting site, unsupported/system op, or page
   boundary) to elide provably dead exit flag updates. Setting `debug.translation.flag_lookahead = false` disables this
   lookahead in both compilers (`Control::flag_lookahead_off` for Tier-0, `--no-flag-lookahead` for `fexc`, part of the
-  compile cache key). Within a block, an adjacent `TEST` or 32/64-bit `CMP` can move flag setup into the taken
-  exit stub when the branch target is canonical, the condition does not read parity, and neither PF nor AF is
-  live on fallthrough. A wide self-`TEST` followed by `JZ` or `JNZ` can use `CBZ` or `CBNZ` if all fallthrough
-  flags are dead. Other compares keep the difference in the parity register and defer only the auxiliary-carry
-  calculation. The stub restores flags before the patchable link. Memory operands retain their original fault
-  site and the stub uses the loaded value, so no memory access is repeated.
+  compile cache key). Dual-track flag liveness defers `PF` and `AF` materialization across straight-line instructions
+  via 0-byte `DeferredFlags` metadata encoded in `Site` (recovered lazily by `BankSite::bank` on fault, stub, or trap),
+  and carries deferred flags into cold `ExitStub`s when the taken target needs them. Within a block, an adjacent `TEST`
+  or 32/64-bit `CMP` can move flag setup into the taken exit stub when the branch target is canonical, the condition
+  does not read parity, and neither PF nor AF is live on fallthrough; wide self-`TEST` followed by `JZ`/`JNZ` fuses to
+  `CBZ`/`CBNZ` even across intermediate `Site` barriers when fallthrough flags are dead. Cold exit branches always use
+  `cbz`/`cbnz`/`b.cond` (±1 MiB reach, never `tbz`/`tbnz`). Memory operands retain their original fault site and the
+  stub uses the loaded value, so no memory access is repeated.
 - **MOV & stack store checks.** Forward per-block 8-byte GPR alignment tracking (`aligned_mask`, gated by
   `EmitConfig::push_run_ok` bound to `stack_traps < STACK_TRAP_LIMIT`) lets the first naturally aligned 2/4/8-byte `RSP`
   store emit `fexc`'s 2-word `kind::STACK` check (`and x0, x8, #7; cbnz x0, brk #10`) and propagate alignment across
@@ -374,10 +390,12 @@ blocks.
   general register covering a bounded span (`span <= 128`, `Imm % W == 0`) emit a single same-page range check
   (`add x0, xR, #(span-1); eor x0, x0, xR; tbnz w0, #12, cold`) with a 2-instruction EL0 cold alignment filter
   (`and x0, xR, #7|#3; cbz x0, resume; brk #10`, `site.imm = span` without incrementing `stack_traps`) so aligned
-  runs crossing a 4 KiB page boundary stay in EL0 without trapping to `step_from`. Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
-  the same width, a plain common base, and displacements divisible by the width. The aligned path issues the stores
-  in guest order. The unaligned path checks each access in turn, so a completed split resumes before any later
-  check. This costs one extra `Site` per store except the last, whose original store instruction is reused.
+  runs crossing a 4 KiB page boundary stay in EL0 without trapping to `step_from`. In Tier-0, generalized `StoreRun`
+  merges two to eight consecutive stores sharing a plain common base and naturally aligned displacements behind one
+  base alignment test (supporting mixed widths, interleaved byte stores, nonzero immediates, and SSE stores). The
+  aligned path issues the stores in guest order; the unaligned path checks each access in turn, so a completed split
+  resumes before any later check. This costs one extra `Site` per store except the last, whose original store
+  instruction is reused.
   A RIP-relative store can omit the split test if its last byte fits on the same page as its first. Template reuse
   and PIC sharing preserve the page offset. Neither optimization applies to FS or GS overrides.
 - **Unified store integration (R1–R7 unchanged):** single-page blocks only (`source_gpa[1] == u64::MAX`), body starting

@@ -4294,10 +4294,11 @@ impl<'a> Emitter<'a> {
                 if self.valid_branch_target(target) {
                     if cc == 10 || cc == 11 {
                         self.compute_pf_bit_in_t3()?;
+                        self.code.and_imm(false, SCR_T3, SCR_T3, 1)?;
                         let br = if cc == 10 {
-                            self.code.tbz(SCR_T3, 0, 0)?
+                            self.code.cbz(false, SCR_T3, 0)?
                         } else {
-                            self.code.tbnz(SCR_T3, 0, 0)?
+                            self.code.cbnz(false, SCR_T3, 0)?
                         };
                         self.push_exit_stub(br, target, DeferredFlags::Live)?;
                     } else {

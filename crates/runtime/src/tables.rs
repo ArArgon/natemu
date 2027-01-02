@@ -542,20 +542,16 @@ pub fn install_returning(
         Err(Error::Capacity) if space.slots() > 1 && !space.is_kept(va_aligned) => {
             let (dropped, ready) = space.reclaim_inactive_for_capacity(3);
             notify_inactive_reclaimed(dropped);
-            if ready {
+            if ready || dropped != 0 {
                 match space.map_returning_sized(va_aligned, ipa, writable, global, large) {
-                    Err(Error::Capacity) if space.current_full() => {}
+                    Err(Error::Capacity) => {}
                     other => return other,
                 }
             }
-            if space.current_full() {
-                empty_current_slot(&mut space);
-                space
-                    .map_returning_sized(va_aligned, ipa, writable, global, large)
-                    .map(|(_, new)| (0, new))
-            } else {
-                Err(Error::Capacity)
-            }
+            empty_current_slot(&mut space);
+            space
+                .map_returning_sized(va_aligned, ipa, writable, global, large)
+                .map(|(_, new)| (0, new))
         }
         other => other,
     }
@@ -571,18 +567,14 @@ fn retry_capacity(
         Err(Error::Capacity) if space.slots() > 1 && !space.is_kept(va) => {
             let (dropped, ready) = space.reclaim_inactive_for_capacity(3);
             notify_inactive_reclaimed(dropped);
-            if ready {
+            if ready || dropped != 0 {
                 match install(space) {
-                    Err(Error::Capacity) if space.current_full() => {}
+                    Err(Error::Capacity) => {}
                     other => return other,
                 }
             }
-            if space.current_full() {
-                empty_current_slot(space);
-                install(space)
-            } else {
-                Err(Error::Capacity)
-            }
+            empty_current_slot(space);
+            install(space)
         }
         other => other,
     }

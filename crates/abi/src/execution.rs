@@ -10574,12 +10574,10 @@ mod tests {
         // +0x30 (lp2): movz x0, #0x3000; svc #1
         orig[12] = 0xd286_0000;
         orig[13] = 0xd400_0021;
-        let synth_links = [
-            LinkPoint { offset: 0x18, word: orig[6], target: 0x1000 },
-            LinkPoint { offset: 0x24, word: orig[9], target: 0x2000 },
-            LinkPoint { offset: 0x30, word: orig[12], target: 0x3000 },
-            LinkPoint::NONE,
-        ];
+        let mut synth_links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        synth_links[0] = LinkPoint { offset: 0x18, word: orig[6], target: 0x1000 };
+        synth_links[1] = LinkPoint { offset: 0x24, word: orig[9], target: 0x2000 };
+        synth_links[2] = LinkPoint { offset: 0x30, word: orig[12], target: 0x3000 };
         let synth_src = |o: u64| orig[(o / 4) as usize];
         let (mask2, want2) = plan_split(synth_src, h, size, &synth_links, 0, false, None).unwrap();
         // Exit 0 (+0x18 == h): in-place; Exit 1 (+0x24): direct-targeted -> bit 1 set; Exit 2 (+0x30): untargeted -> bit 2 clear!
@@ -10633,6 +10631,30 @@ mod tests {
         for o in (0..size).step_by(4) {
             assert_eq!(b.logical_word(u64::from(o), raw), orig[(o / 4) as usize], "mismatch at offset {o:#x}");
         }
+
+        // Verify `tramp_mask: u16` handles bit 8 (`MAX_LINK_POINTS = 8`, 9th exit = `dispatch_exit`).
+        let mut nine_words = [NOP; 32];
+        let h9 = 0x14u32; // hot body: [0x04..0x14)
+        // +0x04: b.eq +0x58 (9th exit = dispatch_exit at 0x5c, delta = +0x58 = 22 words)
+        nine_words[1] = 0x5400_0000 | (22 << 5);
+        let mut nine_links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        for i in 0..MAX_LINK_POINTS {
+            let off = h9 + (i as u32) * 8;
+            nine_words[(off / 4) as usize] = 0xd280_0000 | ((i as u32 + 1) << 5);
+            nine_words[(off / 4) as usize + 1] = 0xd400_0021;
+            nine_links[i] = LinkPoint { offset: off, word: nine_words[(off / 4) as usize], target: 0x1000 + (i as u64) * 0x10 };
+        }
+        let disp9 = h9 + (MAX_LINK_POINTS as u32) * 8; // 0x14 + 0x40 = 0x54 -> wait: 0x04 + 20*4 = 0x54!
+        nine_words[1] = 0x5400_0000 | (((disp9 - 4) / 4) << 5);
+        nine_words[(disp9 / 4) as usize] = 0x1400_0001;
+        let size9 = disp9 + 4;
+        let (mask9, _want9) = plan_split(|o| nine_words[(o / 4) as usize], h9, size9, &nine_links, disp9, false, None).unwrap();
+        assert_eq!(mask9, 1u16 << MAX_LINK_POINTS, "bit 8 (9th exit) must be representable in tramp_mask: u16");
+        let mut b9: Block = unsafe { core::mem::zeroed() };
+        (b9.code, b9.code_size, b9.hot, b9.hot_size, b9.tramp_mask, b9.links, b9.dispatch_exit) =
+            (0x2000 - h9, size9, 0x100, h9, mask9, nine_links, disp9);
+        b9.hot_body = b9.hot_body_for();
+        assert!(b9.trampolines().any(|(ex, at)| ex == u64::from(b9.code) + u64::from(disp9) && at == 0x104));
     }
 
     #[test]

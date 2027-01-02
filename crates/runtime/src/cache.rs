@@ -119,6 +119,9 @@ fn split_point(
     };
     (h as u32, mask, want)
 }
+// `ColdStub::Segment` branches with `tbnz` (±32 KiB reach); keeping hot/cold segments <= 32 KiB guarantees reach.
+const _: () = assert!(area::SEG_BYTES <= 32 * 1024);
+
 /// Hot/cold deduplicated split: `b`'s hot body `[ENTRY_OFFSET, hot_size)` is already copied (un-moved) at
 /// `b.hot_body() + [ENTRY_OFFSET, hot_size)` and its cold tail `[hot_size, code_size)` is already placed at
 /// `b.cold_start() == b.code + b.hot_size`. Re-encodes hot-body branches in place, writes PIC prologue / alignment NOP /

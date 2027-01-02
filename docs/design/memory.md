@@ -120,9 +120,11 @@ in the history; what follows is the code).
   the boot-time interpreter (protected mode) is a typed stop: Linux issues it only in 64-bit mode.
 - **Shadow slots and adaptive ASID retention** (stage 2; `Space::switch` in `crates/abi/src/shadow.rs`,
   `crates/runtime/src/tables.rs`, `execution::tlb_load`). K slots per vCPU (`debug.pcid.slots`, default 8; 1 is the
-  pre-PCID layout), each with a fixed sub-pool of the shadow pool and its own roots; the kept half is shared by every
-  slot. A load with bit 63 and a slot holding the PCID keeps its tables; else the PCID's slot starts empty (or a free
-  or least-recently-used one).
+  pre-PCID layout), each with its own roots and fixed save area (root save / supervisor-lower page plus saved code TLB)
+  drawing table pages from an elastic shared pool (`POOL_LAYOUT`, a per-page `u32` owner/next-link metadata array, and
+  `FREE_LIST`, with a test-only per-slot cap via `SUBPOOL_LIMIT`); the kept half is shared by every slot. A load with
+  bit 63 and a slot holding the PCID keeps its tables; else the PCID's slot starts empty (or a free or
+  least-recently-used one).
   - **Adaptive shared/per-slot ASIDs** (default on for `vcpus <= 10` using 8-bit ASIDs, 25 tags/vCPU in `1..=250`;
     also on for `11..=64` vCPUs using 16-bit ASIDs with `TCR_EL1.AS = 1`, `1..=1601`, when the host vCPU exposes
     `ID_AA64MMFR0_EL1.ASIDBits == 2`): each slot owns dedicated private roots (`BANK_START`) and its own
@@ -134,11 +136,16 @@ in the history; what follows is the code).
 - **Every invalidation of a waiting slot drops it whole:** INVPCID 0/1 naming it and 3, every full reset, a writable
   shadow of a frame turned code found in it (the writable map's entries carry slot and epoch; a peer's `DROPS` the
   same), and an INVLPG or #PF of a 2 MiB region where a slot may hold a global translation outside the kept half (a
-  per-slot filter, set conservatively, cleared only with the slot's tables). A full slot sub-pool empties its own slot
-  and retries once; a full kept half resets everything.
-- **Per-PCID code TLB** (stage 3a; `cache::ctlb_save` / `ctlb_restore`). The per-slot code TLB (`CTLB`, holding both
-  lower-half user entries with bit 26 clear and non-global upper-half supervisor entries with bit 26 set over 26-bit
-  frame numbers, disjoint by privilege class) is saved with the outgoing slot (13 or 49 pages after its root save page)
+  per-slot filter, set conservatively, cleared only with the slot's tables). When the elastic shared pool runs out of
+  table pages for a non-kept mapping, `Space::reclaim_inactive_for_capacity` first evicts inactive slots in LRU order
+  (freeing their tables back to `FREE_LIST` and notifying `writers`, `page_record`, and `root_cache`) and retries once;
+  if the mapping still hits capacity (or no inactive slot holds pages, or the test `SUBPOOL_LIMIT` was hit), it falls
+  back to `empty_current_for_capacity` to empty the current slot alone and retry once. A full kept half resets
+  everything.
+- **Per-PCID code TLB** (stage 3a; `cache::ctlb_save` / `ctlb_restore`). The per-slot code TLB (`CTLB`, indexed by the
+  bijective XOR hash `ctlb_slot(va) = ((va >> 12) ^ (va >> 27)) & 0x7fff` and holding both lower-half user entries with
+  bit 26 clear and non-global upper-half supervisor entries with bit 26 set over 26-bit frame numbers, disjoint by
+  privilege class) is saved with the outgoing slot (13 or 49 pages after its root save page)
   and restored with a kept one,
   under three tags: the vCPU's full writer epoch, the slot's writer epoch and `Control::ctlb_gen` (moved by every
   `cache::reset` and `ctlb_clear_all`). When no page generations have bumped globally since the slot was saved,

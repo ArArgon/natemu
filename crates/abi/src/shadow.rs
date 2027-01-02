@@ -570,10 +570,6 @@ impl<M: Maintenance> Space<M> {
             if lim == u16::MAX as usize { usize::MAX } else { lim },
         )
     }
-    fn shared_bump(&self) -> usize {
-        let (_, ss, _, _) = self.layout();
-        (self.get(STATE_OFFSET, SHARED_BUMP) as usize).max(ss)
-    }
     fn shared_free_pages(&self) -> usize {
         let (_, ss, se, _) = self.layout();
         let free_count = (self.get(STATE_OFFSET, FREE_LIST) >> 32) as usize;
@@ -586,6 +582,7 @@ impl<M: Maintenance> Space<M> {
             .wrapping_add(POOL_OFFSET + meta_start * 4096)
             .cast()
     }
+    #[cfg(test)]
     fn get_meta(&self, page: usize) -> u32 {
         let (ms, _, _, _) = self.layout();
         unsafe { self.meta_base_at(ms).add(page).read() }
@@ -643,6 +640,11 @@ impl<M: Maintenance> Space<M> {
     /// least `min_pages` free pages or no inactive slot holds any pages. Returns `(dropped_mask, ready)` where
     /// `dropped_mask` has a bit per evicted inactive slot and `ready` is true iff the current slot can now
     /// allocate at least `min_pages` pages without exceeding its per-slot test cap.
+    ///
+    /// Under `dedicated_roots()`, clearing an inactive slot's roots and setting `SLOT_PCID = 0` defers
+    /// `tlbi aside1` until the slot is reused: the inactive slot's per-slot ASIDs are not loaded in
+    /// `TTBR0`/`TTBR1`, and `SLOT_PCID == 0` forces its next [`Space::switch`] through `Switch::New`
+    /// (`retained = false`), which invalidates the slot's ASIDs before any access can run under them.
     pub fn reclaim_inactive_for_capacity(&mut self, min_pages: usize) -> (u64, bool) {
         let k = self.slots();
         if k <= 1 || self.count(BOTTOM) >= self.slot_table_limit() {
@@ -2753,6 +2755,62 @@ mod tests {
         assert_eq!(s.map(0x4000_0000 + r * 0x20_0000, T1, true), Ok(()));
         assert!(matches!(s.switch(1, true), Switch::Restored { .. }));
         assert_eq!(s.descriptor(USER_VA), T1 | LEAF);
+    }
+
+    /// Partial inactive reclaim (1–2 freed pages): `reclaim_inactive_for_capacity(3)` returns
+    /// `(dropped != 0, ready == false)` and `current_full()` becomes `false` because `0 < shared_free_pages() < 3`.
+    /// A 1–2 page install succeeds on retry without emptying the current slot, while a 3-page install that still
+    /// returns `Error::Capacity` must fall back directly to `empty_current_for_capacity` (not gated on `current_full`).
+    #[test]
+    fn partial_reclaim_of_one_or_two_pages_recovers_or_empties_current() {
+        let mut m = window();
+        let mut s = space(&mut m, 704);
+        s.init_slots(8);
+        s.switch(2, false);
+        // Seed slot 2 with an initial L0/L1/L2 chain at VA 0 so 2 MiB siblings need only 1 leaf table.
+        s.map(0, T1, true).unwrap();
+        // Fill slot 2 until exactly 2 free pages remain in the shared pool.
+        let mut off = 0x20_0000u64;
+        while s.shared_free_pages() > 2 {
+            s.map(off, T1, true).unwrap();
+            off += 0x20_0000;
+        }
+        assert_eq!(s.shared_free_pages(), 2);
+        // Switch to slot 3 and attempt a fresh 3-table mapping: it consumes the last 2 pages (L1 + L2) and fails
+        // on L3, leaving slot 3 owning exactly 2 pages and the shared pool at 0 free pages.
+        s.switch(3, false);
+        let slot3 = s.current_slot();
+        assert_eq!(s.map(USER_VA, T2, true), Err(Error::Capacity));
+        assert_eq!(s.shared_free_pages(), 0);
+        // Return to slot 2: next mapping hits Capacity. Reclaiming inactive slot 3 frees only 2 pages (< 3),
+        // so `dropped != 0`, `ready == false`, and `current_full() == false`!
+        assert!(matches!(s.switch(2, true), Switch::Restored { .. }));
+        assert_eq!(s.map(off, T1, true), Err(Error::Capacity));
+        let (dropped, ready) = s.reclaim_inactive_for_capacity(3);
+        assert_eq!((dropped, ready), (1 << slot3, false));
+        assert_eq!(s.shared_free_pages(), 2);
+        assert!(!s.current_full());
+        // Case A: retrying a 1-page install (new 2 MiB leaf inside existing L2) succeeds without emptying slot 2.
+        assert_eq!(s.map(off, T1, true), Ok(()));
+        assert_eq!(s.descriptor(0), T1 | LEAF);
+        assert_eq!(s.shared_free_pages(), 1);
+        // Leave 1 page in inactive slot 4 so the next reclaim frees just 1 page (`dropped != 0, ready == false`).
+        s.switch(4, false);
+        let slot4 = s.current_slot();
+        assert_eq!(s.map(USER_VA, T2, true), Err(Error::Capacity));
+        assert_eq!(s.shared_free_pages(), 0);
+        assert!(matches!(s.switch(2, true), Switch::Restored { .. }));
+        // Case B: a 3-page install (fresh L0 entry) still returns `Error::Capacity` even after reclaiming 1 page,
+        // and `empty_current_for_capacity` recovers cleanly.
+        let fresh_l0 = 1u64 << 39;
+        assert_eq!(s.map(fresh_l0, T1, true), Err(Error::Capacity));
+        let (dropped2, ready2) = s.reclaim_inactive_for_capacity(3);
+        assert_eq!((dropped2, ready2), (1 << slot4, false));
+        assert_eq!(s.shared_free_pages(), 1);
+        assert!(!s.current_full());
+        assert_eq!(s.map(fresh_l0, T1, true), Err(Error::Capacity));
+        s.empty_current_for_capacity();
+        assert_eq!(s.map(fresh_l0, T1, true), Ok(()));
     }
 
     /// A reset labelled with the current PCID: the next no-flush load of it keeps the (refilled) tables.

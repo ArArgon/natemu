@@ -1077,7 +1077,7 @@ pub fn find_abs_template<'a>(
 
 /// Queries `table` for a `TRANSLATION` (under [`fkeys::hash_translation`]) first, then falls back to the frame key's
 /// `RELOCATABLE` absolute template at `(rip, gpa0, context)` (under [`fkeys::hash`] + `hint`).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn find_template<'a>(
     table: &Table<'_>,
     block_by_id: impl Fn(u32) -> &'a Block,
