@@ -58,10 +58,18 @@ const CURRENT: usize = SLOTS + 1;
 const GLOBALS: usize = SLOTS + 2;
 const CLOCK: usize = SLOTS + 3;
 const SLOT_BASE: usize = SLOTS + 4;
+/// Elastic shared pool state (slots > 1): `SHARED_BUMP` is the next never-allocated page index in
+/// `[shared_start..shared_end)`; `FREE_LIST` packs the head of the returned-page free list (`u16`, 0 = none) in bits
+/// 15:0 and its page count in bits 63:32; `POOL_LAYOUT` caches `(meta_start, shared_start, shared_end, slot_limit)`
+/// as four `u16`s (`slot_limit == u16::MAX` means unlimited) so hot paths never divide.
+const SHARED_BUMP: usize = SLOT_BASE + SLOTS_MAX * SLOT_WORDS;
+const FREE_LIST: usize = SHARED_BUMP + 1;
+const POOL_LAYOUT: usize = FREE_LIST + 1;
 /// Small limits (tests only; 0: none): the kept half's list length (at most [`LIST_MAX`]) and a slot's sub-pool in
 /// pages (at most the computed size, at least [`SUBPOOL_MIN`]); set at start ([`Space::set_limits`]), kept by resets.
 const LIST_LIMIT: usize = 500;
 const SUBPOOL_LIMIT: usize = 501;
+const _: () = assert!(POOL_LAYOUT < LIST_LIMIT);
 /// The smallest sub-pool [`Space::set_limits`] takes: the save pages and 16 table pages.
 pub const SUBPOOL_MIN: usize = 1 + CODE_SAVE_PAGES + 16;
 /// A slot's record: its PCID + 1 (0: none), its last use ([`CLOCK`]), its table pages (its sub-pool's count, while it is
@@ -175,9 +183,29 @@ pub const fn bank_root(slot: usize, root: usize) -> usize {
 /// supervisor lower-half pages. Zero falls back to classic 3-ASID/vCPU mode (up to 64 vCPUs).
 pub const ASID_RETAIN_OFFSET: usize = STATE_OFFSET + (SUBPOOL_LIMIT + 1) * 8;
 const OWN_SUP_MASK: usize = SUBPOOL_LIMIT + 2;
+/// Per-slot head of the singly-linked list of owned shared-pool pages (`u16` page index, 0 = empty),
+/// indexed by `SLOT_HEAD_BASE + slot` for `slot in 0..SLOTS_MAX`.
+const SLOT_HEAD_BASE: usize = OWN_SUP_MASK + 1;
 pub const OWN_SUP_MASK_OFFSET: usize = STATE_OFFSET + OWN_SUP_MASK * 8;
 pub const CURRENT_SLOT_OFFSET: usize = STATE_OFFSET + CURRENT * 8;
 const _: () = assert!(OWN_SUP_MASK_OFFSET + 8 <= STATE_OFFSET + 4096);
+const _: () = assert!(SLOT_HEAD_BASE + SLOTS_MAX <= 512);
+/// Per-page metadata (`u32`, stored in the pool right after the slots' fixed save areas) for elastic shared
+/// allocation (`slots > 1`): bits 15:0 hold the next page index (`0` = none), bits 23:16 hold the owner
+/// (`0..SLOTS_MAX` for a slot, [`OWNER_FREE`] for a page on `FREE_LIST`).
+const OWNER_FREE: u8 = 0xfe;
+#[inline(always)]
+const fn pack_meta(owner: u8, next: u16) -> u32 {
+    ((owner as u32) << 16) | (next as u32)
+}
+#[inline(always)]
+const fn meta_owner(v: u32) -> u8 {
+    (v >> 16) as u8
+}
+#[inline(always)]
+const fn meta_next(v: u32) -> u16 {
+    (v & 0xffff) as u16
+}
 pub const ASID_RETAIN_MAX_VCPUS: usize = 10;
 pub const ASID_SLOTS_STRIDE: u64 = 25;
 const _: () = assert!(1 + ASID_RETAIN_MAX_VCPUS * (ASID_SLOTS_STRIDE as usize) <= 256);
@@ -432,6 +460,10 @@ impl<M: Maintenance> Space<M> {
         self.count(BOTTOM) + self.count(TOP)
     }
     /// Whether `va`'s tables are the kept half's: the supervisor space's upper half.
+    pub fn is_kept(&self, va: u64) -> bool {
+        self.kept(va)
+    }
+    /// Whether `va`'s tables are the kept half's: the supervisor space's upper half.
     fn kept(&self, va: u64) -> bool {
         !self.user && va >> 47 != 0
     }
@@ -443,17 +475,8 @@ impl<M: Maintenance> Space<M> {
     pub fn current_slot(&self) -> usize {
         (self.get(STATE_OFFSET, CURRENT) as usize).min(self.slots() - 1)
     }
-    /// A slot's sub-pool: (first page, pages). One slot: the whole pool, shared with the kept half's top as before;
-    /// K slots: K equal parts of three quarters of it, the kept half's the last quarter.
-    fn sub_pool(&self, slot: usize) -> (usize, usize) {
-        let k = self.slots();
-        if k == 1 {
-            return (0, self.pool_pages);
-        }
-        let size = self.sub_pool_size();
-        (slot * size, size)
-    }
-    /// K slots: a sub-pool's pages, K equal parts of three quarters of the pool, or the smaller test limit.
+    /// K slots: nominal per-slot budget (three quarters of the pool divided by K, or the smaller test limit),
+    /// used to size `CODE_SAVE` and (when `SUBPOOL_LIMIT != 0`) the per-slot test cap.
     fn sub_pool_size(&self) -> usize {
         let size = self.pool_pages * 3 / 4 / self.slots();
         match self.get(STATE_OFFSET, SUBPOOL_LIMIT) as usize {
@@ -462,7 +485,7 @@ impl<M: Maintenance> Space<M> {
         }
     }
     /// Small limits (tests only, 0: none): the kept half's list length and a slot's sub-pool in pages. Called at start,
-    /// after [`Space::init_slots`]; everything is reset (the sub-pools move).
+    /// after [`Space::init_slots`]; everything is reset (the layout moves).
     pub fn set_limits(&mut self, list: usize, subpool: usize) {
         self.set(STATE_OFFSET, LIST_LIMIT, list.min(LIST_MAX) as u64);
         self.set(STATE_OFFSET, SUBPOOL_LIMIT, subpool as u64);
@@ -477,7 +500,7 @@ impl<M: Maintenance> Space<M> {
     /// The pages at the pool's top the kept half may take.
     fn kept_pages(&self) -> usize {
         let k = self.slots();
-        if k == 1 { self.pool_pages } else { self.pool_pages - k * self.sub_pool_size() }
+        if k == 1 { self.pool_pages } else { self.pool_pages - self.pool_pages * 3 / 4 }
     }
     fn code_save_pages(&self) -> usize {
         if self.sub_pool_size() >= CODE_SAVE_LARGE_THRESHOLD {
@@ -486,10 +509,113 @@ impl<M: Maintenance> Space<M> {
             CODE_SAVE_PAGES
         }
     }
-    /// The pages at the start of each sub-pool that hold its slot's saved root entries (one) and its saved code TLB
+    /// The fixed pages per slot holding its root save / supervisor-lower page (1) and its saved code TLB
     /// (`code_save_pages`, PCID stage 3; none with one slot).
     fn save_pages(&self) -> usize {
         if self.slots() > 1 { 1 + self.code_save_pages() } else { 0 }
+    }
+    /// Start page of the per-page `u32` metadata array (right after all K slots' fixed save areas).
+    fn meta_start(&self) -> usize {
+        self.slots() * self.save_pages()
+    }
+    /// Pages reserved for the per-page `u32` metadata array (1024 entries per 4 KiB page; 0 with one slot).
+    fn meta_pages(&self) -> usize {
+        if self.slots() > 1 { self.pool_pages.div_ceil(1024) } else { 0 }
+    }
+    /// First pool page index available for elastic shared table allocation (`slots > 1`).
+    fn shared_start(&self) -> usize {
+        self.meta_start() + self.meta_pages()
+    }
+    /// Per-slot table-page limit (`usize::MAX` in production so an active slot can use the entire shared pool;
+    /// `sub_pool_size() - save_pages()` when `SUBPOOL_LIMIT` is set for tests).
+    fn slot_table_limit(&self) -> usize {
+        if self.get(STATE_OFFSET, SUBPOOL_LIMIT) == 0 {
+            usize::MAX
+        } else {
+            self.sub_pool_size().saturating_sub(self.save_pages())
+        }
+    }
+    /// Exclusive end page index of the elastic shared table pool (`slots > 1`).
+    fn shared_end(&self) -> usize {
+        let ceiling = self.pool_pages * 3 / 4;
+        if self.get(STATE_OFFSET, SUBPOOL_LIMIT) == 0 {
+            ceiling
+        } else {
+            let per_slot = self.slot_table_limit();
+            let cap = (self.slots() * per_slot / 2).max(per_slot);
+            self.shared_start().saturating_add(cap).min(ceiling)
+        }
+    }
+    /// Caches `(meta_start, shared_start, shared_end, slot_limit)` into `POOL_LAYOUT` (called on reset/init).
+    fn cache_layout(&mut self) {
+        if self.slots() <= 1 {
+            self.set(STATE_OFFSET, POOL_LAYOUT, 0);
+            return;
+        }
+        let ms = self.meta_start() as u64;
+        let ss = self.shared_start() as u64;
+        let se = self.shared_end() as u64;
+        let lim = self.slot_table_limit().min(u16::MAX as usize) as u64;
+        self.set(STATE_OFFSET, POOL_LAYOUT, ms | (ss << 16) | (se << 32) | (lim << 48));
+    }
+    /// Unpacks `(meta_start, shared_start, shared_end, slot_limit)` from `POOL_LAYOUT` in one read.
+    #[inline(always)]
+    fn layout(&self) -> (usize, usize, usize, usize) {
+        let v = self.get(STATE_OFFSET, POOL_LAYOUT);
+        let lim = (v >> 48) as usize;
+        (
+            (v & 0xffff) as usize,
+            ((v >> 16) & 0xffff) as usize,
+            ((v >> 32) & 0xffff) as usize,
+            if lim == u16::MAX as usize { usize::MAX } else { lim },
+        )
+    }
+    fn shared_bump(&self) -> usize {
+        let (_, ss, _, _) = self.layout();
+        (self.get(STATE_OFFSET, SHARED_BUMP) as usize).max(ss)
+    }
+    fn shared_free_pages(&self) -> usize {
+        let (_, ss, se, _) = self.layout();
+        let free_count = (self.get(STATE_OFFSET, FREE_LIST) >> 32) as usize;
+        let bump = (self.get(STATE_OFFSET, SHARED_BUMP) as usize).max(ss);
+        free_count + se.saturating_sub(bump)
+    }
+    #[inline(always)]
+    fn meta_base_at(&self, meta_start: usize) -> *mut u32 {
+        self.window
+            .wrapping_add(POOL_OFFSET + meta_start * 4096)
+            .cast()
+    }
+    fn get_meta(&self, page: usize) -> u32 {
+        let (ms, _, _, _) = self.layout();
+        unsafe { self.meta_base_at(ms).add(page).read() }
+    }
+    /// Returns every shared-pool table page owned by `slot` to `FREE_LIST`.
+    fn free_slot_pages(&mut self, slot: usize) -> usize {
+        if self.slots() <= 1 {
+            return 0;
+        }
+        let mut cur = self.get(STATE_OFFSET, SLOT_HEAD_BASE + slot) as usize;
+        if cur == 0 {
+            return 0;
+        }
+        self.set(STATE_OFFSET, SLOT_HEAD_BASE + slot, 0);
+        let (ms, _, _, _) = self.layout();
+        let meta = self.meta_base_at(ms);
+        let free = self.get(STATE_OFFSET, FREE_LIST);
+        let mut free_head = (free & 0xffff) as u16;
+        let mut free_count = free >> 32;
+        let mut freed = 0usize;
+        while cur != 0 {
+            let next = meta_next(unsafe { meta.add(cur).read() }) as usize;
+            unsafe { meta.add(cur).write(pack_meta(OWNER_FREE, free_head)) };
+            free_head = cur as u16;
+            free_count += 1;
+            freed += 1;
+            cur = next;
+        }
+        self.set(STATE_OFFSET, FREE_LIST, (free_head as u64) | (free_count << 32));
+        freed
     }
     /// PCID stage 3: the base pointer and entry capacity of slot `slot`'s saved code TLB (after its root save page);
     /// `None` with one slot.
@@ -502,37 +628,94 @@ impl<M: Maintenance> Space<M> {
             };
             (
                 self.window
-                    .wrapping_add(POOL_OFFSET + (self.sub_pool(slot).0 + 1) * 4096)
+                    .wrapping_add(POOL_OFFSET + (slot * self.save_pages() + 1) * 4096)
                     .cast(),
                 cap,
             )
         })
     }
-    /// Whether the current slot's sub-pool has no free page (K slots only).
+    /// Whether the current slot cannot allocate another table page (either it hit its per-slot test limit,
+    /// or the elastic shared pool is exhausted; K slots only).
     pub fn current_full(&self) -> bool {
-        self.slots() > 1 && self.count(BOTTOM) + self.save_pages() >= self.sub_pool(self.current_slot()).1
+        self.slots() > 1 && (self.count(BOTTOM) >= self.slot_table_limit() || self.shared_free_pages() == 0)
     }
-    /// A zeroed table page from the pool: from its top for the kept half, else from the current slot's sub-pool.
+    /// Reclaims inactive slots in LRU order (least recently used first) until the elastic shared pool has at
+    /// least `min_pages` free pages or no inactive slot holds any pages. Returns `(dropped_mask, ready)` where
+    /// `dropped_mask` has a bit per evicted inactive slot and `ready` is true iff the current slot can now
+    /// allocate at least `min_pages` pages without exceeding its per-slot test cap.
+    pub fn reclaim_inactive_for_capacity(&mut self, min_pages: usize) -> (u64, bool) {
+        let k = self.slots();
+        if k <= 1 || self.count(BOTTOM) >= self.slot_table_limit() {
+            return (0, false);
+        }
+        let current = self.current_slot();
+        let mut dropped = 0u64;
+        while self.shared_free_pages() < min_pages {
+            let victim = (0..k)
+                .filter(|&s| s != current && self.get(STATE_OFFSET, SLOT_HEAD_BASE + s) != 0)
+                .min_by_key(|&s| self.record(s, SLOT_USED));
+            let Some(slot) = victim else { break };
+            if self.tlb.dedicated_roots() {
+                self.empty_slot_roots(slot);
+            }
+            self.drop_record(slot);
+            dropped |= 1 << slot;
+        }
+        let ready = self.shared_free_pages() >= min_pages && self.count(BOTTOM) < self.slot_table_limit();
+        (dropped, ready)
+    }
+    /// A zeroed table page from the pool: from its top for the kept half, else from the current slot's
+    /// elastic shared pool (or bottom in single-slot mode).
     fn allocate(&mut self, kept: bool) -> Result<usize, Error> {
         let (bottom, top) = (self.count(BOTTOM), self.count(TOP));
-        let (first, size) = self.sub_pool(self.current_slot());
-        let first = first + self.save_pages();
-        let full = if self.slots() == 1 {
-            bottom.saturating_add(top) >= self.pool_pages
-        } else if kept {
-            top >= self.kept_pages()
-        } else {
-            bottom + self.save_pages() >= size
-        };
-        if full {
+        if self.slots() == 1 {
+            if bottom.saturating_add(top) >= self.pool_pages {
+                return Err(Error::Capacity);
+            }
+            let (table, end, used) = match kept {
+                true => (POOL_OFFSET + (self.pool_pages - 1 - top) * 4096, TOP, top),
+                false => (POOL_OFFSET + bottom * 4096, BOTTOM, bottom),
+            };
+            self.tlb.zero_table(self.slot(table, 0));
+            self.set(STATE_OFFSET, end, used as u64 + 1);
+            return Ok(table);
+        }
+        if kept {
+            if top >= self.kept_pages() {
+                return Err(Error::Capacity);
+            }
+            let table = POOL_OFFSET + (self.pool_pages - 1 - top) * 4096;
+            self.tlb.zero_table(self.slot(table, 0));
+            self.set(STATE_OFFSET, TOP, top as u64 + 1);
+            return Ok(table);
+        }
+        let (ms, ss, se, limit) = self.layout();
+        if bottom >= limit {
             return Err(Error::Capacity);
         }
-        let (table, end, used) = match kept {
-            true => (POOL_OFFSET + (self.pool_pages - 1 - top) * 4096, TOP, top),
-            false => (POOL_OFFSET + (first + bottom) * 4096, BOTTOM, bottom),
+        let meta = self.meta_base_at(ms);
+        let free = self.get(STATE_OFFSET, FREE_LIST);
+        let free_head = (free & 0xffff) as usize;
+        let page = if free_head != 0 {
+            let next = meta_next(unsafe { meta.add(free_head).read() }) as u64;
+            let free_count = (free >> 32).saturating_sub(1);
+            self.set(STATE_OFFSET, FREE_LIST, next | (free_count << 32));
+            free_head
+        } else {
+            let bump = (self.get(STATE_OFFSET, SHARED_BUMP) as usize).max(ss);
+            if bump >= se {
+                return Err(Error::Capacity);
+            }
+            self.set(STATE_OFFSET, SHARED_BUMP, bump as u64 + 1);
+            bump
         };
+        let slot = self.current_slot();
+        let old_head = self.get(STATE_OFFSET, SLOT_HEAD_BASE + slot) as u16;
+        unsafe { meta.add(page).write(pack_meta(slot as u8, old_head)) };
+        self.set(STATE_OFFSET, SLOT_HEAD_BASE + slot, page as u64);
+        let table = POOL_OFFSET + page * 4096;
         self.tlb.zero_table(self.slot(table, 0));
-        self.set(STATE_OFFSET, end, used as u64 + 1);
+        self.set(STATE_OFFSET, BOTTOM, bottom as u64 + 1);
         Ok(table)
     }
     fn active_root(&self, root: usize) -> usize {
@@ -562,20 +745,63 @@ impl<M: Maintenance> Space<M> {
                 .take(if upper { 2 } else { 1 })
         })
     }
-    /// Whether `offset` is an allocated pool table page (the current slot's sub-pool, or the kept half's top).
+    /// Whether `offset` is an allocated pool table page (owned by the current slot, or the kept half's top).
     fn allocated(&self, offset: usize) -> bool {
-        let first = self.sub_pool(self.current_slot()).0 + self.save_pages();
-        offset
-            .checked_sub(POOL_OFFSET)
-            .map(|o| o / 4096)
-            .is_some_and(|page| {
-                (page >= first && page - first < self.count(BOTTOM))
-                    || (page < self.pool_pages
-                        && self
-                            .pool_pages
-                            .checked_sub(self.count(TOP))
-                            .is_some_and(|first| page >= first))
-            })
+        let Some(page) = offset.checked_sub(POOL_OFFSET).map(|o| o / 4096) else {
+            return false;
+        };
+        if page < self.pool_pages
+            && self
+                .pool_pages
+                .checked_sub(self.count(TOP))
+                .is_some_and(|first| page >= first)
+        {
+            return true;
+        }
+        if self.slots() == 1 {
+            return page < self.count(BOTTOM);
+        }
+        let (ms, ss, _, _) = self.layout();
+        let bump = (self.get(STATE_OFFSET, SHARED_BUMP) as usize).max(ss);
+        page >= ss
+            && page < bump
+            && meta_owner(unsafe { self.meta_base_at(ms).add(page).read() }) == self.current_slot() as u8
+    }
+    /// Fast hoisted descriptor check for [`Self::leaf_with_l2`]: avoids repeated volatile state reads across levels.
+    #[inline(always)]
+    fn next_hoisted(
+        &self,
+        descriptor: u64,
+        slots: usize,
+        current: u8,
+        kept_first: usize,
+        bottom: usize,
+        ss: usize,
+        bump: usize,
+        meta: *const u32,
+    ) -> Result<Option<usize>, Error> {
+        if descriptor & 1 == 0 {
+            return Ok(None);
+        }
+        let offset = (descriptor & OUTPUT).wrapping_sub(self.ipa) as usize;
+        let in_pool = offset.checked_sub(POOL_OFFSET).is_some_and(|o| {
+            let page = o / 4096;
+            if page < self.pool_pages && page >= kept_first {
+                return true;
+            }
+            if slots == 1 {
+                page < bottom
+            } else {
+                page >= ss && page < bump && meta_owner(unsafe { meta.add(page).read() }) == current
+            }
+        });
+        let table = in_pool
+            || (!self.user && LOWER_TABLES.contains(&offset))
+            || (!self.user && self.upper && UPPER_TABLES.contains(&offset));
+        if descriptor & 3 != TABLE || !table {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(offset))
     }
     /// The table a descriptor links to, `None` when invalid. Only shadow
     /// table pages qualify, so a corrupt link never reaches private pages.
@@ -597,12 +823,31 @@ impl<M: Maintenance> Space<M> {
     fn leaf_with_l2(&mut self, va: u64, allocate: bool) -> Result<Option<(usize, usize, usize, usize)>, Error> {
         let mut table = self.root(va)?;
         let (mut l2_table, mut l2_index) = (0usize, 0usize);
+        let slots = self.slots();
+        let current = (self.get(STATE_OFFSET, CURRENT) as usize).min(slots - 1) as u8;
+        let kept_first = self.pool_pages.checked_sub(self.count(TOP)).unwrap_or(usize::MAX);
+        let (bottom, ss, bump, meta) = if slots == 1 {
+            (self.count(BOTTOM), 0, 0, core::ptr::null())
+        } else {
+            let (ms, ss, _, _) = self.layout();
+            let bump = (self.get(STATE_OFFSET, SHARED_BUMP) as usize).max(ss);
+            (0, ss, bump, self.meta_base_at(ms) as *const u32)
+        };
         for level in 0..3 {
             let index = ((va >> (39 - 9 * level)) & 511) as usize;
             if level == 2 {
                 (l2_table, l2_index) = (table, index);
             }
-            table = match self.next(self.get(table, index))? {
+            table = match self.next_hoisted(
+                self.get(table, index),
+                slots,
+                current,
+                kept_first,
+                bottom,
+                ss,
+                bump,
+                meta,
+            )? {
                 Some(next) => next,
                 None if allocate => {
                     let next = self.allocate(self.kept(va))?;
@@ -895,13 +1140,15 @@ impl<M: Maintenance> Space<M> {
             }
             self.unlink_compat();
         }
-        for word in [BOTTOM, TOP, NOT_ALL_GLOBAL, LISTED, GLOBALS, OWN_SUP_MASK] {
+        for word in [BOTTOM, TOP, NOT_ALL_GLOBAL, LISTED, GLOBALS, OWN_SUP_MASK, FREE_LIST] {
             self.set(STATE_OFFSET, word, 0);
         }
-        // Every slot's tables return with the pool. The current slot takes the caller's
-        // label: its tables are empty, and the next shadows are that PCID's.
+        self.cache_layout();
+        self.set(STATE_OFFSET, SHARED_BUMP, self.shared_start() as u64);
+        // Every slot's tables return with the pool in O(1): zero heads before `drop_record` so it does no walk.
         let current = self.current_slot();
         for slot in 0..SLOTS_MAX {
+            self.set(STATE_OFFSET, SLOT_HEAD_BASE + slot, 0);
             self.drop_record(slot);
         }
         self.set_record(current, SLOT_PCID, label);
@@ -964,8 +1211,9 @@ impl<M: Maintenance> Space<M> {
     fn set_record(&self, slot: usize, word: usize, value: u64) {
         self.set(STATE_OFFSET, SLOT_BASE + slot * SLOT_WORDS + word, value)
     }
-    /// Forgets slot `slot`: no PCID, no tables (its sub-pool returns), nothing saved.
+    /// Forgets slot `slot`: no PCID, no tables (its pages return to the shared free list), nothing saved.
     fn drop_record(&mut self, slot: usize) {
+        self.free_slot_pages(slot);
         for word in [SLOT_PCID, SLOT_USED, SLOT_COUNT, SLOT_GLOBALS] {
             self.set_record(slot, word, 0);
         }
@@ -1100,9 +1348,9 @@ impl<M: Maintenance> Space<M> {
         }
         dropped
     }
-    /// The current slot's own tables go (its roots' guest entries, the compat copies, its sub-pool), the kept half and
-    /// the other slots stay; no TLB maintenance (the caller's).
-    fn empty_current(&mut self) {
+    /// Clears the current slot's active roots, compat copies, `BOTTOM` and `GLOBALS` without freeing its
+    /// owned shared-pool pages (used when saving a slot to inactive in non-dedicated mode).
+    fn clear_current_roots(&mut self) {
         if self.tlb.dedicated_roots() {
             self.empty_slot_roots(self.current_slot());
         } else {
@@ -1116,9 +1364,15 @@ impl<M: Maintenance> Space<M> {
         self.set(STATE_OFFSET, BOTTOM, 0);
         self.set(STATE_OFFSET, GLOBALS, 0);
     }
-    /// The page of slot `slot`'s saved root entries (its sub-pool's first page).
+    /// The current slot's own tables go (its roots' guest entries, the compat copies, its owned pool pages),
+    /// the kept half and the other slots stay; no TLB maintenance (the caller's).
+    fn empty_current(&mut self) {
+        self.clear_current_roots();
+        self.free_slot_pages(self.current_slot());
+    }
+    /// The page of slot `slot`'s saved root entries (or supervisor-lower VA list in dedicated-roots mode).
     fn save_page(&self, slot: usize) -> usize {
-        POOL_OFFSET + self.sub_pool(slot).0 * 4096
+        POOL_OFFSET + (slot * self.save_pages()) * 4096
     }
     /// Removes every shadow of the kept half (supervisor upper half) and the current slot while leaving every
     /// inactive slot's saved roots, sub-pool, and saved code TLB intact; the current slot, emptied, holds `pcid`.
@@ -1179,7 +1433,7 @@ impl<M: Maintenance> Space<M> {
         self.set_record(slot, SLOT_NSAVED, n as u64);
         self.set_record(slot, SLOT_COUNT, self.count(BOTTOM) as u64);
         self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));
-        self.empty_current();
+        self.clear_current_roots();
         true
     }
     /// Makes `slot` current with the tables its record holds (none when it saved none): its root entries and compat
@@ -2284,7 +2538,8 @@ mod tests {
         let mut m = window();
         let mut s = slotted(&mut m, 4);
         s.set_limits(2, SUBPOOL_MIN);
-        assert_eq!(s.sub_pool(1), (SUBPOOL_MIN, SUBPOOL_MIN));
+        assert_eq!(s.sub_pool_size(), SUBPOOL_MIN);
+        assert_eq!(s.slot_table_limit(), 16);
         for i in 0..2 {
             s.map(HIGH_BASE + 4096 * i, T2, false).unwrap();
         }
@@ -2292,8 +2547,9 @@ mod tests {
         s.map(HIGH_BASE + 8192, T2, false).unwrap();
         assert_eq!(s.get(STATE_OFFSET, NOT_ALL_GLOBAL), 1);
         s.reset(0);
-        assert_eq!(s.sub_pool(1), (SUBPOOL_MIN, SUBPOOL_MIN), "a reset keeps the limits");
-        // Lower-half regions, one leaf table each (and the first's two upper levels): the sub-pool's 16 tables run out.
+        assert_eq!(s.sub_pool_size(), SUBPOOL_MIN, "a reset keeps the limits");
+        assert_eq!(s.slot_table_limit(), 16);
+        // Lower-half regions, one leaf table each (and the first's two upper levels): the slot's 16 tables run out.
         let mut regions = 0;
         while s.map(0x4000_0000 + regions * 0x20_0000, T1, true).is_ok() {
             regions += 1;
@@ -2347,7 +2603,8 @@ mod tests {
         assert_eq!((s.descriptor(HIGH_BASE), s.descriptor(HIGH_BASE + 0x1000)), (T1 | LEAF, 0));
     }
 
-    /// Each slot allocates from its own sub-pool; a link into another slot's pages is corrupt while it is current.
+    /// Each slot's allocated pages belong exclusively to that slot; a link into another slot's pages is corrupt
+    /// while it is current (even though all slots draw elastically from the shared pool).
     #[test]
     fn sub_pools_are_disjoint() {
         let mut m = window();
@@ -2355,12 +2612,10 @@ mod tests {
         s.switch(1, false);
         s.map(USER_VA, T1, true).unwrap();
         let link = s.get(LOWER_ROOT, ((USER_VA >> 39) & 511) as usize);
-        let (first, size) = s.sub_pool(s.current_slot());
         let page = ((link & OUTPUT) - IPA) as usize / 4096 - POOL_OFFSET / 4096;
-        assert!(page >= first && page < first + size);
+        assert!(page >= s.shared_start() && page < s.shared_end());
+        assert_eq!(meta_owner(s.get_meta(page)), s.current_slot() as u8);
         s.switch(2, true);
-        let other = s.sub_pool(s.current_slot());
-        assert!(other.0 >= first + size || other.0 + other.1 <= first);
         // PCID 2's current: PCID 1's link, planted in its root, does not walk.
         s.set(LOWER_ROOT, ((USER_VA >> 39) & 511) as usize, link);
         assert_eq!(s.map(USER_VA, T2, true), Err(Error::Corrupt));
@@ -2429,7 +2684,10 @@ mod tests {
         assert_eq!(s.descriptor(0), 0);
     }
 
-    /// Capacity (design 2.2): a full sub-pool empties the current slot alone; the other slots and the kept half stay.
+    /// Capacity & elastic borrowing: an active slot grows far past `pool / 8` when other slots are idle;
+    /// when the shared pool fills, `reclaim_inactive_for_capacity` evicts the LRU inactive slot first
+    /// (preserving newer inactive slots and the active slot!); only once no inactive slot holds pages does
+    /// `empty_current_for_capacity` empty the current slot alone while keeping the kept half intact.
     #[test]
     fn a_full_sub_pool_empties_its_slot_alone() {
         let mut m = window();
@@ -2437,9 +2695,14 @@ mod tests {
         s.init_slots(8);
         assert_eq!(s.slots(), 8);
         s.switch(1, false);
+        let slot1 = s.current_slot();
         s.map(USER_VA, T1, true).unwrap();
         s.map_global(HIGH_BASE, T2, true).unwrap();
+        s.switch(3, false);
+        let slot3 = s.current_slot();
+        s.map(USER_VA, T2, true).unwrap();
         s.switch(2, true);
+        // Slot 2 grows elastically far beyond the old 52-table fixed cap (~409 table pages before filling).
         let mut k = 0u64;
         let err = loop {
             match s.map(k << 30, T1, true) {
@@ -2448,9 +2711,46 @@ mod tests {
             }
         };
         assert_eq!((err, s.current_full()), (Error::Capacity, true));
+        assert!(s.count(BOTTOM) > 200, "elastic pool must borrow across idle slots (got {})", s.count(BOTTOM));
+        // Reclaim LRU inactive slot (PCID 1) first: slot 2 keeps all its shadows and PCID 3 survives!
+        let (dropped, ready) = s.reclaim_inactive_for_capacity(3);
+        assert_eq!((dropped, ready), (1 << slot1, true));
+        assert_eq!(s.map(k << 30, T1, true), Ok(()));
+        assert_eq!(s.descriptor(0), T1 | LEAF, "current slot stayed intact after LRU inactive reclaim");
+        // Fill the remaining few pages, reclaim PCID 3, then hit true single-slot exhaustion -> empty current alone.
+        loop {
+            k += 1;
+            if s.map(k << 30, T1, true).is_err() {
+                break;
+            }
+        }
+        let (dropped2, ready2) = s.reclaim_inactive_for_capacity(3);
+        assert_eq!((dropped2, ready2), (1 << slot3, true));
+        assert_eq!(s.map(k << 30, T1, true), Ok(()));
+        loop {
+            k += 1;
+            if s.map(k << 30, T1, true).is_err() {
+                break;
+            }
+        }
+        // Now no inactive slot holds pages: reclaim returns none and empty_current_for_capacity empties slot 2 alone.
+        assert_eq!(s.reclaim_inactive_for_capacity(3), (0, false));
+        assert!(s.current_full());
         s.empty_current_for_capacity();
         assert_eq!(s.map(k << 30, T1, true), Ok(()));
         assert_eq!(s.descriptor(HIGH_BASE), T2 | LEAF);
+        // With a test per-slot limit (`SUBPOOL_LIMIT`), capacity empties the current slot alone while keeping others.
+        s.set_limits(0, 40);
+        s.switch(1, false);
+        s.map(USER_VA, T1, true).unwrap();
+        s.switch(2, false);
+        let mut r = 0u64;
+        while s.map(0x4000_0000 + r * 0x20_0000, T1, true).is_ok() {
+            r += 1;
+        }
+        assert_eq!(s.reclaim_inactive_for_capacity(3), (0, false));
+        s.empty_current_for_capacity();
+        assert_eq!(s.map(0x4000_0000 + r * 0x20_0000, T1, true), Ok(()));
         assert!(matches!(s.switch(1, true), Switch::Restored { .. }));
         assert_eq!(s.descriptor(USER_VA), T1 | LEAF);
     }

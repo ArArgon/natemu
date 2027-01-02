@@ -517,7 +517,7 @@ def recycle(n, variant, mutate):
     if variant == 'pool':
         mem.append((MARK_AT, MARK.to_bytes(4, 'little')))
     counters = [('k1', 'pcid.switch.restored', '>=', 2 * R * n), ('k1', 'pcid.switch.evicted', '>=', R * n)]
-    sets = {'machine.shadow_pool_pages': 704} if variant == 'pool' else {}
+    sets = {'machine.shadow_pool_pages': 704, 'debug.pcid.subpool_pages': 66} if variant == 'pool' else {}
     if variant == 'pool':
         counters = [('k1', 'pcid.switch.capacity', '>=', 1)]   # a full sub-pool empties its own slot
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, sets=sets)]
@@ -935,7 +935,7 @@ def kill(n, variant, mutate):
                 'global': [('k1', 'pcid.switch.drop_global', '>=', R * n)],
                 'global-capacity': [('k1', 'pcid.switch.drop_global', '>=', R * n), ('k1', 'pcid.switch.capacity', '>=', R * n)],
                 'arena': [('k1', 'pcid.code.stale', '>=', R * n // 2)]}[variant]
-    sets = {'debug.translation.l1_arena_cap': 64} if variant == 'arena' else {'machine.shadow_pool_pages': 704} if variant == 'global-capacity' else {}
+    sets = {'debug.translation.l1_arena_cap': 64} if variant == 'arena' else {'machine.shadow_pool_pages': 704, 'debug.pcid.subpool_pages': 66} if variant == 'global-capacity' else {}
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, sets=sets)]
 
 
@@ -966,7 +966,7 @@ def capacity(n, variant, mutate):
         bodies.append(program(v, p4, cr4_or(PCIDE) + r))
     counters = [('k1', 'pcid.switch.capacity', '>=', n)]
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
-                 sets={'machine.shadow_pool_pages': 704})]
+                 sets={'machine.shadow_pool_pages': 704, 'debug.pcid.subpool_pages': 66})]
 
 XU = HIGH + 0x6000                              # pcid-smc `user-upper`: an upper-half user page onto the frame
 

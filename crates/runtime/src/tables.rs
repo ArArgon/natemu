@@ -503,6 +503,27 @@ pub fn install(
 ) -> Result<(), Error> {
     install_returning(cpl, va, ram, gpa, writable, global, large).map(|_| ())
 }
+/// Elastic capacity recovery (PCID stage 2): when a non-kept install hits `Error::Capacity`, first
+/// reclaim LRU inactive slots (freeing their tables back to the shared pool) so the active slot can
+/// grow across idle slots without wiping itself. Only if no inactive slot holds pages (or the slot hit
+/// a test `SUBPOOL_LIMIT`) does it empty the current slot alone (`empty_current_for_capacity`).
+/// A full kept half returns `Error::Capacity` directly to the caller (full shadow reset).
+fn notify_inactive_reclaimed(dropped: u64) {
+    if dropped != 0 {
+        crate::cache::writers_dropped(dropped);
+        crate::execution::page_record::drop_slots(dropped);
+        crate::execution::root_cache::drop_slots(dropped);
+        crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::EVICTED] +=
+            u64::from(dropped.count_ones());
+    }
+}
+fn empty_current_slot(space: &mut Space<Tlb>) {
+    let slot = space.empty_current_for_capacity();
+    crate::cache::writers_dropped(1 << slot);
+    crate::execution::root_cache::mark_unretainable(slot);
+    crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
+}
+
 /// [`install`], returning `(old_descriptor, new_descriptor)` (`old` is 0 after a slot capacity empty).
 pub fn install_returning(
     cpl: u64,
@@ -516,28 +537,52 @@ pub fn install_returning(
     let page = ram.range(gpa & !4095, 4096).ok_or(Error::OutsideRam)?;
     let ipa = native(page as u64).ok_or(Error::OutsideRam)?;
     let mut space = space(user(cpl));
-    match space.map_returning_sized(va & !4095, ipa, writable, global, large) {
-        Err(Error::Capacity) if space.current_full() => {
-            let slot = space.empty_current_for_capacity();
-            crate::cache::writers_dropped(1 << slot);
-            crate::execution::root_cache::mark_unretainable(slot);
-            crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
-            space.map_returning_sized(va & !4095, ipa, writable, global, large).map(|(_, new)| (0, new))
+    let va_aligned = va & !4095;
+    match space.map_returning_sized(va_aligned, ipa, writable, global, large) {
+        Err(Error::Capacity) if space.slots() > 1 && !space.is_kept(va_aligned) => {
+            let (dropped, ready) = space.reclaim_inactive_for_capacity(3);
+            notify_inactive_reclaimed(dropped);
+            if ready {
+                match space.map_returning_sized(va_aligned, ipa, writable, global, large) {
+                    Err(Error::Capacity) if space.current_full() => {}
+                    other => return other,
+                }
+            }
+            if space.current_full() {
+                empty_current_slot(&mut space);
+                space
+                    .map_returning_sized(va_aligned, ipa, writable, global, large)
+                    .map(|(_, new)| (0, new))
+            } else {
+                Err(Error::Capacity)
+            }
         }
         other => other,
     }
 }
-/// PCID stage 2 (design 2.2's capacity rule): an install that found the current slot's sub-pool full empties that slot
-/// alone and tries once more ([`Space::empty_current_for_capacity`]; the writable-shadow map's entries of the slot die);
-/// a second failure, or a full kept half, is the caller's (every shadow reset).
-fn retry_capacity(space: &mut Space<Tlb>, mut install: impl FnMut(&mut Space<Tlb>) -> Result<(), Error>) -> Result<(), Error> {
+/// Elastic capacity retry for [`install_ones`]: reclaim LRU inactive slots first, then fall back to
+/// emptying the current slot alone; a full kept half returns `Error::Capacity` to the caller.
+fn retry_capacity(
+    space: &mut Space<Tlb>,
+    va: u64,
+    mut install: impl FnMut(&mut Space<Tlb>) -> Result<(), Error>,
+) -> Result<(), Error> {
     match install(space) {
-        Err(Error::Capacity) if space.current_full() => {
-            let slot = space.empty_current_for_capacity();
-            crate::cache::writers_dropped(1 << slot);
-            crate::execution::root_cache::mark_unretainable(slot);
-            crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
-            install(space)
+        Err(Error::Capacity) if space.slots() > 1 && !space.is_kept(va) => {
+            let (dropped, ready) = space.reclaim_inactive_for_capacity(3);
+            notify_inactive_reclaimed(dropped);
+            if ready {
+                match install(space) {
+                    Err(Error::Capacity) if space.current_full() => {}
+                    other => return other,
+                }
+            }
+            if space.current_full() {
+                empty_current_slot(space);
+                install(space)
+            } else {
+                Err(Error::Capacity)
+            }
         }
         other => other,
     }
@@ -570,8 +615,8 @@ pub fn valid_table(cpl: u64, va: u64, range: core::ops::Range<usize>) -> Result<
 /// all-ones page (`natemu_abi::ALL_ONES_IPA`, read-only at stage 2 too; never executable: `PAGE` has PXN/UXN).
 pub fn install_ones(cpl: u64, va: u64) -> Result<(), Error> {
     let mut space = space(user(cpl));
-    space.mark_global(va);
-    retry_capacity(&mut space, |space| {
+    retry_capacity(&mut space, va & !4095, |space| {
+        space.mark_global(va);
         space.map_sized(va & !4095, natemu_abi::ALL_ONES_IPA, false, false, true)
     })
 }

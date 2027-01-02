@@ -80,7 +80,7 @@ MUTATIONS = {
                            'Some(s) if self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.set(STATE_OFFSET, CURRENT, s as u64);'),
                           (SHADOW, 'Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.restore(s);',
                            'Some(s) if self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.restore(s);')], ('pcid-flush', 'base')),
-    'switch-not-emptied': ([(SHADOW, '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n        self.empty_current();\n        true',
+    'switch-not-emptied': ([(SHADOW, '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n        self.clear_current_roots();\n        true',
                             '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n        true')], ('pcid-flush', 'base')),
     'recycled-not-emptied': ([(SHADOW, '                    let evicted = free.is_none();\n                    self.drop_record(s);',
                               '                    let evicted = free.is_none();'),
